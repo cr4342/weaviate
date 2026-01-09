@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,10 +14,11 @@ package cluster
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"time"
 
 	"github.com/cenkalti/backoff/v4"
+	"github.com/hashicorp/raft"
 	"github.com/prometheus/client_golang/prometheus"
 	cmd "github.com/weaviate/weaviate/cluster/proto/api"
 	"github.com/weaviate/weaviate/cluster/schema"
@@ -30,7 +31,7 @@ import (
 
 func (s *Raft) AddClass(ctx context.Context, cls *models.Class, ss *sharding.State) (uint64, error) {
 	if cls == nil || cls.Class == "" {
-		return 0, fmt.Errorf("nil class or empty class name : %w", schema.ErrBadRequest)
+		return 0, fmt.Errorf("nil class or empty class name: %w", schema.ErrBadRequest)
 	}
 
 	req := cmd.AddClassRequest{Class: cls, State: ss}
@@ -46,11 +47,12 @@ func (s *Raft) AddClass(ctx context.Context, cls *models.Class, ss *sharding.Sta
 	return s.Execute(ctx, command)
 }
 
-func (s *Raft) UpdateClass(ctx context.Context, cls *models.Class, ss *sharding.State) (uint64, error) {
+func (s *Raft) UpdateClass(ctx context.Context, cls *models.Class, _ *sharding.State) (uint64, error) {
 	if cls == nil || cls.Class == "" {
-		return 0, fmt.Errorf("nil class or empty class name : %w", schema.ErrBadRequest)
+		return 0, fmt.Errorf("nil class or empty class name: %w", schema.ErrBadRequest)
 	}
-	req := cmd.UpdateClassRequest{Class: cls, State: ss}
+
+	req := cmd.UpdateClassRequest{Class: cls}
 	subCommand, err := json.Marshal(&req)
 	if err != nil {
 		return 0, fmt.Errorf("marshal request: %w", err)
@@ -60,6 +62,7 @@ func (s *Raft) UpdateClass(ctx context.Context, cls *models.Class, ss *sharding.
 		Class:      cls.Class,
 		SubCommand: subCommand,
 	}
+
 	return s.Execute(ctx, command)
 }
 
@@ -73,7 +76,7 @@ func (s *Raft) DeleteClass(ctx context.Context, name string) (uint64, error) {
 
 func (s *Raft) RestoreClass(ctx context.Context, cls *models.Class, ss *sharding.State) (uint64, error) {
 	if cls == nil || cls.Class == "" {
-		return 0, fmt.Errorf("nil class or empty class name : %w", schema.ErrBadRequest)
+		return 0, fmt.Errorf("nil class or empty class name: %w", schema.ErrBadRequest)
 	}
 	req := cmd.AddClassRequest{Class: cls, State: ss}
 	subCommand, err := json.Marshal(&req)
@@ -91,7 +94,7 @@ func (s *Raft) RestoreClass(ctx context.Context, cls *models.Class, ss *sharding
 func (s *Raft) AddProperty(ctx context.Context, class string, props ...*models.Property) (uint64, error) {
 	for _, p := range props {
 		if p == nil || p.Name == "" || class == "" {
-			return 0, fmt.Errorf("empty property or empty class name : %w", schema.ErrBadRequest)
+			return 0, fmt.Errorf("empty property or empty class name: %w", schema.ErrBadRequest)
 		}
 	}
 	req := cmd.AddPropertyRequest{Properties: props}
@@ -107,9 +110,94 @@ func (s *Raft) AddProperty(ctx context.Context, class string, props ...*models.P
 	return s.Execute(ctx, command)
 }
 
+func (s *Raft) AddReplicaToShard(ctx context.Context, class, shard, targetNode string) (uint64, error) {
+	if class == "" || shard == "" || targetNode == "" {
+		return 0, fmt.Errorf("empty class or shard or sourceNode or targetNode: %w", schema.ErrBadRequest)
+	}
+	req := cmd.AddReplicaToShard{
+		Class:      class,
+		Shard:      shard,
+		TargetNode: targetNode,
+	}
+	subCommand, err := json.Marshal(&req)
+	if err != nil {
+		return 0, fmt.Errorf("marshal request: %w", err)
+	}
+	command := &cmd.ApplyRequest{
+		Type:       cmd.ApplyRequest_TYPE_ADD_REPLICA_TO_SHARD,
+		Class:      req.Class,
+		SubCommand: subCommand,
+	}
+	return s.Execute(ctx, command)
+}
+
+func (s *Raft) DeleteReplicaFromShard(ctx context.Context, class, shard, targetNode string) (uint64, error) {
+	if class == "" || shard == "" || targetNode == "" {
+		return 0, fmt.Errorf("empty class or shard or sourceNode or targetNode: %w", schema.ErrBadRequest)
+	}
+	req := cmd.DeleteReplicaFromShard{
+		Class:      class,
+		Shard:      shard,
+		TargetNode: targetNode,
+	}
+	subCommand, err := json.Marshal(&req)
+	if err != nil {
+		return 0, fmt.Errorf("marshal request: %w", err)
+	}
+	command := &cmd.ApplyRequest{
+		Type:       cmd.ApplyRequest_TYPE_DELETE_REPLICA_FROM_SHARD,
+		Class:      req.Class,
+		SubCommand: subCommand,
+	}
+	return s.Execute(ctx, command)
+}
+
+func (s *Raft) ReplicationAddReplicaToShard(ctx context.Context, class, shard, targetNode string, opId uint64) (uint64, error) {
+	if class == "" || shard == "" || targetNode == "" {
+		return 0, fmt.Errorf("empty class or shard or sourceNode or targetNode: %w", schema.ErrBadRequest)
+	}
+	req := cmd.ReplicationAddReplicaToShard{
+		Class:      class,
+		Shard:      shard,
+		TargetNode: targetNode,
+		OpId:       opId,
+	}
+	subCommand, err := json.Marshal(&req)
+	if err != nil {
+		return 0, fmt.Errorf("marshal request: %w", err)
+	}
+	command := &cmd.ApplyRequest{
+		Type:       cmd.ApplyRequest_TYPE_REPLICATION_REPLICATE_ADD_REPLICA_TO_SHARD,
+		Class:      req.Class,
+		SubCommand: subCommand,
+	}
+	return s.Execute(ctx, command)
+}
+
+func (s *Raft) SyncShard(ctx context.Context, collection, shard, nodeId string) (uint64, error) {
+	if collection == "" || shard == "" || nodeId == "" {
+		return 0, fmt.Errorf("empty class or shard or sourceNode or targetNode: %w", schema.ErrBadRequest)
+	}
+	req := cmd.SyncShardRequest{
+		Collection: collection,
+		Shard:      shard,
+		NodeId:     nodeId,
+	}
+	subCommand, err := json.Marshal(&req)
+	if err != nil {
+		return 0, fmt.Errorf("marshal request: %w", err)
+	}
+	command := &cmd.ApplyRequest{
+		Type:       cmd.ApplyRequest_TYPE_REPLICATION_REPLICATE_SYNC_SHARD,
+		Class:      req.Collection,
+		SubCommand: subCommand,
+	}
+	return s.Execute(ctx, command)
+}
+
 func (s *Raft) UpdateShardStatus(ctx context.Context, class, shard, status string) (uint64, error) {
 	if class == "" || shard == "" {
-		return 0, fmt.Errorf("empty class or shard : %w", schema.ErrBadRequest)
+		return 0, fmt.Errorf("empty class or shard: %w", schema.ErrBadRequest)
 	}
 	req := cmd.UpdateShardStatusRequest{Class: class, Shard: shard, Status: status}
 	subCommand, err := json.Marshal(&req)
@@ -126,7 +214,7 @@ func (s *Raft) UpdateShardStatus(ctx context.Context, class, shard, status strin
 
 func (s *Raft) AddTenants(ctx context.Context, class string, req *cmd.AddTenantsRequest) (uint64, error) {
 	if class == "" || req == nil {
-		return 0, fmt.Errorf("empty class name or nil request : %w", schema.ErrBadRequest)
+		return 0, fmt.Errorf("empty class name or nil request: %w", schema.ErrBadRequest)
 	}
 	subCommand, err := proto.Marshal(req)
 	if err != nil {
@@ -142,7 +230,7 @@ func (s *Raft) AddTenants(ctx context.Context, class string, req *cmd.AddTenants
 
 func (s *Raft) UpdateTenants(ctx context.Context, class string, req *cmd.UpdateTenantsRequest) (uint64, error) {
 	if class == "" || req == nil {
-		return 0, fmt.Errorf("empty class name or nil request : %w", schema.ErrBadRequest)
+		return 0, fmt.Errorf("empty class name or nil request: %w", schema.ErrBadRequest)
 	}
 	subCommand, err := proto.Marshal(req)
 	if err != nil {
@@ -158,7 +246,7 @@ func (s *Raft) UpdateTenants(ctx context.Context, class string, req *cmd.UpdateT
 
 func (s *Raft) DeleteTenants(ctx context.Context, class string, req *cmd.DeleteTenantsRequest) (uint64, error) {
 	if class == "" || req == nil {
-		return 0, fmt.Errorf("empty class name or nil request : %w", schema.ErrBadRequest)
+		return 0, fmt.Errorf("empty class name or nil request: %w", schema.ErrBadRequest)
 	}
 	subCommand, err := proto.Marshal(req)
 	if err != nil {
@@ -174,7 +262,7 @@ func (s *Raft) DeleteTenants(ctx context.Context, class string, req *cmd.DeleteT
 
 func (s *Raft) UpdateTenantsProcess(ctx context.Context, class string, req *cmd.TenantProcessRequest) (uint64, error) {
 	if class == "" || req == nil {
-		return 0, fmt.Errorf("empty class name or nil request : %w", schema.ErrBadRequest)
+		return 0, fmt.Errorf("empty class name or nil request: %w", schema.ErrBadRequest)
 	}
 	subCommand, err := proto.Marshal(req)
 	if err != nil {
@@ -186,14 +274,6 @@ func (s *Raft) UpdateTenantsProcess(ctx context.Context, class string, req *cmd.
 		SubCommand: subCommand,
 	}
 	return s.Execute(ctx, command)
-}
-
-func (s *Raft) StoreSchemaV1() error {
-	command := &cmd.ApplyRequest{
-		Type: cmd.ApplyRequest_TYPE_STORE_SCHEMA_V1,
-	}
-	_, err := s.Execute(context.Background(), command)
-	return err
 }
 
 func (s *Raft) Execute(ctx context.Context, req *cmd.ApplyRequest) (uint64, error) {
@@ -218,7 +298,10 @@ func (s *Raft) Execute(ctx context.Context, req *cmd.ApplyRequest) (uint64, erro
 		if s.store.IsLeader() {
 			schemaVersion, err = s.store.Execute(req)
 			// We might fail due to leader not found as we are losing or transferring leadership, retry
-			return err
+			if errors.Is(err, raft.ErrNotLeader) || errors.Is(err, raft.ErrLeadershipLost) {
+				return err
+			}
+			return backoff.Permanent(err)
 		}
 
 		leader := s.store.Leader()
@@ -236,8 +319,8 @@ func (s *Raft) Execute(ctx context.Context, req *cmd.ApplyRequest) (uint64, erro
 		}
 		schemaVersion = resp.Version
 		return nil
-		// Retry at most for 2 seconds, it shouldn't take longer for an election to take place
-	}, backoff.WithContext(backoff.WithMaxRetries(backoff.NewConstantBackOff(200*time.Millisecond), 10), ctx))
+		// pass in the election timeout after applying multiplier
+	}, backoffConfig(ctx, s.store.raftConfig().ElectionTimeout))
 
 	return schemaVersion, err
 }

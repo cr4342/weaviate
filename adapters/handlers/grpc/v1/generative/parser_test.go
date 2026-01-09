@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -21,12 +21,15 @@ import (
 	anyscale "github.com/weaviate/weaviate/modules/generative-anyscale/parameters"
 	aws "github.com/weaviate/weaviate/modules/generative-aws/parameters"
 	cohere "github.com/weaviate/weaviate/modules/generative-cohere/parameters"
+	contextualai "github.com/weaviate/weaviate/modules/generative-contextualai/parameters"
 	databricks "github.com/weaviate/weaviate/modules/generative-databricks/parameters"
 	friendliai "github.com/weaviate/weaviate/modules/generative-friendliai/parameters"
 	google "github.com/weaviate/weaviate/modules/generative-google/parameters"
 	mistral "github.com/weaviate/weaviate/modules/generative-mistral/parameters"
+	nvidia "github.com/weaviate/weaviate/modules/generative-nvidia/parameters"
 	ollama "github.com/weaviate/weaviate/modules/generative-ollama/parameters"
 	openai "github.com/weaviate/weaviate/modules/generative-openai/parameters"
+	xai "github.com/weaviate/weaviate/modules/generative-xai/parameters"
 	"github.com/weaviate/weaviate/usecases/modulecomponents/additional/generate"
 )
 
@@ -49,6 +52,14 @@ func makeFloat64Ptr(f float64) *float64 {
 
 func makeBoolPtr(b bool) *bool {
 	return &b
+}
+
+func makeStrPtrArray(values ...string) []*string {
+	arr := make([]*string, len(values))
+	for i := range values {
+		arr[i] = &values[i]
+	}
+	return arr
 }
 
 func getPropNames(props []*models.Property) []string {
@@ -374,6 +385,10 @@ func Test_RequestParser(t *testing.T) {
 									TargetVariant: makeStrPtr("targetVariant"),
 									Model:         makeStrPtr("model"),
 									Temperature:   makeFloat64Ptr(0.5),
+									MaxTokens:     makeInt64Ptr(500),
+									StopSequences: &pb.TextArray{
+										Values: []string{"stop"},
+									},
 								},
 							},
 						},
@@ -391,6 +406,8 @@ func Test_RequestParser(t *testing.T) {
 						TargetVariant: "targetVariant",
 						Model:         "model",
 						Temperature:   makeFloat64Ptr(0.5),
+						MaxTokens:     makeIntPtr(500),
+						StopSequences: []string{"stop"},
 					},
 				},
 			},
@@ -456,6 +473,12 @@ func Test_RequestParser(t *testing.T) {
 									StopSequences: &pb.TextArray{
 										Values: []string{"stop"},
 									},
+									Images: &pb.TextArray{
+										Values: []string{"base64_encoded_image"},
+									},
+									ImageProperties: &pb.TextArray{
+										Values: []string{"image_property"},
+									},
 								},
 							},
 						},
@@ -463,7 +486,8 @@ func Test_RequestParser(t *testing.T) {
 				},
 			},
 			expected: &generate.Params{
-				Prompt: makeStrPtr("prompt"),
+				Prompt:     makeStrPtr("prompt"),
+				Properties: []string{"image_property"},
 				Options: map[string]any{
 					"cohere": cohere.Params{
 						BaseURL:          "url",
@@ -475,6 +499,8 @@ func Test_RequestParser(t *testing.T) {
 						FrequencyPenalty: makeFloat64Ptr(0.5),
 						PresencePenalty:  makeFloat64Ptr(0.5),
 						StopSequences:    []string{"stop"},
+						Images:           makeStrPtrArray("base64_encoded_image"),
+						ImageProperties:  []string{"image_property"},
 					},
 				},
 			},
@@ -679,12 +705,14 @@ func Test_RequestParser(t *testing.T) {
 									DeploymentId:     makeStrPtr("deploymentId"),
 									IsAzure:          makeBoolPtr(true),
 									MaxTokens:        makeInt64Ptr(10),
-									Model:            "model",
+									Model:            makeStrPtr("model"),
 									Temperature:      makeFloat64Ptr(0.5),
 									N:                makeInt64Ptr(5),
 									TopP:             makeFloat64Ptr(0.5),
 									FrequencyPenalty: makeFloat64Ptr(0.5),
 									PresencePenalty:  makeFloat64Ptr(0.5),
+									ReasoningEffort:  pb.GenerativeOpenAI_REASONING_EFFORT_HIGH.Enum(),
+									Verbosity:        pb.GenerativeOpenAI_VERBOSITY_LOW.Enum(),
 									Stop: &pb.TextArray{
 										Values: []string{"stop"},
 									},
@@ -710,6 +738,8 @@ func Test_RequestParser(t *testing.T) {
 						TopP:             makeFloat64Ptr(0.5),
 						FrequencyPenalty: makeFloat64Ptr(0.5),
 						PresencePenalty:  makeFloat64Ptr(0.5),
+						ReasoningEffort:  makeStrPtr("high"),
+						Verbosity:        makeStrPtr("low"),
 						Stop:             []string{"stop"},
 					},
 				},
@@ -961,8 +991,235 @@ func Test_RequestParser(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:       "generative search; single response; nil dynamic nvidia",
+			uses127Api: true,
+			in: &pb.GenerativeSearch{
+				Single: &pb.GenerativeSearch_Single{
+					Prompt: "prompt",
+					Queries: []*pb.GenerativeProvider{
+						{
+							Kind: &pb.GenerativeProvider_Nvidia{},
+						},
+					},
+				},
+			},
+			expected: &generate.Params{
+				Prompt:  makeStrPtr("prompt"),
+				Options: nil,
+			},
+		},
+		{
+			name:       "generative search; single response; empty dynamic nvidia",
+			uses127Api: true,
+			in: &pb.GenerativeSearch{
+				Single: &pb.GenerativeSearch_Single{
+					Prompt: "prompt",
+					Queries: []*pb.GenerativeProvider{
+						{
+							Kind: &pb.GenerativeProvider_Nvidia{
+								Nvidia: &pb.GenerativeNvidia{},
+							},
+						},
+					},
+				},
+			},
+			expected: &generate.Params{
+				Prompt: makeStrPtr("prompt"),
+				Options: map[string]any{
+					"nvidia": nvidia.Params{},
+				},
+			},
+		},
+		{
+			name:       "generative search; single response; full dynamic nvidia",
+			uses127Api: true,
+			in: &pb.GenerativeSearch{
+				Single: &pb.GenerativeSearch_Single{
+					Prompt: "prompt",
+					Queries: []*pb.GenerativeProvider{
+						{
+							Kind: &pb.GenerativeProvider_Nvidia{
+								Nvidia: &pb.GenerativeNvidia{
+									BaseUrl:     makeStrPtr("baseURL"),
+									Model:       makeStrPtr("model"),
+									Temperature: makeFloat64Ptr(0.5),
+									TopP:        makeFloat64Ptr(0.5),
+									MaxTokens:   makeInt64Ptr(10),
+								},
+							},
+						},
+					},
+				},
+			},
+			expected: &generate.Params{
+				Prompt: makeStrPtr("prompt"),
+				Options: map[string]any{
+					"nvidia": nvidia.Params{
+						BaseURL:     "baseURL",
+						Model:       "model",
+						Temperature: makeFloat64Ptr(0.5),
+						TopP:        makeFloat64Ptr(0.5),
+						MaxTokens:   makeIntPtr(10),
+					},
+				},
+			},
+		},
+		{
+			name:       "generative search; single response; nil dynamic xai",
+			uses127Api: true,
+			in: &pb.GenerativeSearch{
+				Single: &pb.GenerativeSearch_Single{
+					Prompt: "prompt",
+					Queries: []*pb.GenerativeProvider{
+						{
+							Kind: &pb.GenerativeProvider_Xai{},
+						},
+					},
+				},
+			},
+			expected: &generate.Params{
+				Prompt:  makeStrPtr("prompt"),
+				Options: nil,
+			},
+		},
+		{
+			name:       "generative search; single response; empty dynamic xai",
+			uses127Api: true,
+			in: &pb.GenerativeSearch{
+				Single: &pb.GenerativeSearch_Single{
+					Prompt: "prompt",
+					Queries: []*pb.GenerativeProvider{
+						{
+							Kind: &pb.GenerativeProvider_Xai{
+								Xai: &pb.GenerativeXAI{},
+							},
+						},
+					},
+				},
+			},
+			expected: &generate.Params{
+				Prompt: makeStrPtr("prompt"),
+				Options: map[string]any{
+					"xai": xai.Params{},
+				},
+			},
+		},
+		{
+			name:       "generative search; single response; full dynamic xai",
+			uses127Api: true,
+			in: &pb.GenerativeSearch{
+				Single: &pb.GenerativeSearch_Single{
+					Prompt: "prompt",
+					Queries: []*pb.GenerativeProvider{
+						{
+							Kind: &pb.GenerativeProvider_Xai{
+								Xai: &pb.GenerativeXAI{
+									BaseUrl:     makeStrPtr("baseURL"),
+									Model:       makeStrPtr("model"),
+									Temperature: makeFloat64Ptr(0.5),
+									TopP:        makeFloat64Ptr(0.5),
+									MaxTokens:   makeInt64Ptr(10),
+								},
+							},
+						},
+					},
+				},
+			},
+			expected: &generate.Params{
+				Prompt: makeStrPtr("prompt"),
+				Options: map[string]any{
+					"xai": xai.Params{
+						BaseURL:     "baseURL",
+						Model:       "model",
+						Temperature: makeFloat64Ptr(0.5),
+						TopP:        makeFloat64Ptr(0.5),
+						MaxTokens:   makeIntPtr(10),
+					},
+				},
+			},
+		},
+		{
+			name:       "generative search; single response; nil dynamic ContextualAI",
+			uses127Api: true,
+			in: &pb.GenerativeSearch{
+				Single: &pb.GenerativeSearch_Single{
+					Prompt: "prompt",
+					Queries: []*pb.GenerativeProvider{
+						{
+							Kind: &pb.GenerativeProvider_Contextualai{},
+						},
+					},
+				},
+			},
+			expected: &generate.Params{
+				Prompt:  makeStrPtr("prompt"),
+				Options: nil,
+			},
+		},
+		{
+			name:       "generative search; single response; empty dynamic ContextualAI",
+			uses127Api: true,
+			in: &pb.GenerativeSearch{
+				Single: &pb.GenerativeSearch_Single{
+					Prompt: "prompt",
+					Queries: []*pb.GenerativeProvider{
+						{
+							Kind: &pb.GenerativeProvider_Contextualai{
+								Contextualai: &pb.GenerativeContextualAI{},
+							},
+						},
+					},
+				},
+			},
+			expected: &generate.Params{
+				Prompt: makeStrPtr("prompt"),
+				Options: map[string]any{
+					"contextualai": contextualai.Params{},
+				},
+			},
+		},
+		{
+			name:       "generative search; single response; full dynamic ContextualAI",
+			uses127Api: true,
+			in: &pb.GenerativeSearch{
+				Single: &pb.GenerativeSearch_Single{
+					Prompt: "prompt",
+					Queries: []*pb.GenerativeProvider{
+						{
+							Kind: &pb.GenerativeProvider_Contextualai{
+								Contextualai: &pb.GenerativeContextualAI{
+									Model:           makeStrPtr("model"),
+									Temperature:     makeFloat64Ptr(0.5),
+									TopP:            makeFloat64Ptr(0.6),
+									MaxNewTokens:    makeInt64Ptr(10),
+									SystemPrompt:    makeStrPtr("system prompt value"),
+									AvoidCommentary: makeBoolPtr(true),
+									Knowledge: &pb.TextArray{
+										Values: []string{"knowledge"},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			expected: &generate.Params{
+				Prompt: makeStrPtr("prompt"),
+				Options: map[string]any{
+					"contextualai": contextualai.Params{
+						Model:           "model",
+						Temperature:     makeFloat64Ptr(0.5),
+						TopP:            makeFloat64Ptr(0.6),
+						MaxNewTokens:    makeIntPtr(10),
+						SystemPrompt:    "system prompt value",
+						AvoidCommentary: makeBoolPtr(true),
+						Knowledge:       []string{"knowledge"},
+					},
+				},
+			},
+		},
 	}
-
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			parser := NewParser(test.uses127Api)

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -15,20 +15,27 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 
 	"github.com/sirupsen/logrus"
+	"golang.org/x/exp/slices"
+
 	"github.com/weaviate/weaviate/cluster/proto/api"
+	enterrors "github.com/weaviate/weaviate/entities/errors"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema"
+	schemaConfig "github.com/weaviate/weaviate/entities/schema/config"
 )
+
+var _NUMCPU = runtime.GOMAXPROCS(0)
 
 type executor struct {
 	schemaReader SchemaReader
 	migrator     Migrator
 
 	callbacksLock sync.RWMutex
-	callbacks     []func(updatedSchema schema.Schema)
+	callbacks     []func(updatedSchema schema.SchemaWithAliases)
 
 	logger          logrus.FieldLogger
 	restoreClassDir func(string) error
@@ -54,16 +61,34 @@ func (e *executor) Open(ctx context.Context) error {
 func (e *executor) ReloadLocalDB(ctx context.Context, all []api.UpdateClassRequest) error {
 	cs := make([]*models.Class, len(all))
 
+	g, ctx := enterrors.NewErrorGroupWithContextWrapper(e.logger, ctx)
+	g.SetLimit(_NUMCPU * 2)
+
 	var errList error
+	var errMutex sync.Mutex
+
 	for i, u := range all {
-		e.logger.WithField("index", u.Class.Class).Info("reload local index")
-		cs[i] = u.Class
-		if err := e.migrator.UpdateIndex(ctx, u.Class, u.State); err != nil {
-			e.logger.WithField("index", u.Class.Class).WithError(err).Error("failed to reload local index")
-			errList = errors.Join(fmt.Errorf("failed to reload local index %q: %w", i, err))
-		}
+		i, u := i, u
+
+		g.Go(func() error {
+			e.logger.WithField("index", u.Class.Class).Info("reload local index")
+			cs[i] = u.Class
+
+			if err := e.migrator.UpdateIndex(ctx, u.Class, u.State); err != nil {
+				e.logger.WithField("index", u.Class.Class).WithError(err).Error("failed to reload local index")
+				err := fmt.Errorf("failed to reload local index %q: %w", i, err)
+
+				errMutex.Lock()
+				errList = errors.Join(errList, err)
+				errMutex.Unlock()
+			}
+			return nil
+		})
 	}
-	e.TriggerSchemaUpdateCallbacks()
+
+	if err := g.Wait(); err != nil {
+		return err
+	}
 	return errList
 }
 
@@ -73,10 +98,52 @@ func (e *executor) Close(ctx context.Context) error {
 
 func (e *executor) AddClass(pl api.AddClassRequest) error {
 	ctx := context.Background()
-	if err := e.migrator.AddClass(ctx, pl.Class, pl.State); err != nil {
+	if err := e.migrator.AddClass(ctx, pl.Class); err != nil {
 		return fmt.Errorf("apply add class: %w", err)
 	}
 	return nil
+}
+
+func (e *executor) AddReplicaToShard(class string, shard string, targetNode string) error {
+	ctx := context.Background()
+	if replicas, err := e.schemaReader.ShardReplicas(class, shard); err != nil {
+		return fmt.Errorf("error reading replicas for collection %s shard %s: %w", class, shard, err)
+	} else if !slices.Contains(replicas, targetNode) {
+		return fmt.Errorf("replica %s does not exists for collection %s shard %s", targetNode, class, shard)
+	}
+	return e.migrator.LoadShard(ctx, class, shard)
+}
+
+func (e *executor) DeleteReplicaFromShard(class string, shard string, targetNode string) error {
+	ctx := context.Background()
+	if replicas, err := e.schemaReader.ShardReplicas(class, shard); err != nil {
+		return fmt.Errorf("error reading replicas for collection %s shard %s: %w", class, shard, err)
+	} else if slices.Contains(replicas, targetNode) {
+		return fmt.Errorf("replica %s exists for collection %s shard %s", targetNode, class, shard)
+	}
+	return e.migrator.DropShard(ctx, class, shard)
+}
+
+func (e *executor) LoadShard(class string, shard string) {
+	ctx := context.Background()
+	if err := e.migrator.LoadShard(ctx, class, shard); err != nil {
+		e.logger.WithFields(logrus.Fields{
+			"action": "load_shard",
+			"class":  class,
+			"shard":  shard,
+		}).WithError(err).Warn("migrator")
+	}
+}
+
+func (e *executor) ShutdownShard(class string, shard string) {
+	ctx := context.Background()
+	if err := e.migrator.ShutdownShard(ctx, class, shard); err != nil {
+		e.logger.WithFields(logrus.Fields{
+			"action": "shutdown_shard",
+			"class":  class,
+			"shard":  shard,
+		}).WithError(err).Warn("migrator")
+	}
 }
 
 // RestoreClassDir restores classes on the filesystem directly from the temporary class backup stored on disk.
@@ -89,14 +156,15 @@ func (e *executor) UpdateClass(req api.UpdateClassRequest) error {
 	className := req.Class.Class
 	ctx := context.Background()
 
-	if hasTargetVectors(req.Class) {
-		if err := e.migrator.UpdateVectorIndexConfigs(ctx, className, asVectorIndexConfigs(req.Class)); err != nil {
-			return fmt.Errorf("vector index configs update: %w", err)
-		}
-	} else {
-		if err := e.migrator.UpdateVectorIndexConfig(ctx,
-			className, asVectorIndexConfig(req.Class)); err != nil {
+	if cfg, ok := req.Class.VectorIndexConfig.(schemaConfig.VectorIndexConfig); ok {
+		if err := e.migrator.UpdateVectorIndexConfig(ctx, className, cfg); err != nil {
 			return fmt.Errorf("vector index config update: %w", err)
+		}
+	}
+
+	if cfgs := asVectorIndexConfigs(req.Class); cfgs != nil {
+		if err := e.migrator.UpdateVectorIndexConfigs(ctx, className, cfgs); err != nil {
+			return fmt.Errorf("vector index configs update: %w", err)
 		}
 	}
 
@@ -187,7 +255,7 @@ func (e *executor) UpdateTenants(class string, req *api.UpdateTenantsRequest) er
 		})
 	}
 
-	if err := e.migrator.UpdateTenants(ctx, cls, updates); err != nil {
+	if err := e.migrator.UpdateTenants(ctx, cls, updates, req.ImplicitUpdateRequest); err != nil {
 		e.logger.WithFields(logrus.Fields{
 			"action": "update_tenants",
 			"class":  class,
@@ -219,7 +287,7 @@ func (e *executor) UpdateTenantsProcess(class string, req *api.TenantProcessRequ
 		})
 	}
 
-	if err := e.migrator.UpdateTenants(ctx, cls, updates); err != nil {
+	if err := e.migrator.UpdateTenants(ctx, cls, updates, true); err != nil {
 		e.logger.WithFields(logrus.Fields{
 			"action":     "update_tenants_process",
 			"sub-action": "update_tenants",
@@ -230,9 +298,9 @@ func (e *executor) UpdateTenantsProcess(class string, req *api.TenantProcessRequ
 	return nil
 }
 
-func (e *executor) DeleteTenants(class string, req *api.DeleteTenantsRequest) error {
+func (e *executor) DeleteTenants(class string, tenants []*models.Tenant) error {
 	ctx := context.Background()
-	if err := e.migrator.DeleteTenants(ctx, class, req.Tenants); err != nil {
+	if err := e.migrator.DeleteTenants(ctx, class, tenants); err != nil {
 		e.logger.WithFields(logrus.Fields{
 			"action": "delete_tenants",
 			"class":  class,
@@ -271,17 +339,19 @@ func (e *executor) TriggerSchemaUpdateCallbacks() {
 	defer e.callbacksLock.RUnlock()
 
 	s := e.schemaReader.ReadOnlySchema()
+	body := schema.SchemaWithAliases{
+		Schema:  schema.Schema{Objects: &s},
+		Aliases: e.schemaReader.Aliases(),
+	}
 	for _, cb := range e.callbacks {
-		cb(schema.Schema{
-			Objects: &s,
-		})
+		cb(body)
 	}
 }
 
 // RegisterSchemaUpdateCallback allows other usecases to register a primitive
 // type update callback. The callbacks will be called any time we persist a
 // schema update
-func (e *executor) RegisterSchemaUpdateCallback(callback func(updatedSchema schema.Schema)) {
+func (e *executor) RegisterSchemaUpdateCallback(callback func(updatedSchema schema.SchemaWithAliases)) {
 	e.callbacksLock.Lock()
 	defer e.callbacksLock.Unlock()
 

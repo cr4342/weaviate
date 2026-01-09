@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -13,11 +13,15 @@ package rest
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"os"
+	"path/filepath"
 	"time"
 
+	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
+
 	"github.com/weaviate/weaviate/adapters/handlers/graphql"
 	"github.com/weaviate/weaviate/adapters/handlers/graphql/utils"
 	"github.com/weaviate/weaviate/adapters/handlers/rest/state"
@@ -27,6 +31,7 @@ import (
 	"github.com/weaviate/weaviate/usecases/auth/authentication/oidc"
 	"github.com/weaviate/weaviate/usecases/auth/authorization"
 	"github.com/weaviate/weaviate/usecases/auth/authorization/adminlist"
+	"github.com/weaviate/weaviate/usecases/auth/authorization/rbac"
 	"github.com/weaviate/weaviate/usecases/config"
 	"github.com/weaviate/weaviate/usecases/modules"
 	"github.com/weaviate/weaviate/usecases/traverser"
@@ -41,8 +46,8 @@ import (
 // are only available within there
 var configureServer func(*http.Server, string, string)
 
-func makeUpdateSchemaCall(appState *state.State) func(schema.Schema) {
-	return func(updatedSchema schema.Schema) {
+func makeUpdateSchemaCall(appState *state.State) func(aliases schema.SchemaWithAliases) {
+	return func(updatedSchema schema.SchemaWithAliases) {
 		if appState.ServerConfig.Config.DisableGraphQL {
 			return
 		}
@@ -58,7 +63,7 @@ func makeUpdateSchemaCall(appState *state.State) func(schema.Schema) {
 			appState.Modules,
 			appState.Authorizer,
 		)
-		if err != nil && err != utils.ErrEmptySchema {
+		if err != nil && !errors.Is(err, utils.ErrEmptySchema) {
 			appState.Logger.WithField("action", "graphql_rebuild").
 				WithError(err).Error("could not (re)build graphql provider")
 		}
@@ -66,7 +71,7 @@ func makeUpdateSchemaCall(appState *state.State) func(schema.Schema) {
 	}
 }
 
-func rebuildGraphQL(updatedSchema schema.Schema, logger logrus.FieldLogger,
+func rebuildGraphQL(updatedSchema schema.SchemaWithAliases, logger logrus.FieldLogger,
 	config config.Config, traverser *traverser.Traverser, modulesProvider *modules.Provider, authorizer authorization.Authorizer,
 ) (graphql.GraphQL, error) {
 	updatedGraphQL, err := graphql.Build(&updatedSchema, traverser, logger, config, modulesProvider, authorizer)
@@ -82,7 +87,7 @@ func rebuildGraphQL(updatedSchema schema.Schema, logger logrus.FieldLogger,
 // middleware will still be able to provide the user with a valuable error
 // message, even when OIDC is globally disabled.
 func configureOIDC(appState *state.State) *oidc.Client {
-	c, err := oidc.New(appState.ServerConfig.Config)
+	c, err := oidc.New(appState.ServerConfig.Config, appState.Logger)
 	if err != nil {
 		appState.Logger.WithField("action", "oidc_init").WithError(err).Fatal("oidc client could not start up")
 		os.Exit(1)
@@ -91,10 +96,10 @@ func configureOIDC(appState *state.State) *oidc.Client {
 	return c
 }
 
-func configureAPIKey(appState *state.State) *apikey.Client {
-	c, err := apikey.New(appState.ServerConfig.Config)
+func configureAPIKey(appState *state.State) *apikey.ApiKey {
+	c, err := apikey.New(appState.ServerConfig.Config, appState.Logger)
 	if err != nil {
-		appState.Logger.WithField("action", "oidc_init").WithError(err).Fatal("oidc client could not start up")
+		appState.Logger.WithField("action", "api_keys_init").WithError(err).Fatal("apikey client could not start up")
 		os.Exit(1)
 	}
 
@@ -108,19 +113,33 @@ func configureAnonymousAccess(appState *state.State) *anonymous.Client {
 	return anonymous.New(appState.ServerConfig.Config)
 }
 
-func configureAuthorizer(appState *state.State, authorizer authorization.Authorizer) error {
-	// if rbac enforcer enabled, start forcing all requests using the casbin enforcer
+func configureAuthorizer(appState *state.State) error {
 	if appState.ServerConfig.Config.Authorization.Rbac.Enabled {
-		appState.Authorizer = authorizer
-		return nil
-	}
+		// if rbac enforcer enabled, start forcing all requests using the casbin enforcer
+		rbacController, err := rbac.New(
+			filepath.Join(appState.ServerConfig.Config.Persistence.DataPath, config.DefaultRaftDir),
+			appState.ServerConfig.Config.Authorization.Rbac, appState.ServerConfig.Config.Authentication,
+			appState.Logger)
+		if err != nil {
+			return fmt.Errorf("can't init casbin %w", err)
+		}
 
-	if appState.ServerConfig.Config.Authorization.AdminList.Enabled {
+		appState.AuthzController = rbacController
+		appState.AuthzSnapshotter = rbacController
+		appState.RBAC = rbacController
+		appState.Authorizer = rbacController
+	} else if appState.ServerConfig.Config.Authorization.AdminList.Enabled {
 		appState.Authorizer = adminlist.New(appState.ServerConfig.Config.Authorization.AdminList)
-		return nil
+	} else {
+		appState.Authorizer = &authorization.DummyAuthorizer{}
 	}
 
-	appState.Authorizer = &authorization.DummyAuthorizer{}
+	if appState.ServerConfig.Config.Authorization.Rbac.Enabled && appState.RBAC == nil {
+		// this in general shall not happen, it's to catch cases were RBAC expected but we weren't able
+		// to assign it.
+		return fmt.Errorf("RBAC is expected to be enabled, but the controller wasn't initialized")
+	}
+
 	return nil
 }
 

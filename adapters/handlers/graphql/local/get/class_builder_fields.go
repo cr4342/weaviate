@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -12,7 +12,7 @@
 package get
 
 import (
-	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
@@ -20,10 +20,11 @@ import (
 	"github.com/weaviate/weaviate/usecases/auth/authorization"
 	moduleadditional "github.com/weaviate/weaviate/usecases/modulecomponents/additional"
 
-	"github.com/tailor-inc/graphql"
-	"github.com/tailor-inc/graphql/language/ast"
+	"github.com/tailor-platform/graphql"
+	"github.com/tailor-platform/graphql/language/ast"
 	"github.com/weaviate/weaviate/adapters/handlers/graphql/descriptions"
 	"github.com/weaviate/weaviate/adapters/handlers/graphql/local/common_filters"
+	restCtx "github.com/weaviate/weaviate/adapters/handlers/rest/context"
 	"github.com/weaviate/weaviate/entities/additional"
 	"github.com/weaviate/weaviate/entities/dto"
 	enterrors "github.com/weaviate/weaviate/entities/errors"
@@ -330,7 +331,7 @@ func (r *resolver) makeResolveGetClass(className string) graphql.FieldResolveFn 
 }
 
 func (r *resolver) resolveGet(p graphql.ResolveParams, className string) (interface{}, error) {
-	principal := principalFromContext(p.Context)
+	principal := restCtx.GetPrincipalFromContext(p.Context)
 
 	source, ok := p.Source.(map[string]interface{})
 	if !ok {
@@ -347,7 +348,7 @@ func (r *resolver) resolveGet(p graphql.ResolveParams, className string) (interf
 		tenant = tk.(string)
 	}
 
-	if err := r.authorizer.Authorize(principal, authorization.READ, authorization.ShardsData(className, tenant)...); err != nil {
+	if err := r.authorizer.Authorize(p.Context, principal, authorization.READ, authorization.ShardsData(className, tenant)...); err != nil {
 		return nil, err
 	}
 
@@ -375,7 +376,7 @@ func (r *resolver) resolveGet(p graphql.ResolveParams, className string) (interf
 	}
 	allPropsToAuthorize := append(properties, groupByProperties...)
 	for _, property := range allPropsToAuthorize {
-		if err := common_filters.AuthorizeProperty(r.authorizer, &property, principal); err != nil {
+		if err := common_filters.AuthorizeProperty(p.Context, r.authorizer, &property, principal); err != nil {
 			return nil, err
 		}
 	}
@@ -387,10 +388,10 @@ func (r *resolver) resolveGet(p graphql.ResolveParams, className string) (interf
 
 	filters, err := common_filters.ExtractFilters(p.Args, p.Info.FieldName)
 	if err != nil {
-		return nil, fmt.Errorf("could not extract filters: %s", err)
+		return nil, fmt.Errorf("could not extract filters: %w", err)
 	}
 	if filters != nil {
-		if err = common_filters.AuthorizeFilters(r.authorizer, filters.Root, principal); err != nil {
+		if err = common_filters.AuthorizeFilters(p.Context, r.authorizer, filters.Root, principal); err != nil {
 			return nil, err
 		}
 	}
@@ -400,7 +401,7 @@ func (r *resolver) resolveGet(p graphql.ResolveParams, className string) (interf
 	if nearVector, ok := p.Args["nearVector"]; ok {
 		p, targetCombination, err := common_filters.ExtractNearVector(nearVector.(map[string]interface{}), nil)
 		if err != nil {
-			return nil, fmt.Errorf("failed to extract nearVector params: %s", err)
+			return nil, fmt.Errorf("failed to extract nearVector params: %w", err)
 		}
 		nearVectorParams = &p
 		targetVectorCombination = targetCombination
@@ -410,7 +411,7 @@ func (r *resolver) resolveGet(p graphql.ResolveParams, className string) (interf
 	if nearObject, ok := p.Args["nearObject"]; ok {
 		p, targetCombination, err := common_filters.ExtractNearObject(nearObject.(map[string]interface{}))
 		if err != nil {
-			return nil, fmt.Errorf("failed to extract nearObject params: %s", err)
+			return nil, fmt.Errorf("failed to extract nearObject params: %w", err)
 		}
 		nearObjectParams = &p
 		targetVectorCombination = targetCombination
@@ -558,15 +559,6 @@ func extractGroup(args map[string]interface{}) *dto.GroupParams {
 		Strategy: strategy,
 		Force:    float32(force),
 	}
-}
-
-func principalFromContext(ctx context.Context) *models.Principal {
-	principal := ctx.Value("principal")
-	if principal == nil {
-		return nil
-	}
-
-	return principal.(*models.Principal)
 }
 
 func isPrimitive(selectionSet *ast.SelectionSet) bool {
@@ -843,7 +835,7 @@ func extractInlineFragment(class string, fragment *ast.InlineFragment,
 	}
 
 	if className == "Beacon" {
-		return result, fmt.Errorf("retrieving cross-refs by beacon is not supported yet - coming soon!")
+		return result, errors.New("retrieving cross-refs by beacon is not supported yet - coming soon!")
 	}
 
 	subProperties, additionalProperties, _, err := extractProperties(class, fragment.SelectionSet, fragments, modulesProvider)
@@ -886,7 +878,7 @@ func extractFragmentSpread(class string, spread *ast.FragmentSpread,
 }
 
 // It seems there's no proper way to extract this info unfortunately:
-// https://github.com/tailor-inc/graphql/issues/455
+// https://github.com/tailor-platform/graphql/issues/455
 func hackyWorkaroundToExtractClassName(def ast.Definition, name string) (string, error) {
 	loc := def.GetLoc()
 	raw := loc.Source.Body[loc.Start:loc.End]

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -15,7 +15,7 @@ import (
 	"context"
 	"testing"
 
-	test_suits "acceptance_tests_with_client/named_vectors_tests/test_suits"
+	"acceptance_tests_with_client/named_vectors_tests/test_suits"
 
 	"github.com/stretchr/testify/require"
 	"github.com/weaviate/weaviate/test/docker"
@@ -29,8 +29,10 @@ func TestNamedVectors_SingleNode(t *testing.T) {
 		require.NoError(t, compose.Terminate(ctx))
 	}()
 	endpoint := compose.GetWeaviate().URI()
-	t.Run("tests", test_suits.AllTests(endpoint))
+	t.Run("tests", test_suits.AllTests(endpoint, false))
 	t.Run("legacy tests", test_suits.AllLegacyTests(endpoint))
+	t.Run("mixed vector tests", test_suits.AllMixedVectorsTests(endpoint))
+	t.Run("restart", test_suits.AllWithRestart(compose))
 }
 
 func TestNamedVectors_SingleNode_AsyncIndexing(t *testing.T) {
@@ -41,25 +43,18 @@ func TestNamedVectors_SingleNode_AsyncIndexing(t *testing.T) {
 		require.NoError(t, compose.Terminate(ctx))
 	}()
 	endpoint := compose.GetWeaviate().URI()
-	t.Run("tests", test_suits.AllTests(endpoint))
+	t.Run("tests", test_suits.AllTests(endpoint, true))
 	t.Run("legacy tests", test_suits.AllLegacyTests(endpoint))
-}
-
-func TestNamedVectors_SingleNode_Restart(t *testing.T) {
-	ctx := context.Background()
-	compose, err := createSingleNodeEnvironment(ctx)
-	require.NoError(t, err)
-	defer func() {
-		require.NoError(t, compose.Terminate(ctx))
-	}()
-	t.Run("restart", test_suits.TestRestart(compose))
+	t.Run("mixed vector tests", test_suits.AllMixedVectorsTests(endpoint))
+	t.Run("async indexing tests", test_suits.AsyncIndexigTests(endpoint))
+	t.Run("restart", test_suits.AllWithRestart(compose))
 }
 
 func createSingleNodeEnvironment(ctx context.Context) (compose *docker.DockerCompose, err error) {
 	compose, err = test_suits.ComposeModules().
 		WithWeaviate().
 		Start(ctx)
-	return
+	return compose, err
 }
 
 func createSingleNodeEnvironmentAsyncIndexing(ctx context.Context) (compose *docker.DockerCompose, err error) {
@@ -68,5 +63,5 @@ func createSingleNodeEnvironmentAsyncIndexing(ctx context.Context) (compose *doc
 		WithWeaviateEnv("ASYNC_INDEXING_STALE_TIMEOUT", "1s").
 		WithWeaviate().
 		Start(ctx)
-	return
+	return compose, err
 }

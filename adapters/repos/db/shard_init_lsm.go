@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -27,6 +27,7 @@ import (
 	"github.com/weaviate/weaviate/adapters/repos/db/roaringset"
 	enterrors "github.com/weaviate/weaviate/entities/errors"
 	"github.com/weaviate/weaviate/entities/models"
+	"github.com/weaviate/weaviate/usecases/config"
 )
 
 func (s *Shard) initNonVector(ctx context.Context, class *models.Class) error {
@@ -38,12 +39,6 @@ func (s *Shard) initNonVector(ctx context.Context, class *models.Class) error {
 			"duration": took,
 		}).Debugf("loaded non-vector (lsm, object, inverted) in %s for shard %q", took, s.ID())
 	}()
-
-	// init the store itself synchronously
-	err := s.initLSMStore()
-	if err != nil {
-		return fmt.Errorf("init shard %q: lsm store: %w", s.ID(), err)
-	}
 
 	// the shard versioner is also dependency of some of the bucket
 	// initializations, so it also needs to happen synchronously
@@ -89,21 +84,32 @@ func (s *Shard) initNonVector(ctx context.Context, class *models.Class) error {
 	// the other initializations going on here.
 	s.initProperties(eg, class)
 
-	err = eg.Wait()
+	err := eg.Wait()
 	if err != nil {
 		// annotate error with shard id only once, all inner functions should only
 		// annotate what they do, but not repeat the shard id.
 		return fmt.Errorf("init shard %q: %w", s.ID(), err)
 	}
 
-	// Object bucket must be available, initHashTree depends on it
+	// Object bucket must be available, initAsyncReplication depends on it
 	if s.index.asyncReplicationEnabled() {
-		err = s.initHashTree(ctx)
+		s.asyncReplicationRWMux.Lock()
+		defer s.asyncReplicationRWMux.Unlock()
+
+		err = s.initAsyncReplication()
 		if err != nil {
-			return fmt.Errorf("init shard %q: shard hashtree: %w", s.ID(), err)
+			return fmt.Errorf("init async replication on shard %q: %w", s.ID(), err)
 		}
 	} else if s.index.replicationEnabled() {
 		s.index.logger.Infof("async replication disabled on shard %q", s.ID())
+	}
+
+	// check if we need to set Inverted Index config to use BlockMax inverted format for new properties
+	// TODO(amourao): this is a temporary solution, we need to update the inverted index config in the schema as well
+	// right now, this is done as part of the migration process, but we need to find a way of dealing with MT indices
+	// where some shards are using the old format and some shards are using the new format
+	if !s.usingBlockMaxWAND && config.DefaultUsingBlockMaxWAND {
+		s.usingBlockMaxWAND = s.areAllSearchableBucketsBlockMax()
 	}
 
 	return nil
@@ -115,9 +121,15 @@ func (s *Shard) initLSMStore() error {
 		"index": s.index.ID(),
 		"class": s.index.Config.ClassName,
 	})
+
 	var metrics *lsmkv.Metrics
+	var err error
+
 	if s.promMetrics != nil {
-		metrics = lsmkv.NewMetrics(s.promMetrics, string(s.index.Config.ClassName), s.name)
+		metrics, err = lsmkv.NewMetrics(s.promMetrics, string(s.index.Config.ClassName), s.name)
+		if err != nil {
+			return fmt.Errorf("init lsmkv metrics: %w", err)
+		}
 	}
 
 	store, err := lsmkv.New(s.pathLSM(), s.path(), annotatedLogger, metrics,
@@ -134,17 +146,12 @@ func (s *Shard) initLSMStore() error {
 }
 
 func (s *Shard) initObjectBucket(ctx context.Context) error {
-	opts := []lsmkv.BucketOption{
-		lsmkv.WithStrategy(lsmkv.StrategyReplace),
-		lsmkv.WithSecondaryIndices(2),
-		lsmkv.WithPread(s.index.Config.AvoidMMap),
+	opts := s.makeDefaultBucketOptions(lsmkv.StrategyReplace,
+		lsmkv.WithSecondaryIndices(1),
 		lsmkv.WithKeepTombstones(true),
-		s.dynamicMemtableSizing(),
-		s.memtableDirtyConfig(),
-		lsmkv.WithAllocChecker(s.index.allocChecker),
-		lsmkv.WithMaxSegmentSize(s.index.Config.MaxSegmentSize),
-		s.segmentCleanupConfig(),
-	}
+		lsmkv.WithCalcCountNetAdditions(true),
+		lsmkv.WithLazySegmentLoading(false), // always load
+	)
 
 	if s.metrics != nil && !s.metrics.grouped {
 		// If metrics are grouped we cannot observe the count of an individual
@@ -153,6 +160,7 @@ func (s *Shard) initObjectBucket(ctx context.Context) error {
 		// details.
 		opts = append(opts, lsmkv.WithMonitorCount())
 	}
+
 	err := s.store.CreateOrLoadBucket(ctx, helpers.ObjectsBucketLSM, opts...)
 	if err != nil {
 		return fmt.Errorf("create objects bucket: %w", err)
@@ -178,7 +186,8 @@ func (s *Shard) initIndexCounterVersionerAndBitmapFactory() error {
 		return fmt.Errorf("init index counter: %w", err)
 	}
 	s.counter = counter
-	s.bitmapFactory = roaringset.NewBitmapFactory(s.counter.Get, s.index.logger)
+	// counter is incremented whenever new docID is fetched, therefore last docID is lower by 1
+	s.bitmapFactory = roaringset.NewBitmapFactory(s.bitmapBufPool, func() uint64 { return s.counter.Get() - 1 })
 
 	dataPresent := s.counter.PreviewNext() != 0
 	versionPath := path.Join(s.path(), "version")

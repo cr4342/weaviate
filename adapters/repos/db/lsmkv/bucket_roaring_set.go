@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -23,10 +23,10 @@ func (b *Bucket) RoaringSetAddOne(key []byte, value uint64) error {
 		return err
 	}
 
-	b.flushLock.RLock()
-	defer b.flushLock.RUnlock()
+	active, release := b.getActiveMemtableForWrite()
+	defer release()
 
-	return b.active.roaringSetAddOne(key, value)
+	return active.roaringSetAddOne(key, value)
 }
 
 func (b *Bucket) RoaringSetRemoveOne(key []byte, value uint64) error {
@@ -34,10 +34,10 @@ func (b *Bucket) RoaringSetRemoveOne(key []byte, value uint64) error {
 		return err
 	}
 
-	b.flushLock.RLock()
-	defer b.flushLock.RUnlock()
+	active, release := b.getActiveMemtableForWrite()
+	defer release()
 
-	return b.active.roaringSetRemoveOne(key, value)
+	return active.roaringSetRemoveOne(key, value)
 }
 
 func (b *Bucket) RoaringSetAddList(key []byte, values []uint64) error {
@@ -45,10 +45,10 @@ func (b *Bucket) RoaringSetAddList(key []byte, values []uint64) error {
 		return err
 	}
 
-	b.flushLock.RLock()
-	defer b.flushLock.RUnlock()
+	active, release := b.getActiveMemtableForWrite()
+	defer release()
 
-	return b.active.roaringSetAddList(key, values)
+	return active.roaringSetAddList(key, values)
 }
 
 func (b *Bucket) RoaringSetAddBitmap(key []byte, bm *sroar.Bitmap) error {
@@ -56,44 +56,55 @@ func (b *Bucket) RoaringSetAddBitmap(key []byte, bm *sroar.Bitmap) error {
 		return err
 	}
 
-	b.flushLock.RLock()
-	defer b.flushLock.RUnlock()
+	active, release := b.getActiveMemtableForWrite()
+	defer release()
 
-	return b.active.roaringSetAddBitmap(key, bm)
+	return active.roaringSetAddBitmap(key, bm)
 }
 
-func (b *Bucket) RoaringSetGet(key []byte) (*sroar.Bitmap, error) {
+func (b *Bucket) RoaringSetGet(key []byte) (bm *sroar.Bitmap, release func(), err error) {
 	if err := CheckStrategyRoaringSet(b.strategy); err != nil {
-		return nil, err
+		return nil, noopRelease, err
 	}
 
-	b.flushLock.RLock()
-	defer b.flushLock.RUnlock()
+	view := b.getConsistentView()
+	defer view.Release()
 
-	segments, err := b.disk.roaringSetGet(key)
+	return b.roaringSetGetFromConsistentView(view, key)
+}
+
+func (b *Bucket) roaringSetGetFromConsistentView(
+	view BucketConsistentView, key []byte,
+) (bm *sroar.Bitmap, release func(), err error) {
+	layers, release, err := b.disk.roaringSetGet(key, view.Disk)
 	if err != nil {
-		return nil, err
+		return nil, noopRelease, err
 	}
+	defer func() {
+		if err != nil {
+			release()
+		}
+	}()
 
-	if b.flushing != nil {
-		flushing, err := b.flushing.roaringSetGet(key)
+	if view.Flushing != nil {
+		flushing, err := view.Flushing.roaringSetGet(key)
 		if err != nil {
 			if !errors.Is(err, lsmkv.NotFound) {
-				return nil, err
+				return nil, noopRelease, err
 			}
 		} else {
-			segments = append(segments, flushing)
+			layers = append(layers, flushing)
 		}
 	}
 
-	memtable, err := b.active.roaringSetGet(key)
+	activeBM, err := view.Active.roaringSetGet(key)
 	if err != nil {
 		if !errors.Is(err, lsmkv.NotFound) {
-			return nil, err
+			return nil, noopRelease, err
 		}
 	} else {
-		segments = append(segments, memtable)
+		layers = append(layers, activeBM)
 	}
 
-	return segments.Flatten(), nil
+	return layers.Flatten(false), release, nil
 }

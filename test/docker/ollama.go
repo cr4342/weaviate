@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -38,7 +38,7 @@ func startOllama(ctx context.Context, networkName, hostname, model string) (*Doc
 	port := nat.Port("11434/tcp")
 	container, err := testcontainers.GenericContainer(ctx, testcontainers.GenericContainerRequest{
 		ContainerRequest: testcontainers.ContainerRequest{
-			Image:    "ollama/ollama:0.5.0",
+			Image:    "ollama/ollama:0.12.11",
 			Hostname: hostname,
 			Networks: []string{networkName},
 			NetworkAliases: map[string][]string{
@@ -59,11 +59,7 @@ func startOllama(ctx context.Context, networkName, hostname, model string) (*Doc
 		// pull a given model
 		_, _, err = container.Exec(ctx, []string{"ollama", "pull", model})
 		if err != nil {
-			return nil, fmt.Errorf("failed to pull model %s: %s", model, err)
-		}
-		_, _, err = container.Exec(ctx, []string{"ollama", "run", model})
-		if err != nil {
-			return nil, fmt.Errorf("failed to run model %s: %s", model, err)
+			return nil, fmt.Errorf("failed to pull model %s: %w", model, err)
 		}
 	}
 	uri, err := container.PortEndpoint(ctx, port, "")

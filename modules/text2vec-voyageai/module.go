@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -13,7 +13,6 @@ package modvoyageai
 
 import (
 	"context"
-	"net/http"
 	"os"
 	"time"
 
@@ -42,12 +41,16 @@ var batchSettings = batch.Settings{
 	MaxObjectsPerBatch: 128, //  https://docs.voyageai.com/docs/embeddings#python-api
 	MaxTokensPerBatch: func(cfg moduletools.ClassConfig) int {
 		model := ent.NewClassSettings(cfg).Model()
-		if model == "voyage-2" {
+		switch model {
+		case "voyage-2":
 			return 320000
-		} else if model == "voyage-large-2" || model == "voyage-code-2" {
+		case "voyage-large-2", "voyage-code-2":
 			return 120000
+		case "voyage-3", "voyage-3-lite", "voyage-3-large", "voyage-3.5", "voyage-3.5-lite", "voyage-context-3":
+			return 160000
+		default:
+			return 120000 // unknown model, use the smallest limit
 		}
-		return 120000 // unknown model, use the smallest limit
 	},
 	HasTokenLimit:    true,
 	ReturnsRateLimit: true,
@@ -72,7 +75,7 @@ func (m *VoyageAIModule) Name() string {
 }
 
 func (m *VoyageAIModule) Type() modulecapabilities.ModuleType {
-	return modulecapabilities.Text2MultiVec
+	return modulecapabilities.Text2ManyVec
 }
 
 func (m *VoyageAIModule) Init(ctx context.Context,
@@ -127,11 +130,6 @@ func (m *VoyageAIModule) initVectorizer(ctx context.Context, timeout time.Durati
 
 func (m *VoyageAIModule) initAdditionalPropertiesProvider() error {
 	m.additionalPropertiesProvider = additional.NewText2VecProvider()
-	return nil
-}
-
-func (m *VoyageAIModule) RootHandler() http.Handler {
-	// TODO: remove once this is a capability interface
 	return nil
 }
 

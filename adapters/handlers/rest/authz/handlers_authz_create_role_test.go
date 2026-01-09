@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -20,12 +20,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"github.com/weaviate/weaviate/usecases/schema"
+
 	"github.com/weaviate/weaviate/adapters/handlers/rest/operations/authz"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/usecases/auth/authorization"
 	"github.com/weaviate/weaviate/usecases/auth/authorization/conv"
-	"github.com/weaviate/weaviate/usecases/auth/authorization/mocks"
-	schemaMocks "github.com/weaviate/weaviate/usecases/schema/mocks"
 )
 
 func TestCreateRoleSuccess(t *testing.T) {
@@ -40,6 +40,7 @@ func TestCreateRoleSuccess(t *testing.T) {
 			name:      "all are *",
 			principal: &models.Principal{Username: "user1"},
 			params: authz.CreateRoleParams{
+				HTTPRequest: req,
 				Body: &models.Role{
 					Name: String("newRole"),
 					Permissions: []*models.Permission{
@@ -55,6 +56,7 @@ func TestCreateRoleSuccess(t *testing.T) {
 			name:      "collection checks",
 			principal: &models.Principal{Username: "user1"},
 			params: authz.CreateRoleParams{
+				HTTPRequest: req,
 				Body: &models.Role{
 					Name: String("newRole"),
 					Permissions: []*models.Permission{
@@ -72,12 +74,13 @@ func TestCreateRoleSuccess(t *testing.T) {
 			name:      "collection and tenant checks",
 			principal: &models.Principal{Username: "user1"},
 			params: authz.CreateRoleParams{
+				HTTPRequest: req,
 				Body: &models.Role{
 					Name: String("newRole"),
 					Permissions: []*models.Permission{
 						{
 							Action: String(authorization.CreateCollections),
-							Collections: &models.PermissionCollections{
+							Tenants: &models.PermissionTenants{
 								Collection: String("ABC"),
 								Tenant:     String("Tenant1"),
 							},
@@ -90,12 +93,13 @@ func TestCreateRoleSuccess(t *testing.T) {
 			name:      "* collections and tenant checks",
 			principal: &models.Principal{Username: "user1"},
 			params: authz.CreateRoleParams{
+				HTTPRequest: req,
 				Body: &models.Role{
 					Name: String("newRole"),
 					Permissions: []*models.Permission{
 						{
 							Action: String(authorization.CreateCollections),
-							Collections: &models.PermissionCollections{
+							Tenants: &models.PermissionTenants{
 								Tenant: String("Tenant1"),
 							},
 						},
@@ -107,14 +111,14 @@ func TestCreateRoleSuccess(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			authorizer := mocks.NewAuthorizer(t)
-			controller := mocks.NewController(t)
-			schemaReader := schemaMocks.NewSchemaGetter(t)
+			authorizer := authorization.NewMockAuthorizer(t)
+			controller := NewMockControllerAndGetUsers(t)
+			schemaReader := schema.NewMockSchemaGetter(t)
 			logger, _ := test.NewNullLogger()
 
-			authorizer.On("Authorize", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+			authorizer.On("Authorize", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 			controller.On("GetRoles", *tt.params.Body.Name).Return(map[string][]authorization.Policy{}, nil)
-			controller.On("UpsertRolesPermissions", mock.Anything).Return(nil)
+			controller.On("CreateRolesPermissions", mock.Anything).Return(nil)
 
 			h := &authZHandlers{
 				authorizer:   authorizer,
@@ -131,12 +135,13 @@ func TestCreateRoleSuccess(t *testing.T) {
 }
 
 func TestCreateRoleConflict(t *testing.T) {
-	authorizer := mocks.NewAuthorizer(t)
-	controller := mocks.NewController(t)
+	authorizer := authorization.NewMockAuthorizer(t)
+	controller := NewMockControllerAndGetUsers(t)
 	logger, _ := test.NewNullLogger()
 
 	principal := &models.Principal{Username: "user1"}
 	params := authz.CreateRoleParams{
+		HTTPRequest: req,
 		Body: &models.Role{
 			Name: String("newRole"),
 			Permissions: []*models.Permission{
@@ -147,7 +152,7 @@ func TestCreateRoleConflict(t *testing.T) {
 			},
 		},
 	}
-	authorizer.On("Authorize", principal, authorization.CREATE, authorization.Roles("newRole")[0]).Return(nil)
+	authorizer.On("Authorize", mock.Anything, principal, authorization.VerbWithScope(authorization.CREATE, authorization.ROLE_SCOPE_ALL), authorization.Roles("newRole")[0]).Return(nil)
 	controller.On("GetRoles", *params.Body.Name).Return(map[string][]authorization.Policy{"newRole": {}}, nil)
 
 	h := &authZHandlers{
@@ -173,6 +178,7 @@ func TestCreateRoleBadRequest(t *testing.T) {
 		{
 			name: "role name is required",
 			params: authz.CreateRoleParams{
+				HTTPRequest: req,
 				Body: &models.Role{
 					Name: String(""),
 					Permissions: []*models.Permission{
@@ -186,8 +192,25 @@ func TestCreateRoleBadRequest(t *testing.T) {
 			expectedError: "role name is required",
 		},
 		{
+			name: "invalid role name",
+			params: authz.CreateRoleParams{
+				HTTPRequest: req,
+				Body: &models.Role{
+					Name: String("something/wrong"),
+					Permissions: []*models.Permission{
+						{
+							Action:      String(authorization.CreateCollections),
+							Collections: &models.PermissionCollections{},
+						},
+					},
+				},
+			},
+			expectedError: "role name is invalid",
+		},
+		{
 			name: "invalid permission",
 			params: authz.CreateRoleParams{
+				HTTPRequest: req,
 				Body: &models.Role{
 					Name: String("someRole"),
 					Permissions: []*models.Permission{
@@ -197,11 +220,12 @@ func TestCreateRoleBadRequest(t *testing.T) {
 					},
 				},
 			},
-			expectedError: "invalid permission",
+			expectedError: "invalid role",
 		},
 		{
 			name: "cannot create role with the same name as builtin role",
 			params: authz.CreateRoleParams{
+				HTTPRequest: req,
 				Body: &models.Role{
 					Name: &authorization.BuiltInRoles[0],
 					Permissions: []*models.Permission{
@@ -212,21 +236,21 @@ func TestCreateRoleBadRequest(t *testing.T) {
 					},
 				},
 			},
-			expectedError: "you can not create role with the same name as builtin role",
+			expectedError: "you cannot create role with the same name as built-in role",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			authorizer := mocks.NewAuthorizer(t)
-			controller := mocks.NewController(t)
-			schemaReader := schemaMocks.NewSchemaGetter(t)
+			authorizer := authorization.NewMockAuthorizer(t)
+			controller := NewMockControllerAndGetUsers(t)
+			schemaReader := schema.NewMockSchemaGetter(t)
 			logger, _ := test.NewNullLogger()
 
 			if tt.expectedError == "" {
-				authorizer.On("Authorize", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+				authorizer.On("Authorize", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
 				controller.On("GetRoles", *tt.params.Body.Name).Return(map[string][]authorization.Policy{}, nil)
-				controller.On("UpsertRolesPermissions", mock.Anything).Return(tt.upsertErr)
+				controller.On("upsertRolesPermissions", mock.Anything).Return(tt.upsertErr)
 			}
 
 			h := &authZHandlers{
@@ -259,6 +283,7 @@ func TestCreateRoleForbidden(t *testing.T) {
 		{
 			name: "authorization error",
 			params: authz.CreateRoleParams{
+				HTTPRequest: req,
 				Body: &models.Role{
 					Name: String("newRole"),
 					Permissions: []*models.Permission{
@@ -277,11 +302,14 @@ func TestCreateRoleForbidden(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			authorizer := mocks.NewAuthorizer(t)
-			controller := mocks.NewController(t)
+			authorizer := authorization.NewMockAuthorizer(t)
+			controller := NewMockControllerAndGetUsers(t)
 			logger, _ := test.NewNullLogger()
 
-			authorizer.On("Authorize", tt.principal, authorization.CREATE, authorization.Roles(*tt.params.Body.Name)[0]).Return(tt.authorizeErr)
+			authorizer.On("Authorize", mock.Anything, tt.principal, authorization.VerbWithScope(authorization.CREATE, authorization.ROLE_SCOPE_ALL), authorization.Roles(*tt.params.Body.Name)[0]).Return(tt.authorizeErr)
+			if tt.authorizeErr != nil {
+				authorizer.On("Authorize", mock.Anything, tt.principal, authorization.VerbWithScope(authorization.CREATE, authorization.ROLE_SCOPE_MATCH), authorization.Roles(*tt.params.Body.Name)[0]).Return(tt.authorizeErr)
+			}
 
 			h := &authZHandlers{
 				authorizer: authorizer,
@@ -312,6 +340,7 @@ func TestCreateRoleInternalServerError(t *testing.T) {
 		{
 			name: "upsert roles permissions error",
 			params: authz.CreateRoleParams{
+				HTTPRequest: req,
 				Body: &models.Role{
 					Name: String("newRole"),
 					Permissions: []*models.Permission{
@@ -330,16 +359,16 @@ func TestCreateRoleInternalServerError(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			authorizer := mocks.NewAuthorizer(t)
-			controller := mocks.NewController(t)
+			authorizer := authorization.NewMockAuthorizer(t)
+			controller := NewMockControllerAndGetUsers(t)
 			logger, _ := test.NewNullLogger()
 
 			policies, err := conv.RolesToPolicies(tt.params.Body)
 			require.Nil(t, err)
 
-			authorizer.On("Authorize", tt.principal, authorization.CREATE, authorization.Roles(*tt.params.Body.Name)[0]).Return(nil)
+			authorizer.On("Authorize", mock.Anything, tt.principal, authorization.VerbWithScope(authorization.CREATE, authorization.ROLE_SCOPE_ALL), authorization.Roles(*tt.params.Body.Name)[0]).Return(nil)
 			controller.On("GetRoles", *tt.params.Body.Name).Return(map[string][]authorization.Policy{}, nil)
-			controller.On("UpsertRolesPermissions", policies).Return(tt.upsertErr)
+			controller.On("CreateRolesPermissions", policies).Return(tt.upsertErr)
 
 			h := &authZHandlers{
 				authorizer: authorizer,
@@ -355,6 +384,35 @@ func TestCreateRoleInternalServerError(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestCreateRoleUnprocessableRegexp(t *testing.T) {
+	authorizer := authorization.NewMockAuthorizer(t)
+	controller := NewMockControllerAndGetUsers(t)
+	logger, _ := test.NewNullLogger()
+
+	params := authz.CreateRoleParams{
+		HTTPRequest: req,
+		Body: &models.Role{
+			Name: String("newRole"),
+			Permissions: []*models.Permission{
+				{
+					Action:      String(authorization.CreateCollections),
+					Collections: &models.PermissionCollections{Collection: String("/[a-z+/")},
+				},
+			},
+		},
+	}
+
+	h := &authZHandlers{
+		authorizer: authorizer,
+		controller: controller,
+		logger:     logger,
+	}
+	res := h.createRole(params, &models.Principal{Username: "user1"})
+	_, ok := res.(*authz.CreateRoleUnprocessableEntity)
+	assert.True(t, ok)
+	assert.Contains(t, res.(*authz.CreateRoleUnprocessableEntity).Payload.Error[0].Message, "role permissions are invalid")
 }
 
 func String(s string) *string {

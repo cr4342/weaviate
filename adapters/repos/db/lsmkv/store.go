@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -22,14 +22,14 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
-	enterrors "github.com/weaviate/weaviate/entities/errors"
-	entsentry "github.com/weaviate/weaviate/entities/sentry"
-
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
+
+	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
 	"github.com/weaviate/weaviate/entities/cyclemanager"
 	"github.com/weaviate/weaviate/entities/errorcompounder"
+	enterrors "github.com/weaviate/weaviate/entities/errors"
+	entsentry "github.com/weaviate/weaviate/entities/sentry"
 	"github.com/weaviate/weaviate/entities/storagestate"
 	wsync "github.com/weaviate/weaviate/entities/sync"
 )
@@ -103,17 +103,9 @@ func (s *Store) UpdateBucketsStatus(targetStatus storagestate.Status) error {
 	defer s.bucketAccessLock.RUnlock()
 
 	for _, b := range s.bucketsByName {
-		if b == nil {
-			continue
+		if b != nil {
+			b.UpdateStatus(targetStatus)
 		}
-
-		b.UpdateStatus(targetStatus)
-	}
-
-	if targetStatus == storagestate.StatusReadOnly {
-		s.logger.WithField("action", "lsm_compaction").
-			WithField("path", s.dir).
-			Warn("compaction halted due to shard READONLY status")
 	}
 
 	return nil
@@ -128,6 +120,10 @@ func (s *Store) init() error {
 
 func (s *Store) bucketDir(bucketName string) string {
 	return path.Join(s.dir, bucketName)
+}
+
+func (s *Store) GetDir() string {
+	return s.dir
 }
 
 // CreateOrLoadBucket registers a bucket with the given name. If state on disk
@@ -240,6 +236,25 @@ func (s *Store) Shutdown(ctx context.Context) error {
 	return eg.Wait()
 }
 
+func (s *Store) ShutdownBucket(ctx context.Context, bucketName string) error {
+	s.closeLock.RLock()
+	defer s.closeLock.RUnlock()
+
+	s.bucketAccessLock.Lock()
+	defer s.bucketAccessLock.Unlock()
+
+	bucket, ok := s.bucketsByName[bucketName]
+	if !ok {
+		return fmt.Errorf("shutdown bucket %q of store %q: bucket not found", bucketName, s.dir)
+	}
+	if err := bucket.Shutdown(ctx); err != nil {
+		return errors.Wrapf(err, "shutdown bucket %q of store %q", bucketName, s.dir)
+	}
+	delete(s.bucketsByName, bucketName)
+
+	return nil
+}
+
 func (s *Store) WriteWALs() error {
 	s.closeLock.RLock()
 	defer s.closeLock.RUnlock()
@@ -280,7 +295,7 @@ type rollbackFunc func(context.Context, *Bucket) error
 
 func (s *Store) ListFiles(ctx context.Context, basePath string) ([]string, error) {
 	listFiles := func(ctx context.Context, b *Bucket) (interface{}, error) {
-		basePath, err := filepath.Rel(basePath, b.dir)
+		basePath, err := filepath.Rel(basePath, b.GetDir())
 		if err != nil {
 			return nil, fmt.Errorf("bucket relative path: %w", err)
 		}
@@ -292,11 +307,38 @@ func (s *Store) ListFiles(ctx context.Context, basePath string) ([]string, error
 		return nil, err
 	}
 
-	var files []string
+	migrationFiles, err := s.listMigrationFiles(basePath)
+	if err != nil {
+		return nil, err
+	}
+
+	files := migrationFiles
 	for _, res := range result {
 		files = append(files, res.([]string)...)
 	}
 
+	return files, nil
+}
+
+func (s *Store) listMigrationFiles(basePath string) ([]string, error) {
+	migrationRoot := filepath.Join(s.dir, ".migrations")
+
+	var files []string
+	err := filepath.WalkDir(migrationRoot, func(path string, d os.DirEntry, _ error) error {
+		if d == nil || d.IsDir() {
+			return nil
+		}
+
+		relPath, err := filepath.Rel(basePath, path)
+		if err != nil {
+			return err
+		}
+		files = append(files, relPath)
+		return nil
+	})
+	if err != nil {
+		return nil, errors.Errorf("failed to list files for migrations: %s", err)
+	}
 	return files, nil
 }
 
@@ -318,12 +360,12 @@ func (s *Store) runJobOnBuckets(ctx context.Context,
 		wg.Add(1)
 		b := bucket
 		f := func() {
+			defer wg.Done()
 			status.Lock()
 			defer status.Unlock()
 			res, err := jobFunc(ctx, b)
 			resultQueue <- res
 			status.buckets[b] = err
-			wg.Done()
 		}
 		enterrors.GoWrapper(f, s.logger)
 	}
@@ -412,6 +454,37 @@ func (s *Store) CreateBucket(ctx context.Context, bucketName string,
 	return nil
 }
 
+func (s *Store) replaceBucket(ctx context.Context, replacementBucket *Bucket, replacementBucketName string, bucket *Bucket, bucketName string) (string, string, string, string, error) {
+	replacementBucket.disk.maintenanceLock.Lock()
+	defer replacementBucket.disk.maintenanceLock.Unlock()
+
+	currBucketDir := bucket.dir
+	newBucketDir := bucket.dir + "___del"
+	currReplacementBucketDir := replacementBucket.dir
+	newReplacementBucketDir := currBucketDir
+
+	if err := bucket.Shutdown(ctx); err != nil {
+		return "", "", "", "", errors.Wrapf(err, "failed shutting down bucket old '%s'", bucketName)
+	}
+
+	s.logger.WithField("action", "lsm_replace_bucket").
+		WithField("bucket", bucketName).
+		WithField("replacement_bucket", replacementBucketName).
+		WithField("dir", s.dir).
+		Info("replacing bucket")
+
+	replacementBucket.flushLock.Lock()
+	defer replacementBucket.flushLock.Unlock()
+	if err := os.Rename(currBucketDir, newBucketDir); err != nil {
+		return "", "", "", "", errors.Wrapf(err, "failed moving orig bucket dir '%s'", currBucketDir)
+	}
+	if err := os.Rename(currReplacementBucketDir, newReplacementBucketDir); err != nil {
+		return "", "", "", "", errors.Wrapf(err, "failed moving replacement bucket dir '%s'", currReplacementBucketDir)
+	}
+
+	return currBucketDir, newBucketDir, currReplacementBucketDir, newReplacementBucketDir, nil
+}
+
 // Replaces 1st bucket with 2nd one. Both buckets have to registered in bucketsByName.
 // 2nd bucket swaps the 1st one in bucketsByName using 1st one's name, 2nd one's name is deleted.
 // Dir path of 2nd bucket is changed to dir of 1st bucket as well as all other related paths of
@@ -434,6 +507,7 @@ func (s *Store) ReplaceBuckets(ctx context.Context, bucketName, replacementBucke
 	if bucket == nil {
 		return fmt.Errorf("bucket '%s' not found", bucketName)
 	}
+
 	replacementBucket := s.bucketsByName[replacementBucketName]
 	if replacementBucket == nil {
 		return fmt.Errorf("replacement bucket '%s' not found", replacementBucketName)
@@ -441,24 +515,31 @@ func (s *Store) ReplaceBuckets(ctx context.Context, bucketName, replacementBucke
 	s.bucketsByName[bucketName] = replacementBucket
 	delete(s.bucketsByName, replacementBucketName)
 
-	currBucketDir := bucket.dir
-	newBucketDir := bucket.dir + "___del"
-	currReplacementBucketDir := replacementBucket.dir
-	newReplacementBucketDir := currBucketDir
+	var currBucketDir, newBucketDir, currReplacementBucketDir, newReplacementBucketDir string
+	var err error
+	currBucketDir, newBucketDir, currReplacementBucketDir, newReplacementBucketDir, err = s.replaceBucket(ctx, replacementBucket, replacementBucketName, bucket, bucketName)
+	if err != nil {
+		return errors.Wrapf(err, "failed renaming bucket '%s' to '%s'", bucketName, replacementBucketName)
+	}
 
-	if err := os.Rename(currBucketDir, newBucketDir); err != nil {
-		return errors.Wrapf(err, "failed moving orig bucket dir '%s'", currBucketDir)
+	replacementBucket.flushLock.Lock()
+	defer replacementBucket.flushLock.Unlock()
+
+	if replacementBucket.flushing != nil {
+		return fmt.Errorf("bucket '%s' can not be renamed before flushing", replacementBucketName)
 	}
-	if err := os.Rename(currReplacementBucketDir, newReplacementBucketDir); err != nil {
-		return errors.Wrapf(err, "failed moving replacement bucket dir '%s'", currReplacementBucketDir)
+
+	replacementBucket.dir = newReplacementBucketDir
+
+	mt, err := replacementBucket.createNewActiveMemtable()
+	if err != nil {
+		return fmt.Errorf("switch active memtable: %w", err)
 	}
+	replacementBucket.active = mt
 
 	s.updateBucketDir(bucket, currBucketDir, newBucketDir)
 	s.updateBucketDir(replacementBucket, currReplacementBucketDir, newReplacementBucketDir)
 
-	if err := bucket.Shutdown(ctx); err != nil {
-		return errors.Wrapf(err, "failed shutting down bucket old '%s'", bucketName)
-	}
 	if err := os.RemoveAll(newBucketDir); err != nil {
 		return errors.Wrapf(err, "failed removing dir '%s'", newBucketDir)
 	}
@@ -485,17 +566,38 @@ func (s *Store) RenameBucket(ctx context.Context, bucketName, newBucketName stri
 	if newBucket != nil {
 		return fmt.Errorf("bucket '%s' already exists", newBucketName)
 	}
-	s.bucketsByName[newBucketName] = currBucket
-	delete(s.bucketsByName, bucketName)
+
+	if !currBucket.isReadOnly() {
+		return fmt.Errorf("bucket '%s' must be in %s mode to be renamed", bucketName, storagestate.StatusReadOnly)
+	}
 
 	currBucketDir := currBucket.dir
 	newBucketDir := s.bucketDir(newBucketName)
+
+	currBucket.flushLock.Lock()
+	defer currBucket.flushLock.Unlock()
+
+	if currBucket.flushing != nil {
+		return fmt.Errorf("bucket '%s' can not be renamed before flushing", bucketName)
+	}
+
+	currBucket.dir = newBucketDir
+
+	mt, err := currBucket.createNewActiveMemtable()
+	if err != nil {
+		return fmt.Errorf("switch active memtable: %w", err)
+	}
+	currBucket.active = mt
+
+	s.bucketsByName[newBucketName] = currBucket
+	delete(s.bucketsByName, bucketName)
 
 	if err := os.Rename(currBucketDir, newBucketDir); err != nil {
 		return errors.Wrapf(err, "failed renaming bucket dir '%s' to '%s'", currBucketDir, newBucketDir)
 	}
 
 	s.updateBucketDir(currBucket, currBucketDir, newBucketDir)
+
 	return nil
 }
 
@@ -504,22 +606,11 @@ func (s *Store) updateBucketDir(bucket *Bucket, bucketDir, newBucketDir string) 
 		return strings.Replace(src, bucketDir, newBucketDir, 1)
 	}
 
-	bucket.flushLock.Lock()
-	bucket.dir = newBucketDir
-	if bucket.active != nil {
-		bucket.active.path = updatePath(bucket.active.path)
-		bucket.active.commitlog.path = updatePath(bucket.active.commitlog.path)
-	}
-	if bucket.flushing != nil {
-		bucket.flushing.path = updatePath(bucket.flushing.path)
-		bucket.flushing.commitlog.path = updatePath(bucket.flushing.commitlog.path)
-	}
-	bucket.flushLock.Unlock()
+	segments, release := bucket.disk.getConsistentViewOfSegments()
+	defer release()
 
-	bucket.disk.maintenanceLock.Lock()
 	bucket.disk.dir = newBucketDir
-	for _, segment := range bucket.disk.segments {
-		segment.path = updatePath(segment.path)
+	for _, segment := range segments {
+		segment.setPath(updatePath(segment.getPath()))
 	}
-	bucket.disk.maintenanceLock.Unlock()
 }

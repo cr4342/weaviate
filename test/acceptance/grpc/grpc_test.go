@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -27,7 +27,7 @@ import (
 )
 
 func idByte(id string) []byte {
-	hexInteger, _ := new(big.Int).SetString(strings.Replace(id, "-", "", -1), 16)
+	hexInteger, _ := new(big.Int).SetString(strings.ReplaceAll(id, "-", ""), 16)
 	return hexInteger.Bytes()
 }
 
@@ -46,6 +46,16 @@ func TestGRPC(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, check)
 		assert.Equal(t, grpc_health_v1.HealthCheckResponse_SERVING.Enum().Number(), check.Status.Number())
+	})
+
+	t.Run("Health List", func(t *testing.T) {
+		client := grpc_health_v1.NewHealthClient(conn)
+		list, err := client.List(context.TODO(), &grpc_health_v1.HealthListRequest{})
+		require.NoError(t, err)
+		require.NotNil(t, list)
+		require.NotEmpty(t, list.Statuses)
+		require.NotEmpty(t, list.Statuses["weaviate"])
+		assert.Equal(t, grpc_health_v1.HealthCheckResponse_SERVING.Enum().Number(), list.Statuses["weaviate"].Status.Number())
 	})
 
 	t.Run("Batch import", func(t *testing.T) {
@@ -255,6 +265,17 @@ func TestGRPC(t *testing.T) {
 		require.NotNil(t, resp)
 		require.NotNil(t, resp.GroupByResults)
 		require.Len(t, resp.GroupByResults, 1)
+	})
+
+	t.Run("Aggregate", func(t *testing.T) {
+		resp, err := grpcClient.Aggregate(context.TODO(), &pb.AggregateRequest{
+			Collection:   booksClass.Class,
+			ObjectsCount: true,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		require.NotNil(t, resp.GetSingleResult())
+		require.Equal(t, int64(3), resp.GetSingleResult().GetObjectsCount())
 	})
 
 	t.Run("Batch delete", func(t *testing.T) {

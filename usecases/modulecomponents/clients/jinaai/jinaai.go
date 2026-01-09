@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -23,9 +23,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/weaviate/weaviate/entities/dto"
 	"github.com/weaviate/weaviate/entities/moduletools"
 
-	"github.com/weaviate/weaviate/entities/types"
 	"github.com/weaviate/weaviate/usecases/modulecomponents"
 
 	"github.com/pkg/errors"
@@ -54,46 +54,50 @@ type MultiModalInput struct {
 }
 
 type embeddingsRequest[T []string | []MultiModalInput] struct {
-	Input         T             `json:"input"`
-	Model         string        `json:"model,omitempty"`
-	EmbeddingType embeddingType `json:"embedding_type,omitempty"`
-	Normalized    bool          `json:"normalized,omitempty"`
-	Task          *Task         `json:"task,omitempty"`
-	Dimensions    *int64        `json:"dimensions,omitempty"`
+	Input             T             `json:"input"`
+	Model             string        `json:"model,omitempty"`
+	EmbeddingType     embeddingType `json:"embedding_type,omitempty"`
+	Normalized        *bool         `json:"normalized,omitempty"`
+	Task              *Task         `json:"task,omitempty"`
+	Dimensions        *int64        `json:"dimensions,omitempty"`
+	ReturnMultivector *bool         `json:"return_multivector,omitempty"`
 }
 
 type jinaErrorDetail struct {
 	Detail string `json:"detail,omitempty"` // in case of error detail holds the error message
 }
 
-type embedding[T types.Embedding] struct {
+type embedding[T dto.Embedding] struct {
 	jinaErrorDetail
 	Object string                  `json:"object"`
 	Data   []embeddingData[T]      `json:"data,omitempty"`
 	Usage  *modulecomponents.Usage `json:"usage,omitempty"`
 }
 
-type embeddingData[T types.Embedding] struct {
-	Object    string `json:"object"`
-	Index     int    `json:"index"`
-	Embedding T      `json:"embedding"`
+type embeddingData[T dto.Embedding] struct {
+	Object     string `json:"object"`
+	Index      int    `json:"index"`
+	Embedding  T      `json:"embedding"`
+	Embeddings T      `json:"embeddings"`
+}
+
+func (ed embeddingData[T]) getEmbedding() T {
+	if len(ed.Embedding) > 0 {
+		return ed.Embedding
+	}
+	return ed.Embeddings
 }
 
 type Settings struct {
-	Task       Task
-	Model      string
-	BaseURL    string
-	Dimensions *int64
-	Normalized bool
+	Task              Task
+	Model             string
+	BaseURL           string
+	Dimensions        *int64
+	Normalized        bool
+	ReturnMultivector bool
 }
 
-func buildUrl(settings Settings) (string, error) {
-	host := settings.BaseURL
-	path := "/v1/embeddings"
-	return url.JoinPath(host, path)
-}
-
-type Client[T types.Embedding] struct {
+type Client[T dto.Embedding] struct {
 	jinaAIApiKey string
 	httpClient   *http.Client
 	buildUrlFn   func(settings Settings) (string, error)
@@ -102,13 +106,30 @@ type Client[T types.Embedding] struct {
 	logger       logrus.FieldLogger
 }
 
-func New[T types.Embedding](jinaAIApiKey string, timeout time.Duration, defaultRPM, defaultTPM int, logger logrus.FieldLogger) *Client[T] {
+func EmbeddingsBuildUrlFn(settings Settings) (string, error) {
+	host := settings.BaseURL
+	path := "/v1/embeddings"
+	return url.JoinPath(host, path)
+}
+
+func MultiVectorBuildUrlFn(settings Settings) (string, error) {
+	host := settings.BaseURL
+	path := "/v1/multi-vector"
+	return url.JoinPath(host, path)
+}
+
+func New[T dto.Embedding](jinaAIApiKey string,
+	timeout time.Duration,
+	defaultRPM, defaultTPM int,
+	buildUrlFn func(settings Settings) (string, error),
+	logger logrus.FieldLogger,
+) *Client[T] {
 	return &Client[T]{
 		jinaAIApiKey: jinaAIApiKey,
 		httpClient: &http.Client{
 			Timeout: timeout,
 		},
-		buildUrlFn: buildUrl,
+		buildUrlFn: buildUrlFn,
 		defaultRPM: defaultRPM,
 		defaultTPM: defaultTPM,
 		logger:     logger,
@@ -129,7 +150,11 @@ func (c *Client[T]) Vectorize(ctx context.Context, input []string,
 	for i := range resBody.Data {
 		index := resBody.Data[i].Index
 		texts[index] = resBody.Data[i].Object
-		embeddings[index] = resBody.Data[i].Embedding
+		if resBody.Data[i].Embedding != nil {
+			embeddings[index] = resBody.Data[i].Embedding
+		} else if resBody.Data[i].Embeddings != nil {
+			embeddings[index] = resBody.Data[i].Embeddings
+		}
 	}
 
 	res := &modulecomponents.VectorizationResult[T]{
@@ -153,9 +178,9 @@ func (c *Client[T]) VectorizeMultiModal(ctx context.Context, texts, images []str
 	var textVectors, imageVectors []T
 	for i := range resBody.Data {
 		if i < len(texts) {
-			textVectors = append(textVectors, resBody.Data[i].Embedding)
+			textVectors = append(textVectors, resBody.Data[i].getEmbedding())
 		} else {
-			imageVectors = append(imageVectors, resBody.Data[i].Embedding)
+			imageVectors = append(imageVectors, resBody.Data[i].getEmbedding())
 		}
 	}
 
@@ -224,11 +249,19 @@ func (c *Client[T]) getError(statusCode int, errorMessage string) error {
 }
 
 func (c *Client[T]) getTextEmbeddingsRequest(input []string, settings Settings) embeddingsRequest[[]string] {
-	req := embeddingsRequest[[]string]{Input: input, Model: settings.Model, EmbeddingType: embeddingTypeFloat, Normalized: settings.Normalized}
+	req := embeddingsRequest[[]string]{
+		Input:         input,
+		Model:         settings.Model,
+		EmbeddingType: embeddingTypeFloat,
+		Dimensions:    settings.Dimensions,
+	}
 	if strings.Contains(settings.Model, "v3") || strings.Contains(settings.Model, "clip") {
 		// v3 models require taskType and dimensions params
 		req.Task = &settings.Task
-		req.Dimensions = settings.Dimensions
+		req.Normalized = &settings.Normalized
+	}
+	if settings.ReturnMultivector {
+		req.ReturnMultivector = &settings.ReturnMultivector
 	}
 	return req
 }
@@ -242,13 +275,16 @@ func (c *Client[T]) getMultiModalEmbeddingsRequest(texts, images []string, setti
 	for i := range images {
 		input[offset+i] = MultiModalInput{Image: images[i]}
 	}
-	return embeddingsRequest[[]MultiModalInput]{
+	req := embeddingsRequest[[]MultiModalInput]{
 		Input:         input,
 		Model:         settings.Model,
 		EmbeddingType: embeddingTypeFloat,
-		Normalized:    settings.Normalized,
 		Dimensions:    settings.Dimensions,
 	}
+	if settings.ReturnMultivector {
+		req.ReturnMultivector = &settings.ReturnMultivector
+	}
+	return req
 }
 
 func (c *Client[T]) getApiKeyHeaderAndValue(apiKey string) (string, string) {

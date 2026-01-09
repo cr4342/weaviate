@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -21,15 +21,23 @@ import (
 	"os"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
+
 	"github.com/weaviate/weaviate/entities/backup"
 	ubak "github.com/weaviate/weaviate/usecases/backup"
 	"github.com/weaviate/weaviate/usecases/modulecomponents"
 	"github.com/weaviate/weaviate/usecases/monitoring"
+)
+
+const (
+	// source : https://github.com/minio/minio-go/blob/master/api-put-object-common.go#L69
+	// minio has min part size of 16MB
+	MINIO_MIN_PART_SIZE = 16 * 1024 * 1024
 )
 
 type s3Client struct {
@@ -52,7 +60,9 @@ func newClient(config *clientConfig, logger logrus.FieldLogger, dataPath, bucket
 		creds = credentials.NewEnvAWS()
 	} else {
 		creds = credentials.NewIAM("")
-		if _, err := creds.Get(); err != nil {
+		// .Get() got deprecated with 7.0.83
+		// and passing nil will use default context,
+		if _, err := creds.GetWithContext(nil); err != nil {
 			// can be anonymous access
 			creds = credentials.NewEnvAWS()
 		}
@@ -113,24 +123,47 @@ func (s *s3Client) AllBackups(ctx context.Context,
 			Prefix:    s.config.BackupPath,
 		},
 	)
+
 	for info := range objectsInfo {
-		if strings.Contains(info.Key, ubak.GlobalBackupFile) {
-			obj, err := s.client.GetObject(ctx,
-				s.config.Bucket, info.Key, minio.GetObjectOptions{})
-			if err != nil {
-				return nil, fmt.Errorf("get object %q: %w", info.Key, err)
-			}
-			contents, err := io.ReadAll(obj)
-			if err != nil {
-				return nil, fmt.Errorf("read object %q: %w", info.Key, err)
-			}
-			var desc backup.DistributedBackupDescriptor
-			if err := json.Unmarshal(contents, &desc); err != nil {
-				return nil, fmt.Errorf("unmarshal object %q: %w", info.Key, err)
-			}
-			meta = append(meta, &desc)
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
+
+		// Only process global backup files - this is the key filter
+		// This filters out all other files and only processes backup_config.json
+		if !strings.HasSuffix(info.Key, ubak.GlobalBackupFile) {
+			continue
+		}
+
+		// Get the backup object
+		obj, err := s.client.GetObject(ctx,
+			s.config.Bucket, info.Key, minio.GetObjectOptions{})
+		if err != nil {
+			return nil, fmt.Errorf("get object %q: %w", info.Key, err)
+		}
+
+		// Use a buffer to limit memory usage
+		var buf bytes.Buffer
+		_, err = io.Copy(&buf, obj)
+		if err != nil {
+			obj.Close()
+			return nil, fmt.Errorf("read object %q: %w", info.Key, err)
+		}
+
+		// Ensure object is closed to prevent connection leaks
+		if err := obj.Close(); err != nil {
+			return nil, fmt.Errorf("close object %q: %w", info.Key, err)
+		}
+
+		// Unmarshal the backup metadata
+		var desc backup.DistributedBackupDescriptor
+		if err := json.Unmarshal(buf.Bytes(), &desc); err != nil {
+			return nil, fmt.Errorf("unmarshal object %q: %w", info.Key, err)
+		}
+
+		meta = append(meta, &desc)
 	}
+
 	return meta, nil
 }
 
@@ -159,14 +192,21 @@ func (s *s3Client) GetObject(ctx context.Context, backupID, key, overrideBucket,
 		return nil, backup.NewErrInternal(errors.Wrapf(err, "get object %s", remotePath))
 	}
 
-	contents, err := io.ReadAll(obj)
+	// Ensure object is closed to prevent connection leaks
+	defer obj.Close()
+
+	// Use a buffer to limit memory usage
+	var buf bytes.Buffer
+	_, err = io.Copy(&buf, obj)
 	if err != nil {
-		if s3Err, ok := err.(minio.ErrorResponse); ok && s3Err.StatusCode == http.StatusNotFound {
+		var s3Err minio.ErrorResponse
+		if errors.As(err, &s3Err) && s3Err.StatusCode == http.StatusNotFound {
 			return nil, backup.NewErrNotFound(errors.Wrapf(err, "get object contents from %s:%s not found %s", bucket, remotePath, remotePath))
 		}
 		return nil, backup.NewErrInternal(errors.Wrapf(err, "get object contents from %s:%s %s", bucket, remotePath, remotePath))
 	}
 
+	contents := buf.Bytes()
 	metric, err := monitoring.GetMetrics().BackupRestoreDataTransferred.GetMetricWithLabelValues(Name, "class")
 	if err == nil {
 		metric.Add(float64(len(contents)))
@@ -182,7 +222,11 @@ func (s *s3Client) PutObject(ctx context.Context, backupID, key, overrideBucket,
 	}
 
 	remotePath := s.makeObjectName(backupID, key)
-	opt := minio.PutObjectOptions{ContentType: "application/octet-stream"}
+	opt := minio.PutObjectOptions{
+		ContentType:    "application/octet-stream",
+		PartSize:       MINIO_MIN_PART_SIZE,
+		SendContentMd5: true,
+	}
 	reader := bytes.NewReader(byes)
 	objectSize := int64(len(byes))
 
@@ -261,6 +305,7 @@ func (s *s3Client) WriteToFile(ctx context.Context, backupID, key, destPath, ove
 
 func (s *s3Client) Write(ctx context.Context, backupID, key, overrideBucket, overridePath string, r io.ReadCloser) (int64, error) {
 	defer r.Close()
+	start := time.Now()
 	client, err := s.getClient(ctx)
 	if err != nil {
 		return -1, errors.Wrap(err, "write: cannot get client")
@@ -269,6 +314,8 @@ func (s *s3Client) Write(ctx context.Context, backupID, key, overrideBucket, ove
 	opt := minio.PutObjectOptions{
 		ContentType:      "application/octet-stream",
 		DisableMultipart: false,
+		PartSize:         MINIO_MIN_PART_SIZE,
+		SendContentMd5:   true,
 	}
 
 	if overridePath != "" {
@@ -282,7 +329,7 @@ func (s *s3Client) Write(ctx context.Context, backupID, key, overrideBucket, ove
 
 	info, err := client.PutObject(ctx, bucket, remotePath, r, -1, opt)
 	if err != nil {
-		return info.Size, fmt.Errorf("write object %q", remotePath)
+		return info.Size, fmt.Errorf("write object %q failed after %v seconds with: %w", remotePath, time.Since(start).Seconds(), err)
 	}
 
 	if metric, err := monitoring.GetMetrics().BackupStoreDataTransferred.
@@ -317,7 +364,8 @@ func (s *s3Client) Read(ctx context.Context, backupID, key, overrideBucket, over
 	read, err := io.Copy(w, obj)
 	if err != nil {
 		err = fmt.Errorf("get object %q: %w", remotePath, err)
-		if s3Err, ok := err.(minio.ErrorResponse); ok && s3Err.StatusCode == http.StatusNotFound {
+		var s3Err minio.ErrorResponse
+		if errors.As(err, &s3Err) && s3Err.StatusCode == http.StatusNotFound {
 			err = backup.NewErrNotFound(err)
 		}
 		return 0, err

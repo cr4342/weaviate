@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -32,14 +32,14 @@ func Parse(in *models.WhereFilter, rootClass string) (*filters.LocalFilter, erro
 	if operator.OnValue() {
 		filter, err := parseValueFilter(in, operator, rootClass)
 		if err != nil {
-			return nil, fmt.Errorf("invalid where filter: %v", err)
+			return nil, fmt.Errorf("invalid where filter: %w", err)
 		}
 		return filter, nil
 	}
 
 	filter, err := parseNestedFilter(in, operator, rootClass)
 	if err != nil {
-		return nil, fmt.Errorf("invalid where filter: %v", err)
+		return nil, fmt.Errorf("invalid where filter: %w", err)
 	}
 	return filter, nil
 }
@@ -108,7 +108,7 @@ func parseOperands(ops []*models.WhereFilter, rootClass string) ([]filters.Claus
 	for i, operand := range ops {
 		res, err := Parse(operand, rootClass)
 		if err != nil {
-			return nil, fmt.Errorf("operand %d: %v", i, err)
+			return nil, fmt.Errorf("operand %d: %w", i, err)
 		}
 
 		out[i] = *res.Root
@@ -145,6 +145,10 @@ func parseOperator(in string) (filters.Operator, error) {
 		return filters.ContainsAny, nil
 	case models.WhereFilterOperatorContainsAll:
 		return filters.ContainsAll, nil
+	case models.WhereFilterOperatorContainsNone:
+		return filters.ContainsNone, nil
+	case models.WhereFilterOperatorNot:
+		return filters.OperatorNot, nil
 	default:
 		return -1, fmt.Errorf("unrecognized operator: %s", in)
 	}

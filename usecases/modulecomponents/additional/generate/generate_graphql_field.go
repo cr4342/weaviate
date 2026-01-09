@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,7 +14,7 @@ package generate
 import (
 	"fmt"
 
-	"github.com/tailor-inc/graphql"
+	"github.com/tailor-platform/graphql"
 )
 
 func (p *GenerateProvider) additionalGenerateField(className string) *graphql.Field {
@@ -81,11 +81,10 @@ func (p *GenerateProvider) groupedResultArguments(className string) graphql.Inpu
 }
 
 func (p *GenerateProvider) inputArguments(argumentFields graphql.InputObjectConfigFieldMap, prefix string) {
-	if p.isDynamicRAGSyntaxEnabled {
-		for name, generativeParameters := range p.additionalGenerativeParameters {
-			if generativeParameters.RequestParamsFunction != nil {
-				argumentFields[name] = generativeParameters.RequestParamsFunction(prefix)
-			}
+	// Dynamic RAG syntax generative module specific request parameters
+	for name, generativeParameters := range p.additionalGenerativeParameters {
+		if generativeParameters.RequestParamsFunction != nil {
+			argumentFields[name] = generativeParameters.RequestParamsFunction(prefix)
 		}
 	}
 }
@@ -102,11 +101,10 @@ func (p *GenerateProvider) fields(className string) graphql.Fields {
 			},
 		})},
 	}
-	if p.isDynamicRAGSyntaxEnabled {
-		for name, generativeParameters := range p.additionalGenerativeParameters {
-			if generativeParameters.ResponseParamsFunction != nil {
-				fields[name] = generativeParameters.ResponseParamsFunction(className)
-			}
+	// Dynamic RAG syntax generative module specific response parameters
+	for name, generativeParameters := range p.additionalGenerativeParameters {
+		if generativeParameters.ResponseParamsFunction != nil {
+			fields[name] = generativeParameters.ResponseParamsFunction(className)
 		}
 	}
 	return fields

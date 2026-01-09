@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -277,7 +277,7 @@ func testAddNonTenantBatchToMultiClass(t *testing.T, implicitTenants bool) {
 	if implicitTenants {
 		require.Nil(t, resp)
 		require.NotNil(t, err)
-		batchErr := &batch.BatchObjectsCreateInternalServerError{}
+		batchErr := &batch.BatchObjectsCreateUnprocessableEntity{}
 		as := errors.As(err, &batchErr)
 		require.True(t, as)
 		require.NotNil(t, batchErr.Payload)

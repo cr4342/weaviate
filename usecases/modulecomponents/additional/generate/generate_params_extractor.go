@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -19,7 +19,7 @@ import (
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema"
 
-	"github.com/tailor-inc/graphql/language/ast"
+	"github.com/tailor-platform/graphql/language/ast"
 )
 
 var compile, _ = regexp.Compile(`{([\w\s]*?)}`)
@@ -42,10 +42,9 @@ func (p *GenerateProvider) parseGenerateArguments(args []*ast.Argument, class *m
 				case "debug":
 					out.Debug = field.Value.(*ast.BooleanValue).Value
 				default:
-					if p.isDynamicRAGSyntaxEnabled {
-						if value := p.extractGenerativeParameter(field); value != nil {
-							out.Options[field.Name.Value] = value
-						}
+					// Dynamic RAG syntax generative module specific parameters
+					if value := p.extractGenerativeParameter(field); value != nil {
+						out.Options[field.Name.Value] = value
 					}
 				}
 			}
@@ -68,10 +67,9 @@ func (p *GenerateProvider) parseGenerateArguments(args []*ast.Argument, class *m
 				case "debug":
 					out.Debug = field.Value.(*ast.BooleanValue).Value
 				default:
-					if p.isDynamicRAGSyntaxEnabled {
-						if value := p.extractGenerativeParameter(field); value != nil {
-							out.Options[field.Name.Value] = value
-						}
+					// Dynamic RAG syntax generative module specific parameters
+					if value := p.extractGenerativeParameter(field); value != nil {
+						out.Options[field.Name.Value] = value
 					}
 				}
 			}

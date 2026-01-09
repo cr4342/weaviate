@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -18,9 +18,11 @@ import (
 	"io"
 	"math/rand"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/weaviate/weaviate/entities/dto"
+	"github.com/weaviate/weaviate/entities/models"
 
 	"github.com/go-openapi/strfmt"
 	"github.com/sirupsen/logrus"
@@ -31,6 +33,7 @@ import (
 	"github.com/weaviate/weaviate/entities/search"
 	"github.com/weaviate/weaviate/entities/searchparams"
 	"github.com/weaviate/weaviate/entities/storobj"
+	"github.com/weaviate/weaviate/usecases/file"
 	"github.com/weaviate/weaviate/usecases/objects"
 )
 
@@ -82,7 +85,7 @@ type RemoteIndexClient interface {
 	MultiGetObjects(ctx context.Context, hostname, indexName, shardName string,
 		ids []strfmt.UUID) ([]*storobj.Object, error)
 	SearchShard(ctx context.Context, hostname, indexName, shardName string,
-		searchVector [][]float32, targetVector []string, limit int, filters *filters.LocalFilter,
+		searchVector []models.Vector, targetVector []string, distance float32, limit int, filters *filters.LocalFilter,
 		keywordRanking *searchparams.KeywordRanking, sort []filters.Sort,
 		cursor *filters.Cursor, groupBy *searchparams.GroupBy,
 		additional additional.Properties, targetCombination *dto.TargetCombination, properties []string,
@@ -100,6 +103,24 @@ type RemoteIndexClient interface {
 
 	PutFile(ctx context.Context, hostName, indexName, shardName, fileName string,
 		payload io.ReadSeekCloser) error
+
+	// PauseFileActivity pauses the shard replica background processes on the specified node.
+	// You should explicitly resume the background processes once you're done.
+	PauseFileActivity(ctx context.Context, hostName, indexName, shardName string, schemaVersion uint64) error
+	// ResumeFileActivity resumes the shard replica background processes on the specified node.
+	ResumeFileActivity(ctx context.Context, hostName, indexName, shardName string) error
+	// ListFiles returns a list of files that can be used to get the shard data at the time the pause was
+	// requested.
+	ListFiles(ctx context.Context, hostName, indexName, shardName string) ([]string, error)
+	// GetFileMetadata returns file info at the given path in the shard's root directory.
+	GetFileMetadata(ctx context.Context, hostName, indexName, shardName, fileName string) (file.FileMetadata, error)
+	// GetFile returns a reader for the file at the given path in the shard's root directory.
+	// The caller must close the returned io.ReadCloser if no error is returned.
+	GetFile(ctx context.Context, hostName, indexName, shardName, fileName string) (io.ReadCloser, error)
+	// AddAsyncReplicationTargetNode adds the async replication target node for a shard.
+	AddAsyncReplicationTargetNode(ctx context.Context, hostName, indexName, shardName string, targetNodeOverride additional.AsyncReplicationTargetNodeOverride, schemaVersion uint64) error
+	// RemoveAsyncReplicationTargetNode removes the async replication target node for a shard.
+	RemoveAsyncReplicationTargetNode(ctx context.Context, hostName, indexName, shardName string, targetNodeOverride additional.AsyncReplicationTargetNodeOverride) error
 }
 
 func (ri *RemoteIndex) PutObject(ctx context.Context, shardName string,
@@ -254,8 +275,9 @@ type ReplicasSearchResult struct {
 func (ri *RemoteIndex) SearchAllReplicas(ctx context.Context,
 	log logrus.FieldLogger,
 	shard string,
-	queryVec [][]float32,
+	queryVec []models.Vector,
 	targetVector []string,
+	distance float32,
 	limit int,
 	filters *filters.LocalFilter,
 	keywordRanking *searchparams.KeywordRanking,
@@ -263,14 +285,13 @@ func (ri *RemoteIndex) SearchAllReplicas(ctx context.Context,
 	cursor *filters.Cursor,
 	groupBy *searchparams.GroupBy,
 	adds additional.Properties,
-	replEnabled bool,
 	localNode string,
 	targetCombination *dto.TargetCombination,
 	properties []string,
 ) ([]ReplicasSearchResult, error) {
 	remoteShardQuery := func(node, host string) (ReplicasSearchResult, error) {
 		objs, scores, err := ri.client.SearchShard(ctx, host, ri.class, shard,
-			queryVec, targetVector, limit, filters, keywordRanking, sort, cursor, groupBy, adds, targetCombination, properties)
+			queryVec, targetVector, distance, limit, filters, keywordRanking, sort, cursor, groupBy, adds, targetCombination, properties)
 		if err != nil {
 			return ReplicasSearchResult{}, err
 		}
@@ -280,8 +301,9 @@ func (ri *RemoteIndex) SearchAllReplicas(ctx context.Context,
 }
 
 func (ri *RemoteIndex) SearchShard(ctx context.Context, shard string,
-	queryVec [][]float32,
+	queryVec []models.Vector,
 	targetVector []string,
+	distance float32,
 	limit int,
 	filters *filters.LocalFilter,
 	keywordRanking *searchparams.KeywordRanking,
@@ -289,7 +311,6 @@ func (ri *RemoteIndex) SearchShard(ctx context.Context, shard string,
 	cursor *filters.Cursor,
 	groupBy *searchparams.GroupBy,
 	adds additional.Properties,
-	replEnabled bool,
 	targetCombination *dto.TargetCombination,
 	properties []string,
 ) ([]*storobj.Object, []float32, string, error) {
@@ -299,7 +320,7 @@ func (ri *RemoteIndex) SearchShard(ctx context.Context, shard string,
 	}
 	f := func(node, host string) (interface{}, error) {
 		objs, scores, err := ri.client.SearchShard(ctx, host, ri.class, shard,
-			queryVec, targetVector, limit, filters, keywordRanking, sort, cursor, groupBy, adds, targetCombination, properties)
+			queryVec, targetVector, distance, limit, filters, keywordRanking, sort, cursor, groupBy, adds, targetCombination, properties)
 		if err != nil {
 			return nil, err
 		}
@@ -428,9 +449,10 @@ func (ri *RemoteIndex) queryAllReplicas(
 		return do(replica, host)
 	}
 
+	var queriesSent atomic.Int64
+
 	queryAll := func(replicas []string) (resp []ReplicasSearchResult, err error) {
 		var mu sync.Mutex // protect resp + errlist
-		var searchResult ReplicasSearchResult
 		var errList error
 
 		wg := sync.WaitGroup{}
@@ -444,6 +466,7 @@ func (ri *RemoteIndex) queryAllReplicas(
 			wg.Add(1)
 			enterrors.GoWrapper(func() {
 				defer wg.Done()
+				var searchResult ReplicasSearchResult
 
 				if errC := ctx.Err(); errC != nil {
 					mu.Lock()
@@ -452,6 +475,7 @@ func (ri *RemoteIndex) queryAllReplicas(
 					return
 				}
 
+				queriesSent.Add(1)
 				if searchResult, err = queryOne(node); err != nil {
 					mu.Lock()
 					errList = errors.Join(errList, fmt.Errorf("error while searching shard=%s replica node=%s: %w", shard, node, err))
@@ -474,8 +498,8 @@ func (ri *RemoteIndex) queryAllReplicas(
 		if len(resp) == 0 {
 			return nil, errList
 		}
-		if len(resp) != len(replicas)-1 {
-			log.Warnf("full replicas search has less results than the count of replicas: have=%d want=%d", len(resp), len(replicas)-1)
+		if len(resp) != int(queriesSent.Load()) {
+			log.Warnf("full replicas search response does not match amount of queries sent: response=%d replicas=%d", len(resp), queriesSent.Load())
 		}
 		return resp, nil
 	}
@@ -511,11 +535,11 @@ func (ri *RemoteIndex) queryReplicas(
 				return resp, node, nil
 			}
 		}
-		return
+		return resp, node, err
 	}
 	first := rand.Intn(len(replicas))
 	if resp, node, err = queryUntil(replicas[first:]); err != nil && first != 0 {
 		return queryUntil(replicas[:first])
 	}
-	return
+	return resp, node, err
 }

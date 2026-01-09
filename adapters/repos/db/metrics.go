@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -12,12 +12,17 @@
 package db
 
 import (
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
+
 	"github.com/weaviate/weaviate/usecases/monitoring"
 )
+
+var defaultDurationBuckets = prometheus.ExponentialBuckets(0.01, 2, 16) // 10ms to ~5min
 
 type Metrics struct {
 	logger                logrus.FieldLogger
@@ -34,18 +39,41 @@ type Metrics struct {
 	filteredVectorSort    prometheus.Observer
 	grouped               bool
 	baseMetrics           *monitoring.PrometheusMetrics
+
+	shardsCount                       *prometheus.GaugeVec
+	shardStatusUpdateDurationsSeconds *prometheus.HistogramVec
+
+	// async replication metrics
+	asyncReplicationGoroutinesRunning *prometheus.GaugeVec
+
+	asyncReplicationHashTreeInitCount        prometheus.Counter
+	asyncReplicationHashTreeInitRunning      prometheus.Gauge
+	asyncReplicationHashTreeInitFailureCount prometheus.Counter
+	asyncReplicationHashTreeInitDuration     prometheus.Histogram
+
+	asyncReplicationIterationCount        prometheus.Counter
+	asyncReplicationIterationFailureCount prometheus.Counter
+	asyncReplicationIterationDuration     prometheus.Histogram
+
+	asyncReplicationHashtreeDiffDuration      prometheus.Histogram
+	asyncReplicationObjectDigestsDiffDuration prometheus.Histogram
+
+	asyncReplicationPropagationCount        prometheus.Counter
+	asyncReplicationPropagationFailureCount prometheus.Counter
+	asyncReplicationPropagationObjectCount  prometheus.Counter
+	asyncReplicationPropagationDuration     prometheus.Histogram
 }
 
 func NewMetrics(
 	logger logrus.FieldLogger, prom *monitoring.PrometheusMetrics,
 	className, shardName string,
-) *Metrics {
+) (*Metrics, error) {
 	m := &Metrics{
 		logger: logger,
 	}
 
 	if prom == nil {
-		return m
+		return m, nil
 	}
 
 	m.baseMetrics = prom
@@ -106,7 +134,259 @@ func NewMetrics(
 		"operation":  "sort",
 	})
 
-	return m
+	if prom.Registerer == nil {
+		prom.Registerer = prometheus.DefaultRegisterer
+	}
+
+	// TODO: This is a temporary solution to avoid duplicating metrics registered
+	// in the index package. it shall be removed once the index package metric is refactored
+	// and to bring the metrics to the db package.
+	shardsCount := prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "weaviate_index_shards_total",
+		Help: "Total number of shards per index status",
+	}, []string{"status"}) // status: READONLY, INDEXING, LOADING, READY, SHUTDOWN
+
+	shardStatusUpdateDurationsSeconds := prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Name: "weaviate_index_shard_status_update_duration_seconds",
+		Help: "Time taken to update shard status in seconds",
+	}, []string{"status"}) // status: READONLY, INDEXING, LOADING, READY, SHUTDOWN
+
+	// Try to register metrics, reuse existing ones if already registered
+	if err := prom.Registerer.Register(shardsCount); err != nil {
+		var are prometheus.AlreadyRegisteredError
+		if errors.As(err, &are) {
+			shardsCount = are.ExistingCollector.(*prometheus.GaugeVec)
+		}
+	}
+
+	if err := prom.Registerer.Register(shardStatusUpdateDurationsSeconds); err != nil {
+		var are prometheus.AlreadyRegisteredError
+		if errors.As(err, &are) {
+			shardStatusUpdateDurationsSeconds = are.ExistingCollector.(*prometheus.HistogramVec)
+		}
+	}
+
+	m.shardsCount = shardsCount
+	m.shardStatusUpdateDurationsSeconds = shardStatusUpdateDurationsSeconds
+
+	// Async Replication Metrics
+
+	var err error
+
+	m.asyncReplicationGoroutinesRunning, _, err = monitoring.EnsureRegisteredMetric(
+		prom.Registerer,
+		prometheus.NewGaugeVec(prometheus.GaugeOpts{
+			Namespace: "weaviate",
+			Name:      "async_replication_goroutines_running",
+			Help:      "Number of currently running async replication goroutines",
+		}, []string{"type"}), // type: hashbeater, hashbeat_trigger
+	)
+	if err != nil {
+		return nil, fmt.Errorf("registering async_replication_goroutines_running: %w", err)
+	}
+
+	var alreadyRegistered bool
+
+	m.asyncReplicationHashTreeInitCount, alreadyRegistered, err = monitoring.EnsureRegisteredMetric(
+		prom.Registerer,
+		prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: "weaviate",
+			Name:      "async_replication_hashtree_init_count",
+			Help:      "Count of async replication hashtree initializations",
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("registering async_replication_hashtree_init_count: %w", err)
+	}
+	if !alreadyRegistered {
+		m.asyncReplicationHashTreeInitCount.Add(0)
+	}
+
+	m.asyncReplicationHashTreeInitRunning, alreadyRegistered, err = monitoring.EnsureRegisteredMetric(
+		prom.Registerer,
+		prometheus.NewGauge(prometheus.GaugeOpts{
+			Namespace: "weaviate",
+			Name:      "async_replication_hashtree_init_running",
+			Help:      "Number of currently running hashtree initializations",
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("registering async_replication_hashtree_init_running: %w", err)
+	}
+	if !alreadyRegistered {
+		m.asyncReplicationHashTreeInitRunning.Set(0)
+	}
+
+	m.asyncReplicationHashTreeInitFailureCount, alreadyRegistered, err = monitoring.EnsureRegisteredMetric(
+		prom.Registerer,
+		prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: "weaviate",
+			Name:      "async_replication_hashtree_init_failure_count",
+			Help:      "Count of async replication hashtree initialization failures",
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("registering async_replication_hashtree_init_failure_count: %w", err)
+	}
+	if !alreadyRegistered {
+		m.asyncReplicationHashTreeInitFailureCount.Add(0)
+	}
+
+	m.asyncReplicationHashTreeInitDuration, _, err = monitoring.EnsureRegisteredMetric(
+		prom.Registerer,
+		prometheus.NewHistogram(prometheus.HistogramOpts{
+			Namespace: "weaviate",
+			Name:      "async_replication_hashtree_init_duration_seconds",
+			Help:      "Duration of hashtree initialization in seconds",
+			Buckets:   defaultDurationBuckets,
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("registering async_replication_hashtree_init_duration_seconds: %w", err)
+	}
+
+	m.asyncReplicationIterationCount, alreadyRegistered, err = monitoring.EnsureRegisteredMetric(
+		prom.Registerer,
+		prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: "weaviate",
+			Name:      "async_replication_iteration_count",
+			Help:      "Count of async replication comparison iterations",
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("registering async_replication_iteration_count: %w", err)
+	}
+	if !alreadyRegistered {
+		m.asyncReplicationIterationCount.Add(0)
+	}
+
+	m.asyncReplicationIterationFailureCount, alreadyRegistered, err = monitoring.EnsureRegisteredMetric(
+		prom.Registerer,
+		prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: "weaviate",
+			Name:      "async_replication_iteration_failure_count",
+			Help:      "Count of async replication iteration failures",
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("registering async_replication_iteration_failure_count: %w", err)
+	}
+	if !alreadyRegistered {
+		m.asyncReplicationIterationFailureCount.Add(0)
+	}
+
+	m.asyncReplicationIterationDuration, _, err = monitoring.EnsureRegisteredMetric(
+		prom.Registerer,
+		prometheus.NewHistogram(prometheus.HistogramOpts{
+			Namespace: "weaviate",
+			Name:      "async_replication_iteration_duration_seconds",
+			Help:      "Duration of async replication comparison iterations in seconds",
+			Buckets:   defaultDurationBuckets,
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("registering async_replication_iteration_duration_seconds: %w", err)
+	}
+
+	m.asyncReplicationHashtreeDiffDuration, _, err = monitoring.EnsureRegisteredMetric(prom.Registerer,
+		prometheus.NewHistogram(prometheus.HistogramOpts{
+			Namespace: "weaviate",
+			Name:      "async_replication_hashtree_diff_duration_seconds",
+			Help:      "Duration of async replication hashtree diff computation in seconds",
+			Buckets:   defaultDurationBuckets,
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("registering async_replication_hashtree_diff_duration_seconds: %w", err)
+	}
+
+	m.asyncReplicationObjectDigestsDiffDuration, _, err = monitoring.EnsureRegisteredMetric(prom.Registerer,
+		prometheus.NewHistogram(prometheus.HistogramOpts{
+			Namespace: "weaviate",
+			Name:      "async_replication_object_digests_diff_duration_seconds",
+			Help:      "Duration of async replication object digests diff computation in seconds",
+			Buckets:   defaultDurationBuckets,
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("registering async_replication_object_digests_diff_duration_seconds: %w", err)
+	}
+
+	m.asyncReplicationPropagationCount, alreadyRegistered, err = monitoring.EnsureRegisteredMetric(prom.Registerer,
+		prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: "weaviate",
+			Name:      "async_replication_propagation_count",
+			Help:      "Count of async replication propagation executions",
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("registering async_replication_propagation_count: %w", err)
+	}
+	if !alreadyRegistered {
+		m.asyncReplicationPropagationCount.Add(0)
+	}
+
+	m.asyncReplicationPropagationFailureCount, alreadyRegistered, err = monitoring.EnsureRegisteredMetric(prom.Registerer,
+		prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: "weaviate",
+			Name:      "async_replication_propagation_failure_count",
+			Help:      "Count of async replication propagation failures",
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("registering async_replication_propagation_failure_count: %w", err)
+	}
+	if !alreadyRegistered {
+		m.asyncReplicationPropagationFailureCount.Add(0)
+	}
+
+	m.asyncReplicationPropagationObjectCount, alreadyRegistered, err = monitoring.EnsureRegisteredMetric(prom.Registerer,
+		prometheus.NewCounter(prometheus.CounterOpts{
+			Namespace: "weaviate",
+			Name:      "async_replication_propagation_object_count",
+			Help:      "Count of objects propagated by async replication",
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("registering async_replication_propagation_object_count: %w", err)
+	}
+	if !alreadyRegistered {
+		m.asyncReplicationPropagationObjectCount.Add(0)
+	}
+
+	m.asyncReplicationPropagationDuration, _, err = monitoring.EnsureRegisteredMetric(prom.Registerer,
+		prometheus.NewHistogram(prometheus.HistogramOpts{
+			Namespace: "weaviate",
+			Name:      "async_replication_propagation_duration_seconds",
+			Help:      "Duration of async replication propagation in seconds",
+			Buckets:   defaultDurationBuckets,
+		}),
+	)
+	if err != nil {
+		return nil, fmt.Errorf("registering async_replication_propagation_duration_seconds: %w", err)
+	}
+
+	return m, nil
+}
+
+func (m *Metrics) UpdateShardStatus(old, new string) {
+	if m.shardsCount == nil {
+		return
+	}
+
+	if old != "" {
+		m.shardsCount.WithLabelValues(old).Dec()
+	}
+
+	m.shardsCount.WithLabelValues(new).Inc()
+}
+
+func (m *Metrics) ObserveUpdateShardStatus(status string, duration time.Duration) {
+	if m.shardStatusUpdateDurationsSeconds == nil {
+		return
+	}
+
+	m.shardStatusUpdateDurationsSeconds.With(prometheus.Labels{"status": status}).Observe(float64(duration.Seconds()))
 }
 
 func (m *Metrics) DeleteShardLabels(class, shard string) {
@@ -325,4 +605,120 @@ func (m *Metrics) FilteredVectorSort(dur time.Duration) {
 	}
 
 	m.filteredVectorSort.Observe(float64(dur) / float64(time.Millisecond))
+}
+
+// --- Async Replication Lifecycle ---
+
+func (m *Metrics) IncAsyncReplicationHashbeaterRunning() {
+	if m.monitoring {
+		m.asyncReplicationGoroutinesRunning.With(prometheus.Labels{"type": "hashbeater"}).Inc()
+	}
+}
+
+func (m *Metrics) DecAsyncReplicationHashbeaterRunning() {
+	if m.monitoring {
+		m.asyncReplicationGoroutinesRunning.With(prometheus.Labels{"type": "hashbeater"}).Dec()
+	}
+}
+
+func (m *Metrics) IncAsyncReplicationHashbeatTriggerRunning() {
+	if m.monitoring {
+		m.asyncReplicationGoroutinesRunning.With(prometheus.Labels{"type": "hashbeat_trigger"}).Inc()
+	}
+}
+
+func (m *Metrics) DecAsyncReplicationHashbeatTriggerRunning() {
+	if m.monitoring {
+		m.asyncReplicationGoroutinesRunning.With(prometheus.Labels{"type": "hashbeat_trigger"}).Dec()
+	}
+}
+
+// --- Hash Tree Init ---
+
+func (m *Metrics) IncAsyncReplicationHashTreeInitCount() {
+	if m.monitoring {
+		m.asyncReplicationHashTreeInitCount.Inc()
+	}
+}
+
+func (m *Metrics) IncAsyncReplicationHashTreeInitRunning() {
+	if m.monitoring {
+		m.asyncReplicationHashTreeInitRunning.Inc()
+	}
+}
+
+func (m *Metrics) DecAsyncReplicationHashTreeInitRunning() {
+	if m.monitoring {
+		m.asyncReplicationHashTreeInitRunning.Dec()
+	}
+}
+
+func (m *Metrics) IncAsyncReplicationHashTreeInitFailure() {
+	if m.monitoring {
+		m.asyncReplicationHashTreeInitFailureCount.Inc()
+	}
+}
+
+func (m *Metrics) ObserveAsyncReplicationHashTreeInitDuration(d time.Duration) {
+	if m.monitoring {
+		m.asyncReplicationHashTreeInitDuration.Observe(d.Seconds())
+	}
+}
+
+// --- Iteration Metrics ---
+
+func (m *Metrics) IncAsyncReplicationIterationCount() {
+	if m.monitoring {
+		m.asyncReplicationIterationCount.Inc()
+	}
+}
+
+func (m *Metrics) IncAsyncReplicationIterationFailureCount() {
+	if m.monitoring {
+		m.asyncReplicationIterationFailureCount.Inc()
+	}
+}
+
+func (m *Metrics) ObserveAsyncReplicationIterationDuration(d time.Duration) {
+	if m.monitoring {
+		m.asyncReplicationIterationDuration.Observe(d.Seconds())
+	}
+}
+
+func (m *Metrics) ObserveAsyncReplicationHashtreeDiffDuration(d time.Duration) {
+	if m.monitoring {
+		m.asyncReplicationHashtreeDiffDuration.Observe(d.Seconds())
+	}
+}
+
+func (m *Metrics) ObserveAsyncReplicationObjectDigestsDiffDuration(d time.Duration) {
+	if m.monitoring {
+		m.asyncReplicationObjectDigestsDiffDuration.Observe(d.Seconds())
+	}
+}
+
+// --- Propagation Metrics ---
+
+func (m *Metrics) IncAsyncReplicationPropagationCount() {
+	if m.monitoring {
+		m.asyncReplicationPropagationCount.Inc()
+	}
+}
+
+func (m *Metrics) IncAsyncReplicationPropagationFailureCount() {
+	if m.monitoring {
+		m.asyncReplicationPropagationFailureCount.Inc()
+	}
+}
+
+func (m *Metrics) AddAsyncReplicationPropagationObjectCount(n int) {
+	if m.monitoring {
+		m.asyncReplicationPropagationObjectCount.Add(float64(n))
+	}
+}
+
+func (m *Metrics) ObserveAsyncReplicationPropagationDuration(d time.Duration) {
+	if m.monitoring {
+		m.asyncReplicationPropagationDuration.Observe(d.Seconds())
+	}
 }

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -13,14 +13,15 @@ package modules
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/weaviate/weaviate/entities/additional"
+	"github.com/weaviate/weaviate/entities/dto"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/modulecapabilities"
 	"github.com/weaviate/weaviate/entities/moduletools"
 	"github.com/weaviate/weaviate/entities/schema"
 	"github.com/weaviate/weaviate/entities/search"
-	"github.com/weaviate/weaviate/entities/types"
 )
 
 func reVectorize(ctx context.Context,
@@ -31,16 +32,36 @@ func reVectorize(ctx context.Context,
 	sourceProperties []string,
 	targetVector string,
 	findObjectFn modulecapabilities.FindObjectFn,
-) (bool, models.AdditionalProperties, []float32) {
+	reVectorizeDisabled bool,
+) (bool, models.AdditionalProperties, []float32, error) {
+	if reVectorizeDisabled {
+		return true, nil, nil, nil
+	}
+
 	shouldReVectorize, oldObject := reVectorizeEmbeddings(ctx, cfg, mod, object, class, sourceProperties, findObjectFn)
 	if shouldReVectorize {
-		return shouldReVectorize, nil, nil
+		return shouldReVectorize, nil, nil, nil
 	}
 
 	if targetVector == "" {
-		return false, oldObject.AdditionalProperties, oldObject.Vector
+		return false, oldObject.AdditionalProperties, oldObject.Vector, nil
 	} else {
-		return false, oldObject.AdditionalProperties, oldObject.Vectors[targetVector]
+		vector, err := getVector(oldObject.Vectors[targetVector])
+		if err != nil {
+			return false, nil, nil, fmt.Errorf("get vector: %w", err)
+		}
+		return false, oldObject.AdditionalProperties, vector, nil
+	}
+}
+
+func getVector(v models.Vector) ([]float32, error) {
+	switch vector := v.(type) {
+	case nil:
+		return nil, nil
+	case []float32:
+		return vector, nil
+	default:
+		return nil, fmt.Errorf("unrecognized vector type: %T", v)
 	}
 }
 
@@ -52,20 +73,40 @@ func reVectorizeMulti(ctx context.Context,
 	sourceProperties []string,
 	targetVector string,
 	findObjectFn modulecapabilities.FindObjectFn,
-) (bool, models.AdditionalProperties, [][]float32) {
+	reVectorizeDisabled bool,
+) (bool, models.AdditionalProperties, [][]float32, error) {
+	if reVectorizeDisabled {
+		return true, nil, nil, nil
+	}
+
 	shouldReVectorize, oldObject := reVectorizeEmbeddings(ctx, cfg, mod, object, class, sourceProperties, findObjectFn)
 	if shouldReVectorize {
-		return shouldReVectorize, nil, nil
+		return shouldReVectorize, nil, nil, nil
 	}
 
 	if targetVector == "" {
-		return false, oldObject.AdditionalProperties, oldObject.MultiVectors[""]
+		return false, oldObject.AdditionalProperties, nil, nil
 	} else {
-		return false, oldObject.AdditionalProperties, oldObject.MultiVectors[targetVector]
+		multiVector, err := getMultiVector(oldObject.Vectors[targetVector])
+		if err != nil {
+			return false, nil, nil, fmt.Errorf("get multi vector: %w", err)
+		}
+		return false, oldObject.AdditionalProperties, multiVector, nil
 	}
 }
 
-func reVectorizeEmbeddings[T types.Embedding](ctx context.Context,
+func getMultiVector(v models.Vector) ([][]float32, error) {
+	switch vector := v.(type) {
+	case nil:
+		return nil, nil
+	case [][]float32:
+		return vector, nil
+	default:
+		return nil, fmt.Errorf("unrecognized multi vector type: %T", v)
+	}
+}
+
+func reVectorizeEmbeddings[T dto.Embedding](ctx context.Context,
 	cfg moduletools.ClassConfig,
 	mod modulecapabilities.Vectorizer[T],
 	object *models.Object,

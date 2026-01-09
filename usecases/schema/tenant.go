@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,22 +14,20 @@ package schema
 import (
 	"context"
 	"fmt"
-	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/sirupsen/logrus"
+
 	"github.com/weaviate/weaviate/cluster/proto/api"
 	clusterSchema "github.com/weaviate/weaviate/cluster/schema"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema"
 	modsloads3 "github.com/weaviate/weaviate/modules/offload-s3"
 	"github.com/weaviate/weaviate/usecases/auth/authorization"
+	"github.com/weaviate/weaviate/usecases/auth/authorization/filter"
 	uco "github.com/weaviate/weaviate/usecases/objects"
 	"github.com/weaviate/weaviate/usecases/sharding"
 )
-
-var regexTenantName = regexp.MustCompile(`^` + schema.ShardNameRegexCore + `$`)
 
 const (
 	ErrMsgMaxAllowedTenants = "maximum number of tenants allowed to be updated simultaneously is 100. Please reduce the number of tenants in your request and try again"
@@ -42,7 +40,11 @@ func (h *Handler) AddTenants(ctx context.Context,
 	class string,
 	tenants []*models.Tenant,
 ) (uint64, error) {
-	if err := h.Authorizer.Authorize(principal, authorization.CREATE, authorization.ShardsMetadata(class)...); err != nil {
+	tenantNames := make([]string, len(tenants))
+	for i, tenant := range tenants {
+		tenantNames[i] = tenant.Name
+	}
+	if err := h.Authorizer.Authorize(ctx, principal, authorization.CREATE, authorization.ShardsMetadata(class, tenantNames...)...); err != nil {
 		return 0, err
 	}
 
@@ -72,25 +74,18 @@ func (h *Handler) AddTenants(ctx context.Context,
 func validateTenants(tenants []*models.Tenant, allowOverHundred bool) (validated []*models.Tenant, err error) {
 	if !allowOverHundred && len(tenants) > 100 {
 		err = uco.NewErrInvalidUserInput(ErrMsgMaxAllowedTenants)
-		return
+		return validated, err
 	}
 	uniq := make(map[string]*models.Tenant)
 	for i, requested := range tenants {
-		if !regexTenantName.MatchString(requested.Name) {
-			var msg string
-			if requested.Name == "" {
-				msg = "empty tenant name"
-			} else {
-				msg = "tenant name should only contain alphanumeric characters (a-z, A-Z, 0-9), " +
-					"underscore (_), and hyphen (-), with a length between 1 and 64 characters"
-			}
-			err = uco.NewErrInvalidUserInput("tenant name at index %d: %s", i, msg)
-			return
+		if errMsg := schema.ValidateTenantName(requested.Name); errMsg != nil {
+			err = uco.NewErrInvalidUserInput("tenant name at index %d: %s", i, errMsg.Error())
+			return validated, err
 		}
 		_, found := uniq[requested.Name]
 		if found {
 			err = uco.NewErrInvalidUserInput("tenant name %s existed multiple times", requested.Name)
-			return
+			return validated, err
 		}
 		uniq[requested.Name] = requested
 	}
@@ -100,7 +95,7 @@ func validateTenants(tenants []*models.Tenant, allowOverHundred bool) (validated
 		validated[i] = tenant
 		i++
 	}
-	return
+	return validated, err
 }
 
 func (h *Handler) validateActivityStatuses(ctx context.Context, tenants []*models.Tenant,
@@ -155,10 +150,7 @@ func (h *Handler) UpdateTenants(ctx context.Context, principal *models.Principal
 		shardNames[idx] = tenants[idx].Name
 	}
 
-	if err := h.Authorizer.Authorize(principal, authorization.UPDATE, authorization.ShardsMetadata(class, shardNames...)...); err != nil {
-		return nil, err
-	}
-	if err := h.Authorizer.Authorize(principal, authorization.READ, authorization.ShardsMetadata(class, shardNames...)...); err != nil {
+	if err := h.Authorizer.Authorize(ctx, principal, authorization.UPDATE, authorization.ShardsMetadata(class, shardNames...)...); err != nil {
 		return nil, err
 	}
 
@@ -195,17 +187,14 @@ func (h *Handler) UpdateTenants(ctx context.Context, principal *models.Principal
 	if err != nil {
 		return nil, err
 	}
-	return TenantResponsesToTenants(uTenants), err
+	return uTenants, err
 }
 
 // DeleteTenants is used to delete tenants of a class.
 //
 // Class must exist and has partitioning enabled
 func (h *Handler) DeleteTenants(ctx context.Context, principal *models.Principal, class string, tenants []string) error {
-	if err := h.Authorizer.Authorize(principal, authorization.DELETE, authorization.ShardsMetadata(class, tenants...)...); err != nil {
-		return err
-	}
-	if err := h.Authorizer.Authorize(principal, authorization.READ, authorization.ShardsMetadata(class, tenants...)...); err != nil {
+	if err := h.Authorizer.Authorize(ctx, principal, authorization.DELETE, authorization.ShardsMetadata(class, tenants...)...); err != nil {
 		return err
 	}
 
@@ -219,58 +208,72 @@ func (h *Handler) DeleteTenants(ctx context.Context, principal *models.Principal
 		Tenants: tenants,
 	}
 
-	_, err := h.schemaManager.DeleteTenants(ctx, class, &req)
-	return err
-}
-
-// GetTenants is used to get tenants of a class.
-//
-// Class must exist and has partitioning enabled
-func (h *Handler) GetTenants(ctx context.Context, principal *models.Principal, class string) ([]*models.Tenant, error) {
-	if err := h.Authorizer.Authorize(principal, authorization.READ, authorization.ShardsMetadata(class)...); err != nil {
-		return nil, err
-	}
-	return h.getTenants(class)
-}
-
-func (h *Handler) GetConsistentTenants(ctx context.Context, principal *models.Principal, class string, consistency bool, tenants []string) ([]*models.TenantResponse, error) {
-	if err := h.Authorizer.Authorize(principal, authorization.READ, authorization.ShardsMetadata(class)...); err != nil {
-		return nil, err
+	if _, err := h.schemaManager.DeleteTenants(ctx, class, &req); err != nil {
+		return err
 	}
 
+	return nil
+}
+
+func (h *Handler) GetConsistentTenants(ctx context.Context, principal *models.Principal, class string, consistency bool, tenants []string) ([]*models.Tenant, error) {
+	var allTenants []*models.Tenant
+	var err error
+
+	// support getting tenants via alias
+	class = schema.UppercaseClassName(class)
+	if rclass := h.schemaReader.ResolveAlias(class); rclass != "" {
+		class = rclass
+	}
 	if consistency {
-		tenants, _, err := h.schemaManager.QueryTenants(class, tenants)
-		return tenants, err
+		allTenants, _, err = h.schemaManager.QueryTenants(class, tenants)
+	} else {
+		// If non consistent, fallback to the default implementation
+		allTenants, err = h.getTenantsByNames(class, tenants)
 	}
-
-	// If non consistent, fallback to the default implementation
-	return h.getTenantsByNames(class, tenants)
-}
-
-func (h *Handler) getTenants(class string) ([]*models.Tenant, error) {
-	info, err := h.multiTenancy(class)
-	if err != nil || info.Tenants == 0 {
+	if err != nil {
 		return nil, err
 	}
 
-	ts := make([]*models.Tenant, info.Tenants)
-	f := func(_ *models.Class, ss *sharding.State) error {
-		if n := len(ss.Physical); n > len(ts) {
-			ts = make([]*models.Tenant, n)
-		} else if n < len(ts) {
-			ts = ts[:n]
-		}
-		i := 0
-		for tenant := range ss.Physical {
-			ts[i] = &models.Tenant{
-				Name:           tenant,
-				ActivityStatus: schema.ActivityStatus(ss.Physical[tenant].Status),
-			}
-			i++
-		}
-		return nil
+	resourceFilter := filter.New[*models.Tenant](h.Authorizer, h.config.Authorization.Rbac)
+	filteredTenants := resourceFilter.Filter(
+		ctx,
+		h.logger,
+		principal,
+		allTenants,
+		authorization.READ,
+		func(tenant *models.Tenant) string {
+			return authorization.ShardsMetadata(class, tenant.Name)[0]
+		},
+	)
+
+	return filteredTenants, nil
+}
+
+func (h *Handler) GetConsistentTenant(ctx context.Context, principal *models.Principal, class string, consistency bool, tenant string) (*models.Tenant, error) {
+	if err := h.Authorizer.Authorize(ctx, principal, authorization.READ, authorization.ShardsMetadata(class, tenant)...); err != nil {
+		return nil, err
 	}
-	return ts, h.schemaReader.Read(class, f)
+
+	var allTenants []*models.Tenant
+	var err error
+
+	tenants := []string{tenant}
+	if consistency {
+		allTenants, _, err = h.schemaManager.QueryTenants(class, tenants)
+	} else {
+		// If non consistent, fallback to the default implementation
+		allTenants, err = h.getTenantsByNames(class, tenants)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(allTenants) == 0 {
+		return nil, ErrNotFound
+	}
+	if len(allTenants) > 1 {
+		return nil, ErrUnexpectedMultiple
+	}
+	return allTenants[0], nil
 }
 
 func (h *Handler) multiTenancy(class string) (clusterSchema.ClassInfo, error) {
@@ -288,53 +291,49 @@ func (h *Handler) multiTenancy(class string) (clusterSchema.ClassInfo, error) {
 //
 // Class must exist and has partitioning enabled
 func (h *Handler) ConsistentTenantExists(ctx context.Context, principal *models.Principal, class string, consistency bool, tenant string) error {
-	if err := h.Authorizer.Authorize(principal, authorization.READ, authorization.ShardsMetadata(class)...); err != nil {
+	if err := h.Authorizer.Authorize(ctx, principal, authorization.READ, authorization.ShardsMetadata(class, tenant)...); err != nil {
 		return err
 	}
 
-	var tenantResponses []*models.TenantResponse
+	var tenants []*models.Tenant
 	var err error
 	if consistency {
-		tenantResponses, _, err = h.schemaManager.QueryTenants(class, []string{tenant})
+		tenants, _, err = h.schemaManager.QueryTenants(class, []string{tenant})
 	} else {
 		// If non consistent, fallback to the default implementation
-		tenantResponses, err = h.getTenantsByNames(class, []string{tenant})
+		tenants, err = h.getTenantsByNames(class, []string{tenant})
 	}
 	if err != nil {
 		return err
 	}
-	if len(tenantResponses) == 1 {
+	if len(tenants) == 1 {
 		return nil
 	}
 
 	return ErrNotFound
 }
 
-// IsLocalActiveTenant determines whether a given physical partition
-// represents a tenant that is expected to be active
-func IsLocalActiveTenant(phys *sharding.Physical, localNode string) bool {
-	return slices.Contains(phys.BelongsToNodes, localNode) &&
-		phys.Status == models.TenantActivityStatusHOT
-}
-
-func (h *Handler) getTenantsByNames(class string, names []string) ([]*models.TenantResponse, error) {
+func (h *Handler) getTenantsByNames(class string, names []string) ([]*models.Tenant, error) {
 	info, err := h.multiTenancy(class)
 	if err != nil || info.Tenants == 0 {
 		return nil, err
 	}
 
-	ts := make([]*models.TenantResponse, 0, len(names))
+	ts := make([]*models.Tenant, 0, len(names))
 	f := func(_ *models.Class, ss *sharding.State) error {
 		for _, name := range names {
 			if _, ok := ss.Physical[name]; !ok {
 				continue
 			}
 			physical := ss.Physical[name]
-			ts = append(ts, clusterSchema.MakeTenantWithBelongsToNodes(name, schema.ActivityStatus(physical.Status), physical.BelongsToNodes))
+			ts = append(ts, &models.Tenant{
+				Name:           name,
+				ActivityStatus: schema.ActivityStatus(physical.Status),
+			})
 		}
 		return nil
 	}
-	return ts, h.schemaReader.Read(class, f)
+	return ts, h.schemaReader.Read(class, true, f)
 }
 
 // convert the new tenant names (that are only used as input) to the old tenant names that are used throughout the code
@@ -349,21 +348,4 @@ func convertNewTenantNames(status string) string {
 		return models.TenantActivityStatusFROZEN
 	}
 	return status
-}
-
-// tenantResponseToTenant converts a TenantResponse to a Tenant
-func tenantResponseToTenant(tenantResponse *models.TenantResponse) *models.Tenant {
-	return &models.Tenant{
-		Name:           tenantResponse.Name,
-		ActivityStatus: tenantResponse.ActivityStatus,
-	}
-}
-
-// TenantResponsesToTenants converts a slice of TenantResponses to a slice of Tenants
-func TenantResponsesToTenants(tenantResponses []*models.TenantResponse) []*models.Tenant {
-	tenants := make([]*models.Tenant, len(tenantResponses))
-	for i, tenantResponse := range tenantResponses {
-		tenants[i] = tenantResponseToTenant(tenantResponse)
-	}
-	return tenants
 }

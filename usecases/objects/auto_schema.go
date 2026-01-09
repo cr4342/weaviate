@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -19,10 +19,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/weaviate/weaviate/usecases/auth/authorization"
-
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/sirupsen/logrus"
+
 	"github.com/weaviate/weaviate/entities/additional"
 	"github.com/weaviate/weaviate/entities/classcache"
 	"github.com/weaviate/weaviate/entities/models"
@@ -30,35 +31,62 @@ import (
 	"github.com/weaviate/weaviate/entities/schema/crossref"
 	"github.com/weaviate/weaviate/entities/search"
 	"github.com/weaviate/weaviate/entities/versioned"
+	"github.com/weaviate/weaviate/usecases/auth/authorization"
 	"github.com/weaviate/weaviate/usecases/config"
 	"github.com/weaviate/weaviate/usecases/objects/validation"
 )
 
-type autoSchemaManager struct {
+type AutoSchemaManager struct {
 	mutex         sync.RWMutex
 	authorizer    authorization.Authorizer
 	schemaManager schemaManager
 	vectorRepo    VectorRepo
 	config        config.AutoSchema
 	logger        logrus.FieldLogger
+
+	// Metrics without labels to avoid cardinality issues
+	opsDuration  *prometheus.HistogramVec
+	tenantsCount prometheus.Counter
 }
 
-func newAutoSchemaManager(schemaManager schemaManager, vectorRepo VectorRepo,
+func NewAutoSchemaManager(schemaManager schemaManager, vectorRepo VectorRepo,
 	config *config.WeaviateConfig, authorizer authorization.Authorizer, logger logrus.FieldLogger,
-) *autoSchemaManager {
-	return &autoSchemaManager{
+	reg prometheus.Registerer,
+) *AutoSchemaManager {
+	r := promauto.With(reg)
+
+	tenantsCount := r.NewCounter(
+		prometheus.CounterOpts{
+			Name: "weaviate_auto_tenant_total",
+			Help: "Total number of tenants processed",
+		},
+	)
+
+	opDuration := r.NewHistogramVec(
+		prometheus.HistogramOpts{
+			Name: "weaviate_auto_tenant_duration_seconds",
+			Help: "Time spent in auto tenant operations",
+		},
+		[]string{"operation"},
+	)
+
+	return &AutoSchemaManager{
 		schemaManager: schemaManager,
 		vectorRepo:    vectorRepo,
 		config:        config.Config.AutoSchema,
 		logger:        logger,
 		authorizer:    authorizer,
+		tenantsCount:  tenantsCount,
+		opsDuration:   opDuration,
 	}
 }
 
-func (m *autoSchemaManager) autoSchema(ctx context.Context, principal *models.Principal,
-	allowCreateClass bool, objects ...*models.Object,
+func (m *AutoSchemaManager) autoSchema(ctx context.Context, principal *models.Principal,
+	allowCreateClass bool, classes map[string]versioned.Class, objects ...*models.Object,
 ) (uint64, error) {
-	if !m.config.Enabled {
+	enabled := m.config.Enabled.Get()
+
+	if !enabled {
 		return 0, nil
 	}
 
@@ -66,25 +94,6 @@ func (m *autoSchemaManager) autoSchema(ctx context.Context, principal *models.Pr
 	defer m.mutex.Unlock()
 
 	var maxSchemaVersion uint64
-
-	// collect classes
-	classes := []string{}
-	for _, object := range objects {
-		if object == nil {
-			continue
-		}
-		classes = append(classes, schema.UppercaseClassName(object.Class))
-	}
-
-	err := m.authorizer.Authorize(principal, authorization.READ, authorization.CollectionsMetadata(classes...)...)
-	if err != nil {
-		return 0, err
-	}
-
-	vclasses, err := m.schemaManager.GetCachedClass(ctx, principal, classes...)
-	if err != nil {
-		return 0, err
-	}
 
 	for _, object := range objects {
 		if object == nil {
@@ -96,9 +105,7 @@ func (m *autoSchemaManager) autoSchema(ctx context.Context, principal *models.Pr
 			return 0, ErrInvalidUserInput{validation.ErrorMissingClass}
 		}
 
-		object.Class = schema.UppercaseClassName(object.Class)
-
-		vclass := vclasses[object.Class]
+		vclass := classes[object.Class]
 
 		schemaClass := vclass.Class
 		schemaVersion := vclass.Version
@@ -112,9 +119,9 @@ func (m *autoSchemaManager) autoSchema(ctx context.Context, principal *models.Pr
 		}
 
 		if schemaClass == nil {
-			err := m.authorizer.Authorize(principal, authorization.CREATE, authorization.CollectionsMetadata(object.Class)...)
+			err := m.authorizer.Authorize(ctx, principal, authorization.CREATE, authorization.CollectionsMetadata(object.Class)...)
 			if err != nil {
-				return 0, err
+				return 0, fmt.Errorf("auto schema can't create objects because can't create collection: %w", err)
 			}
 
 			// it returns the newly created class and version
@@ -123,20 +130,20 @@ func (m *autoSchemaManager) autoSchema(ctx context.Context, principal *models.Pr
 				return 0, err
 			}
 
-			vclasses[schema.UppercaseClassName(object.Class)] = versioned.Class{Class: schemaClass, Version: schemaVersion}
+			classes[object.Class] = versioned.Class{Class: schemaClass, Version: schemaVersion}
 			classcache.RemoveClassFromContext(ctx, object.Class)
 		} else {
 			if newProperties := schema.DedupProperties(schemaClass.Properties, properties); len(newProperties) > 0 {
-				err := m.authorizer.Authorize(principal, authorization.UPDATE, authorization.CollectionsMetadata(schemaClass.Class)...)
+				err := m.authorizer.Authorize(ctx, principal, authorization.UPDATE, authorization.CollectionsMetadata(schemaClass.Class)...)
 				if err != nil {
-					return 0, err
+					return 0, fmt.Errorf("auto schema can't create objects because can't update collection: %w", err)
 				}
 				schemaClass, schemaVersion, err = m.schemaManager.AddClassProperty(ctx,
 					principal, schemaClass, schemaClass.Class, true, newProperties...)
 				if err != nil {
 					return 0, err
 				}
-				vclasses[schema.UppercaseClassName(object.Class)] = versioned.Class{Class: schemaClass, Version: schemaVersion}
+				classes[object.Class] = versioned.Class{Class: schemaClass, Version: schemaVersion}
 				classcache.RemoveClassFromContext(ctx, object.Class)
 			}
 		}
@@ -148,7 +155,7 @@ func (m *autoSchemaManager) autoSchema(ctx context.Context, principal *models.Pr
 	return maxSchemaVersion, nil
 }
 
-func (m *autoSchemaManager) createClass(ctx context.Context, principal *models.Principal,
+func (m *AutoSchemaManager) createClass(ctx context.Context, principal *models.Principal,
 	className string, properties []*models.Property,
 ) (*models.Class, uint64, error) {
 	now := time.Now()
@@ -164,7 +171,7 @@ func (m *autoSchemaManager) createClass(ctx context.Context, principal *models.P
 	return newClass, schemaVersion, err
 }
 
-func (m *autoSchemaManager) getProperties(object *models.Object) ([]*models.Property, error) {
+func (m *AutoSchemaManager) getProperties(object *models.Object) ([]*models.Property, error) {
 	properties := []*models.Property{}
 	if props, ok := object.Properties.(map[string]interface{}); ok {
 		for name, value := range props {
@@ -201,7 +208,7 @@ func (m *autoSchemaManager) getProperties(object *models.Object) ([]*models.Prop
 	return properties, nil
 }
 
-func (m *autoSchemaManager) getDataTypes(dataTypes []schema.DataType) []string {
+func (m *AutoSchemaManager) getDataTypes(dataTypes []schema.DataType) []string {
 	dtypes := make([]string, len(dataTypes))
 	for i := range dataTypes {
 		dtypes[i] = string(dataTypes[i])
@@ -209,7 +216,7 @@ func (m *autoSchemaManager) getDataTypes(dataTypes []schema.DataType) []string {
 	return dtypes
 }
 
-func (m *autoSchemaManager) determineType(value interface{}, ofNestedProp bool) ([]schema.DataType, error) {
+func (m *AutoSchemaManager) determineType(value interface{}, ofNestedProp bool) ([]schema.DataType, error) {
 	fallbackDataType := []schema.DataType{schema.DataTypeText}
 	fallbackArrayDataType := []schema.DataType{schema.DataTypeTextArray}
 
@@ -323,7 +330,7 @@ func asSingleDataType(arrayDataType schema.DataType) schema.DataType {
 	return arrayDataType
 }
 
-func (m *autoSchemaManager) determineArrayType(value interface{}, ofNestedProp bool,
+func (m *AutoSchemaManager) determineArrayType(value interface{}, ofNestedProp bool,
 ) (schema.DataType, schema.DataType, error) {
 	switch typedValue := value.(type) {
 	case string:
@@ -374,7 +381,7 @@ func (m *autoSchemaManager) determineArrayType(value interface{}, ofNestedProp b
 	}
 }
 
-func (m *autoSchemaManager) asGeoCoordinatesType(val map[string]interface{}) ([]schema.DataType, bool) {
+func (m *AutoSchemaManager) asGeoCoordinatesType(val map[string]interface{}) ([]schema.DataType, bool) {
 	if len(val) == 2 {
 		if val["latitude"] != nil && val["longitude"] != nil {
 			return []schema.DataType{schema.DataTypeGeoCoordinates}, true
@@ -383,7 +390,7 @@ func (m *autoSchemaManager) asGeoCoordinatesType(val map[string]interface{}) ([]
 	return nil, false
 }
 
-func (m *autoSchemaManager) asPhoneNumber(val map[string]interface{}) ([]schema.DataType, bool) {
+func (m *AutoSchemaManager) asPhoneNumber(val map[string]interface{}) ([]schema.DataType, bool) {
 	if val["input"] != nil {
 		if len(val) == 1 {
 			return []schema.DataType{schema.DataTypePhoneNumber}, true
@@ -398,7 +405,7 @@ func (m *autoSchemaManager) asPhoneNumber(val map[string]interface{}) ([]schema.
 	return nil, false
 }
 
-func (m *autoSchemaManager) asRef(val map[string]interface{}) (schema.DataType, bool) {
+func (m *AutoSchemaManager) asRef(val map[string]interface{}) (schema.DataType, bool) {
 	if v, ok := val["beacon"]; ok {
 		if beacon, ok := v.(string); ok {
 			ref, err := crossref.Parse(beacon)
@@ -417,7 +424,7 @@ func (m *autoSchemaManager) asRef(val map[string]interface{}) (schema.DataType, 
 	return "", false
 }
 
-func (m *autoSchemaManager) determineNestedProperties(values map[string]interface{}, now time.Time,
+func (m *AutoSchemaManager) determineNestedProperties(values map[string]interface{}, now time.Time,
 ) ([]*models.NestedProperty, error) {
 	i := 0
 	nestedProperties := make([]*models.NestedProperty, len(values))
@@ -432,7 +439,7 @@ func (m *autoSchemaManager) determineNestedProperties(values map[string]interfac
 	return nestedProperties, nil
 }
 
-func (m *autoSchemaManager) determineNestedProperty(name string, value interface{}, now time.Time,
+func (m *AutoSchemaManager) determineNestedProperty(name string, value interface{}, now time.Time,
 ) (*models.NestedProperty, error) {
 	dt, err := m.determineType(value, true)
 	if err != nil {
@@ -463,7 +470,7 @@ func (m *autoSchemaManager) determineNestedProperty(name string, value interface
 	}, nil
 }
 
-func (m *autoSchemaManager) determineNestedPropertiesOfArray(valArray []interface{}, now time.Time,
+func (m *AutoSchemaManager) determineNestedPropertiesOfArray(valArray []interface{}, now time.Time,
 ) ([]*models.NestedProperty, error) {
 	if len(valArray) == 0 {
 		return []*models.NestedProperty{}, nil
@@ -509,9 +516,16 @@ func (m *autoSchemaManager) determineNestedPropertiesOfArray(valArray []interfac
 	return nestedProperties, nil
 }
 
-func (m *autoSchemaManager) autoTenants(ctx context.Context,
-	principal *models.Principal, objects []*models.Object,
+func (m *AutoSchemaManager) autoTenants(ctx context.Context,
+	principal *models.Principal, objects []*models.Object, fetchedClasses map[string]versioned.Class,
 ) (uint64, int, error) {
+	start := time.Now()
+	defer func() {
+		m.opsDuration.With(prometheus.Labels{
+			"operation": "total",
+		}).Observe(time.Since(start).Seconds())
+	}()
+
 	classTenants := make(map[string]map[string]struct{})
 
 	// group by tenants by class
@@ -522,22 +536,11 @@ func (m *autoSchemaManager) autoTenants(ctx context.Context,
 		classTenants[obj.Class][obj.Tenant] = struct{}{}
 	}
 
-	// collect classes
-	classes := []string{}
-	for className := range classTenants {
-		classes = append(classes, schema.UppercaseClassName(className))
-	}
-
-	vclasses, err := m.schemaManager.GetCachedClass(ctx, principal, classes...)
-	if err != nil {
-		return 0, 0, err
-	}
-
 	totalTenants := 0
 	// skip invalid classes, non-MT classes, no auto tenant creation classes
 	var maxSchemaVersion uint64
 	for className, tenantNames := range classTenants {
-		vclass, exists := vclasses[schema.UppercaseClassName(className)]
+		vclass, exists := fetchedClasses[className]
 		if !exists || // invalid class
 			vclass.Class == nil { // class is nil
 			continue
@@ -548,18 +551,31 @@ func (m *autoSchemaManager) autoTenants(ctx context.Context,
 			!vclass.Class.MultiTenancyConfig.AutoTenantCreation { // no auto tenant creation
 			continue
 		}
+		names := make([]string, len(tenantNames))
 		tenants := make([]*models.Tenant, len(tenantNames))
 		i := 0
 		for name := range tenantNames {
+			names[i] = name
 			tenants[i] = &models.Tenant{Name: name}
 			i++
 		}
-		if err := m.addTenants(ctx, principal, className, tenants); err != nil {
-			return 0, totalTenants, fmt.Errorf("add tenants to class %q: %w", className, err)
+		err := m.authorizer.Authorize(ctx, principal, authorization.CREATE, authorization.ShardsMetadata(className, names...)...)
+		if err != nil {
+			return 0, totalTenants, fmt.Errorf("add tenants because can't create collection: %w", err)
 		}
 
-		if vclass.Version > maxSchemaVersion {
-			maxSchemaVersion = vclass.Version
+		addStart := time.Now()
+		version, err := m.addTenants(ctx, principal, className, tenants)
+		if err != nil {
+			return 0, totalTenants, fmt.Errorf("add tenants to class %q: %w", className, err)
+		}
+		m.tenantsCount.Add(float64(len(tenants)))
+		m.opsDuration.With(prometheus.Labels{
+			"operation": "add",
+		}).Observe(time.Since(addStart).Seconds())
+
+		if version > maxSchemaVersion {
+			maxSchemaVersion = version
 		}
 	}
 
@@ -571,15 +587,22 @@ func (m *autoSchemaManager) autoTenants(ctx context.Context,
 	return maxSchemaVersion, totalTenants, nil
 }
 
-func (m *autoSchemaManager) addTenants(ctx context.Context, principal *models.Principal,
+func (m *AutoSchemaManager) addTenants(ctx context.Context, principal *models.Principal,
 	class string, tenants []*models.Tenant,
-) error {
+) (uint64, error) {
 	if len(tenants) == 0 {
-		return fmt.Errorf(
+		return 0, fmt.Errorf(
 			"tenants must be included for multitenant-enabled class %q", class)
 	}
-	if _, err := m.schemaManager.AddTenants(ctx, principal, class, tenants); err != nil {
-		return err
+	version, err := m.schemaManager.AddTenants(ctx, principal, class, tenants)
+	if err != nil {
+		return 0, err
 	}
-	return nil
+
+	err = m.schemaManager.WaitForUpdate(ctx, version)
+	if err != nil {
+		return 0, fmt.Errorf("could not wait for update: %w", err)
+	}
+
+	return version, nil
 }

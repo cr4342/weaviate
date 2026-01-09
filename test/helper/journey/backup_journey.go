@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,12 +14,12 @@ package journey
 import (
 	"fmt"
 	"math/rand"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
 	"github.com/weaviate/weaviate/entities/backup"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema"
@@ -68,7 +68,7 @@ func backupJourney(t *testing.T, className, backend, basebackupID string,
 			assert.Nil(t, backupResp)
 			assert.Error(t, err)
 
-			restoreResp, err := helper.RestoreBackup(t, helper.DefaultRestoreConfig(), className, backend, backupID, map[string]string{})
+			restoreResp, err := helper.RestoreBackup(t, helper.DefaultRestoreConfig(), className, backend, backupID, map[string]string{}, false)
 			assert.Nil(t, restoreResp)
 			assert.Error(t, err)
 		})
@@ -80,6 +80,7 @@ func backupJourney(t *testing.T, className, backend, basebackupID string,
 		if journeyType == clusterJourney {
 			time.Sleep(3 * time.Second)
 		}
+
 		cfg := helper.DefaultBackupConfig()
 
 		if override {
@@ -87,66 +88,60 @@ func backupJourney(t *testing.T, className, backend, basebackupID string,
 			cfg.Path = overridePath
 		}
 
-		resp, err := helper.CreateBackup(t, cfg, className, backend, backupID)
-		helper.AssertRequestOk(t, resp, err, nil)
-		assert.Equal(t, cfg.Bucket, resp.Payload.Bucket)
-		if cfg.Bucket != "" {
-			assert.Contains(t, resp.Payload.Path, cfg.Bucket)
-		}
-		if cfg.Path != "" {
-			assert.Contains(t, resp.Payload.Path, cfg.Path)
-		}
-		assert.Equal(t, backupID, resp.Payload.ID)
-		assert.Equal(t, className, resp.Payload.Classes[0])
-		assert.Equal(t, "", resp.Payload.Error)
-		assert.Equal(t, string(backup.Started), *resp.Payload.Status)
-
-		// wait for create success
-		ticker := time.NewTicker(90 * time.Second)
-
-	wait:
-		for {
-			select {
-			case <-ticker.C:
-				break wait
-			default:
-
-				resp, err := helper.CreateBackupStatus(t, backend, backupID, overrideBucket, overridePath)
-
-				helper.AssertRequestOk(t, resp, err, func() {
-					require.NotNil(t, resp)
-					require.NotNil(t, resp.Payload)
-					require.NotNil(t, resp.Payload.Status)
-					assert.Equal(t, backupID, resp.Payload.ID)
-					assert.Equal(t, backend, resp.Payload.Backend)
-					assert.Contains(t, resp.Payload.Path, overrideBucket)
-					if !strings.Contains(resp.Payload.Path, overridePath) {
-						t.Logf("expected path: %s, got: %s", overridePath, resp.Payload.Path)
-					}
-					assert.Contains(t, resp.Payload.Path, overridePath)
-				})
-
-				if *resp.Payload.Status == string(backup.Success) {
-					break wait
+		assert.EventuallyWithT(t, func(t1 *assert.CollectT) {
+			resp, err := helper.CreateBackup(t, cfg, className, backend, backupID)
+			if err != nil {
+				// If backup is still in progress from a previous operation, fail this iteration
+				// so EventuallyWithT will retry until the slot is released
+				if assert.Contains(t1, err.Error(), "already in progress") {
+					assert.Fail(t1, "backup still in progress, retrying", err.Error())
 				}
-				time.Sleep(1 * time.Second)
+				return
 			}
-		}
+			require.NotNil(t1, resp)
+			require.NotNil(t1, resp.Payload)
+			assert.Equal(t1, cfg.Bucket, resp.Payload.Bucket)
+			if cfg.Bucket != "" {
+				assert.Contains(t1, resp.Payload.Path, cfg.Bucket)
+			}
+			if cfg.Path != "" {
+				assert.Contains(t1, resp.Payload.Path, cfg.Path)
+			}
+			assert.Equal(t1, backupID, resp.Payload.ID)
+			assert.Equal(t1, className, resp.Payload.Classes[0])
+			assert.Equal(t1, "", resp.Payload.Error)
+			assert.Equal(t1, string(backup.Started), *resp.Payload.Status)
+		}, 240*time.Second, 500*time.Millisecond)
 
-		statusResp, err := helper.CreateBackupStatus(t, backend, backupID, overrideBucket, overridePath)
+		assert.EventuallyWithT(t, func(t1 *assert.CollectT) {
+			resp, err := helper.CreateBackupStatus(t, backend, backupID, overrideBucket, overridePath)
+			assert.Nil(t1, err, "expected nil, got: %v", err)
 
-		helper.AssertRequestOk(t, resp, err, func() {
-			require.NotNil(t, statusResp)
-			require.NotNil(t, statusResp.Payload)
-			require.NotNil(t, statusResp.Payload.Status)
-			assert.Equal(t, backupID, resp.Payload.ID)
-			assert.Equal(t, backend, resp.Payload.Backend)
-			assert.Contains(t, resp.Payload.Path, overrideBucket)
-			assert.Contains(t, resp.Payload.Path, overridePath)
-		})
+			assert.NotNil(t1, resp)
+			assert.NotNil(t1, resp.Payload)
+			assert.NotNil(t1, resp.Payload.Status)
+			assert.Equal(t1, backupID, resp.Payload.ID)
+			assert.Equal(t1, backend, resp.Payload.Backend)
+			assert.Contains(t1, resp.Payload.Path, overrideBucket)
+			assert.Contains(t1, resp.Payload.Path, overridePath)
 
-		require.Equal(t, *statusResp.Payload.Status,
-			string(backup.Success), statusResp.Payload.Error)
+			assert.True(t1, (*resp.Payload.Status == "STARTED") || (*resp.Payload.Status == "SUCCESS"))
+		}, 120*time.Second, 1000*time.Millisecond)
+
+		assert.EventuallyWithT(t, func(t1 *assert.CollectT) {
+			statusResp, err := helper.CreateBackupStatus(t, backend, backupID, overrideBucket, overridePath)
+			require.NoError(t1, err)
+			require.NotNil(t1, statusResp)
+			require.NotNil(t1, statusResp.Payload)
+			require.NotNil(t1, statusResp.Payload.Status)
+			assert.Equal(t1, backupID, statusResp.Payload.ID)
+			assert.Equal(t1, backend, statusResp.Payload.Backend)
+			assert.Contains(t1, statusResp.Payload.Path, overrideBucket)
+			assert.Contains(t1, statusResp.Payload.Path, overridePath)
+
+			assert.Equal(t1, string(backup.Success), *statusResp.Payload.Status,
+				statusResp.Payload.Error)
+		}, 120*time.Second, 1000*time.Millisecond)
 	})
 
 	t.Run("delete class for restoration"+overrideString, func(t *testing.T) {
@@ -163,7 +158,7 @@ func backupJourney(t *testing.T, className, backend, basebackupID string,
 		}
 
 		t.Logf("cfg: %+v, className: %s, backend: %s, backupID: %s, nodeMapping: %+v\n", cfg, className, backend, backupID, nodeMapping)
-		resp, err := helper.RestoreBackup(t, cfg, className, backend, backupID, nodeMapping)
+		resp, err := helper.RestoreBackup(t, cfg, className, backend, backupID, nodeMapping, false)
 		require.Nil(t, err, "expected nil, got: %v", err)
 		assert.Equal(t, backupID, resp.Payload.ID)
 		assert.Equal(t, backend, resp.Payload.Backend)
@@ -244,7 +239,7 @@ func backupJourneyWithCancellation(t *testing.T, className, backend, basebackupI
 			assert.Nil(t, backupResp)
 			assert.Error(t, err)
 
-			restoreResp, err := helper.RestoreBackup(t, helper.DefaultRestoreConfig(), className, backend, backupID, map[string]string{})
+			restoreResp, err := helper.RestoreBackup(t, helper.DefaultRestoreConfig(), className, backend, backupID, map[string]string{}, false)
 			assert.Nil(t, restoreResp)
 			assert.Error(t, err)
 		})
@@ -254,7 +249,7 @@ func backupJourneyWithCancellation(t *testing.T, className, backend, basebackupI
 	t.Run("create and cancel backup", func(t *testing.T) {
 		// Ensure cluster is in sync
 		if journeyType == clusterJourney {
-			time.Sleep(3 * time.Second)
+			time.Sleep(5 * time.Second)
 		}
 		cfg := helper.DefaultBackupConfig()
 		cfg.Bucket = overrideBucket
@@ -268,7 +263,7 @@ func backupJourneyWithCancellation(t *testing.T, className, backend, basebackupI
 		})
 
 		// wait for cancellation
-		ticker := time.NewTicker(10 * time.Second)
+		ticker := time.NewTicker(20 * time.Second)
 	wait:
 		for {
 			select {
@@ -276,13 +271,13 @@ func backupJourneyWithCancellation(t *testing.T, className, backend, basebackupI
 				break wait
 			default:
 				statusResp, err := helper.CreateBackupStatus(t, backend, backupID, overrideBucket, overridePath)
-				helper.AssertRequestOk(t, resp, err, func() {
+				helper.AssertRequestOk(t, statusResp, err, func() {
 					require.NotNil(t, statusResp)
 					require.NotNil(t, statusResp.Payload)
 					require.NotNil(t, statusResp.Payload.Status)
 				})
 
-				if *resp.Payload.Status == string(backup.Cancelled) {
+				if *statusResp.Payload.Status == string(backup.Cancelled) {
 					break wait
 				}
 				time.Sleep(500 * time.Millisecond)
@@ -290,12 +285,87 @@ func backupJourneyWithCancellation(t *testing.T, className, backend, basebackupI
 		}
 
 		statusResp, err := helper.CreateBackupStatus(t, backend, backupID, overrideBucket, overridePath)
-		helper.AssertRequestOk(t, resp, err, func() {
+		helper.AssertRequestOk(t, statusResp, err, func() {
 			require.NotNil(t, statusResp)
 			require.NotNil(t, statusResp.Payload)
 			require.NotNil(t, statusResp.Payload.Status)
 			require.Equal(t, string(backup.Cancelled), *statusResp.Payload.Status)
 		})
+	})
+}
+
+func backupJourneyWithListing(t *testing.T, journeyType journeyType, className, backend, backupID string, overrideBucket, overridePath string) {
+	if journeyType == clusterJourney && backend == "filesystem" || overrideBucket != "" {
+		return
+	}
+	if overridePath != "" {
+		backupID = fmt.Sprintf("%s_%s", backupID, overrideBucket)
+	}
+	// Create a backup first
+	cfg := helper.DefaultBackupConfig()
+	if overrideBucket != "" {
+		cfg.Bucket = overrideBucket
+		cfg.Path = overridePath
+	}
+	resp, err := helper.CreateBackup(t, cfg, className, backend, fmt.Sprintf("%s_for_listing", backupID))
+	helper.AssertRequestOk(t, resp, err, nil)
+
+	// Wait for backup to complete
+	ticker := time.NewTicker(90 * time.Second)
+wait:
+	for {
+		select {
+		case <-ticker.C:
+			break wait
+		default:
+			resp, err := helper.CreateBackupStatus(t, backend, fmt.Sprintf("%s_for_listing", backupID), overrideBucket, overridePath)
+			helper.AssertRequestOk(t, resp, err, nil)
+			if *resp.Payload.Status == string(backup.Success) {
+				break wait
+			}
+			time.Sleep(1 * time.Second)
+		}
+	}
+
+	// List backups and verify
+	listResp, err := helper.ListBackup(t, backend)
+	helper.AssertRequestOk(t, listResp, err, func() {
+		require.NotNil(t, listResp)
+		require.NotNil(t, listResp.Payload)
+		// Verify that our backup is in the list
+		found := false
+		for _, b := range listResp.Payload {
+			if b.ID == fmt.Sprintf("%s_for_listing", backupID) {
+				found = true
+				assert.Equal(t, string(backup.Success), b.Status)
+				assert.Contains(t, b.Classes, className)
+
+				// Validate backup size is reported and greater than 0
+				assert.Greater(t, b.Size, float64(0), "Backup size should be greater than 0")
+
+				// Validate timestamp fields
+				require.NotNil(t, b.StartedAt, "StartedAt should not be nil")
+				require.NotNil(t, b.CompletedAt, "CompletedAt should not be nil")
+
+				startTime := time.Time(b.StartedAt)
+				completedTime := time.Time(b.CompletedAt)
+
+				// Verify timestamps are reasonable
+				assert.False(t, startTime.IsZero(), "Start time should not be zero")
+				assert.False(t, completedTime.IsZero(), "Completed time should not be zero")
+				assert.True(t, completedTime.After(startTime), "Completed time should be after start time")
+
+				// Verify timestamps are recent (within last hour)
+				now := time.Now()
+				assert.True(t, startTime.After(now.Add(-1*time.Hour)), "Start time should be within the last hour")
+				assert.True(t, completedTime.After(now.Add(-1*time.Hour)), "Completed time should be within the last hour")
+
+				t.Logf("Backup %s: started at %v, completed at %v, duration: %v",
+					b.ID, startTime, completedTime, completedTime.Sub(startTime))
+				break
+			}
+		}
+		assert.True(t, found, "backup not found in list")
 	})
 }
 

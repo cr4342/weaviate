@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -19,6 +19,7 @@ import (
 	"sync"
 
 	"github.com/sirupsen/logrus"
+
 	command "github.com/weaviate/weaviate/cluster/proto/api"
 	"github.com/weaviate/weaviate/entities/errorcompounder"
 	enterrors "github.com/weaviate/weaviate/entities/errors"
@@ -31,24 +32,19 @@ func (m *Migrator) frozen(ctx context.Context, idx *Index, frozen []string, ec *
 		return
 	}
 
-	idx.shardTransferMutex.RLock()
-	defer idx.shardTransferMutex.RUnlock()
-
 	eg := enterrors.NewErrorGroupWrapper(m.logger)
 	eg.SetLimit(_NUMCPU * 2)
 
 	for _, name := range frozen {
-		name := name
 		eg.Go(func() error {
-			shard, release, err := idx.getOrInitShard(ctx, name)
-			if err != nil {
-				ec.Add(err)
-				return nil
-			}
+			idx.backupLock.RLock(name)
+			defer idx.backupLock.RUnlock(name)
 
-			defer release()
+			idx.shardCreateLocks.Lock(name)
+			defer idx.shardCreateLocks.Unlock(name)
 
-			if shard == nil {
+			shard, ok := idx.shards.LoadAndDelete(name)
+			if !ok {
 				// shard already does not exist or inactive, so remove local files if exists
 				// this pass will happen if the shard was COLD for example
 				if err := os.RemoveAll(fmt.Sprintf("%s/%s", idx.path(), name)); err != nil {
@@ -59,12 +55,7 @@ func (m *Migrator) frozen(ctx context.Context, idx *Index, frozen []string, ec *
 				return nil
 			}
 
-			idx.shardCreateLocks.Lock(name)
-			defer idx.shardCreateLocks.Unlock(name)
-
-			idx.shards.LoadAndDelete(name)
-
-			if err := shard.drop(); err != nil {
+			if err := shard.drop(false); err != nil {
 				ec.Add(err)
 			}
 			return nil
@@ -84,9 +75,6 @@ func (m *Migrator) freeze(ctx context.Context, idx *Index, class string, freeze 
 		return
 	}
 
-	idx.shardTransferMutex.RLock()
-	defer idx.shardTransferMutex.RUnlock()
-
 	eg := enterrors.NewErrorGroupWrapper(m.logger)
 	eg.SetLimit(_NUMCPU * 2)
 
@@ -97,9 +85,9 @@ func (m *Migrator) freeze(ctx context.Context, idx *Index, class string, freeze 
 	}
 
 	for uidx, name := range freeze {
-		name := name
-		uidx := uidx
 		eg.Go(func() error {
+			idx.backupLock.RLock(name)
+			defer idx.backupLock.RUnlock(name)
 			originalStatus := models.TenantActivityStatusHOT
 			shard, release, err := idx.getOrInitShard(ctx, name)
 			if err != nil {
@@ -131,7 +119,7 @@ func (m *Migrator) freeze(ctx context.Context, idx *Index, class string, freeze 
 			defer idx.shardCreateLocks.Unlock(name)
 
 			if shard != nil {
-				if err := shard.HaltForTransfer(ctx); err != nil {
+				if err := shard.HaltForTransfer(ctx, true, 0); err != nil {
 					m.logger.WithFields(logrus.Fields{
 						"action": "halt_for_transfer",
 						"error":  err,
@@ -152,7 +140,7 @@ func (m *Migrator) freeze(ctx context.Context, idx *Index, class string, freeze 
 
 			if err := m.cloud.Upload(ctx, class, name, m.nodeId); err != nil {
 				m.logger.WithFields(logrus.Fields{
-					"action": "upload_tenant_from_cloud",
+					"action": "upload_tenant_to_cloud",
 					"error":  err,
 					"name":   class,
 					"tenant": name,
@@ -215,9 +203,6 @@ func (m *Migrator) unfreeze(ctx context.Context, idx *Index, class string, unfre
 		return
 	}
 
-	idx.shardTransferMutex.RLock()
-	defer idx.shardTransferMutex.RUnlock()
-
 	eg := enterrors.NewErrorGroupWrapper(m.logger)
 	eg.SetLimit(_NUMCPU * 2)
 	tenantsToBeDeletedFromCloud := sync.Map{}
@@ -228,9 +213,10 @@ func (m *Migrator) unfreeze(ctx context.Context, idx *Index, class string, unfre
 	}
 
 	for uidx, name := range unfreeze {
-		name := name
-		uidx := uidx
 		eg.Go(func() error {
+			idx.backupLock.RLock(name)
+			defer idx.backupLock.RUnlock(name)
+
 			// # is a delineator shall come from RAFT and it's away e.g. tenant1#node1
 			// to identify which node path in the cloud shall we get the data from.
 			// it's made because nodeID could be changed on download based on new candidates

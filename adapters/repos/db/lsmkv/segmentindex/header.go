@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -17,13 +17,21 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+
+	"github.com/weaviate/weaviate/usecases/byteops"
 )
 
-// HeaderSize describes the general offset in a segment until the data
-// starts, it is composed of 2 bytes for level, 2 bytes for version,
-// 2 bytes for secondary index count, 2 bytes for strategy, 8 bytes
-// for the pointer to the index part
-const HeaderSize = 16
+const (
+	// HeaderSize describes the general offset in a segment until the data
+	// starts, it is composed of 2 bytes for level, 2 bytes for version,
+	// 2 bytes for secondary index count, 2 bytes for strategy, 8 bytes
+	// for the pointer to the index part
+	HeaderSize = 16
+
+	// ChecksumSize describes the length of the segment file checksum.
+	// This is currently based on the CRC32 hashing algorithm.
+	ChecksumSize = 4
+)
 
 type Header struct {
 	Level            uint16
@@ -34,20 +42,20 @@ type Header struct {
 }
 
 func (h *Header) WriteTo(w io.Writer) (int64, error) {
-	if err := binary.Write(w, binary.LittleEndian, &h.Level); err != nil {
-		return -1, err
+	data := make([]byte, HeaderSize)
+	rw := byteops.NewReadWriter(data)
+	rw.WriteUint16(h.Level)
+	rw.WriteUint16(h.Version)
+	rw.WriteUint16(h.SecondaryIndices)
+	rw.WriteUint16(uint16(h.Strategy))
+	rw.WriteUint64(h.IndexStart)
+
+	write, err := w.Write(data)
+	if err != nil {
+		return 0, err
 	}
-	if err := binary.Write(w, binary.LittleEndian, &h.Version); err != nil {
-		return -1, err
-	}
-	if err := binary.Write(w, binary.LittleEndian, &h.SecondaryIndices); err != nil {
-		return -1, err
-	}
-	if err := binary.Write(w, binary.LittleEndian, h.Strategy); err != nil {
-		return -1, err
-	}
-	if err := binary.Write(w, binary.LittleEndian, &h.IndexStart); err != nil {
-		return -1, err
+	if write != HeaderSize {
+		return 0, fmt.Errorf("expected to write %d bytes, got %d", HeaderSize, write)
 	}
 
 	return int64(HeaderSize), nil
@@ -106,31 +114,20 @@ func (h *Header) SecondaryIndex(source []byte, indexID uint16) ([]byte, error) {
 	return source[start:end], nil
 }
 
-func ParseHeader(r io.Reader) (*Header, error) {
+func ParseHeader(data []byte) (*Header, error) {
+	if len(data) != HeaderSize {
+		return nil, fmt.Errorf("expected %d bytes, got %d", HeaderSize, len(data))
+	}
+	rw := byteops.NewReadWriter(data)
 	out := &Header{}
+	out.Level = rw.ReadUint16()
+	out.Version = rw.ReadUint16()
+	out.SecondaryIndices = rw.ReadUint16()
+	out.Strategy = Strategy(rw.ReadUint16())
+	out.IndexStart = rw.ReadUint64()
 
-	if err := binary.Read(r, binary.LittleEndian, &out.Level); err != nil {
-		return nil, err
-	}
-
-	if err := binary.Read(r, binary.LittleEndian, &out.Version); err != nil {
-		return nil, err
-	}
-
-	if err := binary.Read(r, binary.LittleEndian, &out.SecondaryIndices); err != nil {
-		return nil, err
-	}
-
-	if out.Version != 0 {
+	if out.Version > CurrentSegmentVersion {
 		return nil, fmt.Errorf("unsupported version %d", out.Version)
-	}
-
-	if err := binary.Read(r, binary.LittleEndian, &out.Strategy); err != nil {
-		return nil, err
-	}
-
-	if err := binary.Read(r, binary.LittleEndian, &out.IndexStart); err != nil {
-		return nil, err
 	}
 
 	return out, nil

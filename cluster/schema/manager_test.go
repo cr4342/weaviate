@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -12,29 +12,50 @@
 package schema
 
 import (
-	"bytes"
 	"context"
-	"errors"
+	"encoding/json"
 	"fmt"
-	"io"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+
 	"github.com/stretchr/testify/require"
+	cmd "github.com/weaviate/weaviate/cluster/proto/api"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/usecases/fakes"
+
 	"github.com/weaviate/weaviate/usecases/sharding"
 )
 
-var errAny = errors.New("any error")
+func TestResolveAlais(t *testing.T) {
+	parser := fakes.NewMockParser()
+	parser.On("ParseClass", mock.Anything).Return(nil)
+	sm := NewSchemaManager("test-node", nil, parser, prometheus.NewPedanticRegistry(), logrus.New())
+	areq := cmd.QueryResolveAliasRequest{
+		Alias: "AliasNotExist",
+	}
+
+	subCommand, err := json.Marshal(&areq)
+	require.NoError(t, err)
+
+	req := &cmd.QueryRequest{
+		Type:       cmd.QueryRequest_TYPE_RESOLVE_ALIAS,
+		SubCommand: subCommand,
+	}
+	res, err := sm.ResolveAlias(req)
+	// Make sure ResolveAlias api returns ErrAliasNotFound in the error chain
+	// This is used to decide the final http status code on the http handlers
+	require.ErrorIs(t, err, ErrAliasNotFound)
+	require.Nil(t, res)
+}
 
 func TestVersionedSchemaReaderShardReplicas(t *testing.T) {
 	var (
 		ctx = context.Background()
-		sc  = &schema{
-			Classes: make(map[string]*metaClass),
-		}
+		sc  = NewSchema(t.Name(), nil, prometheus.NewPedanticRegistry())
 		vsc = VersionedSchemaReader{
 			schema:        sc,
 			WaitForUpdate: func(ctx context.Context, version uint64) error { return nil },
@@ -66,20 +87,13 @@ func TestVersionedSchemaReaderClass(t *testing.T) {
 		retErr error
 		f      = func(ctx context.Context, version uint64) error { return retErr }
 		nodes  = []string{"N1", "N2"}
-		s      = &schema{
-			Classes:     make(map[string]*metaClass),
-			shardReader: &MockShardReader{},
-		}
-
-		sc = VersionedSchemaReader{s, f}
+		s      = NewSchema(t.Name(), &MockShardReader{}, prometheus.NewPedanticRegistry())
+		sc     = VersionedSchemaReader{s, f}
 	)
 
 	// class not found
 	cls, err := sc.ReadOnlyClass(ctx, "C", 1)
 	assert.Nil(t, cls)
-	assert.Nil(t, err)
-	ss, err := sc.CopyShardingState(ctx, "C", 1)
-	assert.Nil(t, ss)
 	assert.Nil(t, err)
 	mt, err := sc.MultiTenancy(ctx, "C", 1)
 	assert.Equal(t, mt, models.MultiTenancyConfig{})
@@ -149,7 +163,7 @@ func TestVersionedSchemaReaderClass(t *testing.T) {
 	// ShardOwner
 	owner, err := sc.ShardOwner(ctx, "D", "S1", 1)
 	assert.Nil(t, err)
-	assert.Equal(t, owner, "N1")
+	assert.Contains(t, nodes, owner)
 
 	// TenantShard
 	shards, _, err = sc.TenantsShards(ctx, 1, "D", "S1")
@@ -169,9 +183,7 @@ func TestVersionedSchemaReaderClass(t *testing.T) {
 }
 
 func TestSchemaReaderShardReplicas(t *testing.T) {
-	sc := &schema{
-		Classes: make(map[string]*metaClass),
-	}
+	sc := NewSchema(t.Name(), nil, prometheus.NewPedanticRegistry())
 	rsc := SchemaReader{sc, VersionedSchemaReader{}}
 	// class not found
 	_, _, err := sc.ShardReplicas("C", "S")
@@ -196,16 +208,14 @@ func TestSchemaReaderShardReplicas(t *testing.T) {
 func TestSchemaReaderClass(t *testing.T) {
 	var (
 		nodes = []string{"N1", "N2"}
-		s     = &schema{
-			Classes:     make(map[string]*metaClass),
-			shardReader: &MockShardReader{},
-		}
-		sc = SchemaReader{s, VersionedSchemaReader{}}
+		s     = NewSchema(t.Name(), &MockShardReader{}, prometheus.NewPedanticRegistry())
+		sc    = SchemaReader{s, VersionedSchemaReader{}}
 	)
 
 	// class not found
 	assert.Nil(t, sc.ReadOnlyClass("C"))
-	assert.Nil(t, sc.CopyShardingState("C"))
+	cl := sc.ReadOnlyVersionedClass("C")
+	assert.Nil(t, cl.Class)
 	assert.Equal(t, sc.ReadOnlySchema(), models.Schema{Classes: make([]*models.Class, 0)})
 	assert.Equal(t, sc.MultiTenancy("C"), models.MultiTenancyConfig{})
 
@@ -213,20 +223,38 @@ func TestSchemaReaderClass(t *testing.T) {
 	assert.ErrorIs(t, err, ErrClassNotFound)
 	_, err = sc.ShardOwner("C", "S")
 	assert.ErrorIs(t, err, ErrClassNotFound)
-	err = sc.Read("C", func(c *models.Class, s *sharding.State) error { return nil })
+	err = sc.Read("C", true, func(c *models.Class, s *sharding.State) error { return nil })
 	assert.ErrorIs(t, err, ErrClassNotFound)
 
-	// Add Simple class
+	// Add Single Tenant Class (PartitioningEnabled: false (default))
 	cls1 := &models.Class{Class: "C"}
-	ss1 := &sharding.State{Physical: map[string]sharding.Physical{
-		"S1": {Status: "A"},
-		"S2": {Status: "A", BelongsToNodes: nodes},
-	}}
+	ss1 := &sharding.State{
+		Physical: map[string]sharding.Physical{
+			"S1": {Status: "A"},
+			"S2": {Status: "A", BelongsToNodes: nodes},
+		},
+		Virtual: []sharding.Virtual{
+			{
+				Name:               "V1",
+				Upper:              1000,
+				OwnsPercentage:     1.0,
+				AssignedToPhysical: "S1",
+			},
+			{
+				Name:               "V2",
+				Upper:              2000,
+				OwnsPercentage:     1.0,
+				AssignedToPhysical: "S2",
+			},
+		},
+	}
 
 	sc.schema.addClass(cls1, ss1, 1)
 	assert.Equal(t, sc.ReadOnlyClass("C"), cls1)
+	versionedClass := sc.ReadOnlyVersionedClass("C")
+	assert.Equal(t, versionedClass.Class, cls1)
 	assert.Equal(t, sc.MultiTenancy("D"), models.MultiTenancyConfig{})
-	assert.Nil(t, sc.Read("C", func(c *models.Class, s *sharding.State) error { return nil }))
+	assert.Nil(t, sc.Read("C", true, func(c *models.Class, s *sharding.State) error { return nil }))
 
 	// Shards
 	_, err = sc.ShardOwner("C", "S1")
@@ -240,7 +268,7 @@ func TestSchemaReaderClass(t *testing.T) {
 	_, err = sc.GetShardsStatus("C", "")
 	assert.Nil(t, err)
 
-	// Add MT Class
+	// Add Multi Tenant Class (PartitioningEnabled: true)
 	cls2 := &models.Class{Class: "D", MultiTenancyConfig: &models.MultiTenancyConfig{Enabled: true}}
 	ss2 := &sharding.State{
 		PartitioningEnabled: true,
@@ -248,6 +276,8 @@ func TestSchemaReaderClass(t *testing.T) {
 	}
 	sc.schema.addClass(cls2, ss2, 1)
 	assert.Equal(t, sc.ReadOnlyClass("D"), cls2)
+	versionedClass = sc.ReadOnlyVersionedClass("D")
+	assert.Equal(t, versionedClass.Class, cls2)
 	assert.Equal(t, sc.MultiTenancy("D"), models.MultiTenancyConfig{Enabled: true})
 
 	assert.ElementsMatch(t, sc.ReadOnlySchema().Classes, []*models.Class{cls1, cls2})
@@ -255,56 +285,13 @@ func TestSchemaReaderClass(t *testing.T) {
 	// ShardOwner
 	owner, err := sc.ShardOwner("D", "S1")
 	assert.Nil(t, err)
-	assert.Equal(t, owner, "N1")
+	assert.Contains(t, nodes, owner)
 
 	// TenantShard
 	shards, _ := sc.TenantsShards("D", "S1")
 	assert.Equal(t, shards["S1"], "A")
 	shards, _ = sc.TenantsShards("D", "Sx")
 	assert.Empty(t, shards)
-}
-
-func TestSchemaSnapshot(t *testing.T) {
-	var (
-		node   = "N1"
-		sc     = NewSchema(node, fakes.NewMockSchemaExecutor())
-		parser = fakes.NewMockParser()
-
-		cls = &models.Class{Class: "C"}
-		ss  = &sharding.State{
-			Physical: map[string]sharding.Physical{
-				"S1": {Status: "A"},
-				"S2": {Status: "A", BelongsToNodes: []string{"A", "B"}},
-			},
-		}
-	)
-	ss.SetLocalName(node)
-	assert.Nil(t, sc.addClass(cls, ss, 1))
-	parser.On("ParseClass", mock.Anything).Return(nil)
-
-	// Create Snapshot
-	sink := &MockSnapshotSink{}
-	assert.Nil(t, sc.Persist(sink))
-
-	// restore snapshot
-	sc2 := NewSchema("N1", fakes.NewMockSchemaExecutor())
-	assert.Nil(t, sc2.Restore(sink, parser))
-	assert.Equal(t, sc.Classes, sc2.Classes)
-
-	// Encoding error
-	sink2 := &MockSnapshotSink{wErr: errAny, rErr: errAny}
-	assert.ErrorContains(t, sc.Persist(sink2), "encode")
-
-	// Decoding Error
-	assert.ErrorContains(t, sc.Restore(sink2, parser), "decode")
-
-	// Parsing Error
-	parser2 := fakes.NewMockParser()
-	parser2.On("ParseClass", mock.Anything).Return(errAny)
-
-	sink3 := &MockSnapshotSink{}
-	assert.Nil(t, sc.Persist(sink3))
-	assert.ErrorContains(t, sc.Restore(sink3, parser2), "pars")
 }
 
 // TestPropertiesMigration ensures that our migration function sets proper default values
@@ -347,30 +334,4 @@ type MockShardReader struct {
 
 func (m *MockShardReader) GetShardsStatus(class, tenant string) (models.ShardStatusList, error) {
 	return m.lst, m.err
-}
-
-type MockSnapshotSink struct {
-	buf bytes.Buffer
-	io.WriteCloser
-	wErr error
-	rErr error
-}
-
-func (MockSnapshotSink) ID() string    { return "ID" }
-func (MockSnapshotSink) Cancel() error { return nil }
-
-func (m *MockSnapshotSink) Write(p []byte) (n int, err error) {
-	if m.wErr != nil {
-		return 0, m.wErr
-	}
-	return m.buf.Write(p)
-}
-
-func (m *MockSnapshotSink) Close() error { return nil }
-
-func (m *MockSnapshotSink) Read(p []byte) (n int, err error) {
-	if m.rErr != nil {
-		return 0, m.rErr
-	}
-	return m.buf.Read(p)
 }

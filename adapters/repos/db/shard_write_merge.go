@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -26,30 +26,43 @@ import (
 var errObjectNotFound = errors.New("object not found")
 
 func (s *Shard) MergeObject(ctx context.Context, merge objects.MergeDocument) error {
-	s.activityTracker.Add(1)
+	s.activityTrackerWrite.Add(1)
 	if err := s.isReadOnly(); err != nil {
 		return err
 	}
 
-	if s.hasTargetVectors() {
-		for targetVector, vector := range merge.Vectors {
-			// validation needs to happen before any changes are done. Otherwise, insertion is aborted somewhere in-between.
-			vectorIndex := s.VectorIndexForName(targetVector)
-			if vectorIndex == nil {
-				return errors.Errorf("Validate vector index for update of %v for target vector %s: vector index not found", merge.ID, targetVector)
-			}
-			err := vectorIndex.ValidateBeforeInsert(vector)
-			if err != nil {
-				return errors.Wrapf(err, "Validate vector index for update of %v for target vector %s", merge.ID, targetVector)
-			}
+	for targetVector, vector := range merge.Vectors {
+		// validation needs to happen before any changes are done. Otherwise, insertion is aborted somewhere in-between.
+		vectorIndex, ok := s.GetVectorIndex(targetVector)
+		if !ok {
+			return errors.Errorf("validate vector index for update of %v for target vector %s: vector index not found", merge.ID, targetVector)
 		}
-	} else {
-		if merge.Vector != nil {
-			// validation needs to happen before any changes are done. Otherwise, insertion is aborted somewhere in-between.
-			err := s.vectorIndex.ValidateBeforeInsert(merge.Vector)
+		switch v := vector.(type) {
+		case []float32:
+			err := vectorIndex.ValidateBeforeInsert(v)
 			if err != nil {
-				return errors.Wrapf(err, "Validate vector index for update of %v", merge.ID)
+				return errors.Wrapf(err, "validate vector index for update of %v for target vector %s", merge.ID, targetVector)
 			}
+		case [][]float32:
+			err := vectorIndex.(VectorIndexMulti).ValidateMultiBeforeInsert(v)
+			if err != nil {
+				return errors.Wrapf(err, "validate multi vector index for update of %v for target vector %s", merge.ID, targetVector)
+			}
+		default:
+			return errors.Errorf("validate vector index for update of %v for target vector %s: unrecongnized vector type: %T", merge.ID, targetVector, vector)
+		}
+	}
+
+	if len(merge.Vector) > 0 {
+		vectorIndex, ok := s.GetVectorIndex("")
+		if !ok {
+			return errors.Errorf("validate vector index for update of %v for vector: vector index not found", merge.ID)
+		}
+
+		// validation needs to happen before any changes are done. Otherwise, insertion is aborted somewhere in-between.
+		err := vectorIndex.ValidateBeforeInsert(merge.Vector)
+		if err != nil {
+			return errors.Wrapf(err, "validate vector index for update of %v", merge.ID)
 		}
 	}
 
@@ -73,14 +86,19 @@ func (s *Shard) merge(ctx context.Context, idBytes []byte, doc objects.MergeDocu
 		return nil
 	}
 
-	if s.hasTargetVectors() {
-		for targetVector, vector := range obj.Vectors {
-			if err := s.updateVectorIndexForName(ctx, vector, status, targetVector); err != nil {
-				return errors.Wrapf(err, "update vector index for target vector %s", targetVector)
-			}
+	for targetVector, vector := range obj.Vectors {
+		if err = s.updateVectorIndex(ctx, vector, status, targetVector); err != nil {
+			return errors.Wrapf(err, "update vector index for target vector %s", targetVector)
 		}
-	} else {
-		if err := s.updateVectorIndex(ctx, obj.Vector, status); err != nil {
+	}
+	for targetVector, vector := range obj.MultiVectors {
+		if err = s.updateMultiVectorIndex(ctx, vector, status, targetVector); err != nil {
+			return errors.Wrapf(err, "update multi vector index for target vector %s", targetVector)
+		}
+	}
+
+	if s.hasLegacyVectorIndex() {
+		if err = s.updateVectorIndex(ctx, obj.Vector, status, ""); err != nil {
 			return errors.Wrap(err, "update vector index")
 		}
 	}
@@ -91,10 +109,6 @@ func (s *Shard) merge(ctx context.Context, idBytes []byte, doc objects.MergeDocu
 
 	if err := s.store.WriteWALs(); err != nil {
 		return errors.Wrap(err, "flush all buffered WALs")
-	}
-
-	if err := s.mayUpsertObjectHashTree(obj, idBytes, status); err != nil {
-		return errors.Wrap(err, "object merge in hashtree")
 	}
 
 	return nil
@@ -113,10 +127,17 @@ func (s *Shard) mergeObjectInStorage(merge objects.MergeDocument,
 
 	// wrapped in function to handle lock/unlock
 	if err := func() error {
+		s.asyncReplicationRWMux.RLock()
+		defer s.asyncReplicationRWMux.RUnlock()
+
+		err := s.waitForMinimalHashTreeInitialization(context.Background())
+		if err != nil {
+			return err
+		}
+
 		lock.Lock()
 		defer lock.Unlock()
 
-		var err error
 		prevObj, err = fetchObject(bucket, idBytes)
 		if err != nil {
 			return errors.Wrap(err, "get bucket")
@@ -148,6 +169,10 @@ func (s *Shard) mergeObjectInStorage(merge objects.MergeDocument,
 
 		if err := s.upsertObjectDataLSM(bucket, idBytes, objBytes, status.docID); err != nil {
 			return errors.Wrap(err, "upsert object data")
+		}
+
+		if err := s.mayUpsertObjectHashTree(obj, idBytes, status); err != nil {
+			return errors.Wrap(err, "object merge in hashtree")
 		}
 
 		return nil
@@ -189,6 +214,14 @@ func (s *Shard) mutableMergeObjectLSM(merge objects.MergeDocument,
 	bucket := s.store.Bucket(helpers.ObjectsBucketLSM)
 	out := mutableMergeResult{}
 
+	s.asyncReplicationRWMux.RLock()
+	defer s.asyncReplicationRWMux.RUnlock()
+
+	err := s.waitForMinimalHashTreeInitialization(context.Background())
+	if err != nil {
+		return out, err
+	}
+
 	// see comment in shard_write_put.go::putObjectLSM
 	lock := &s.docIdLock[s.uuidToIdLockPoolId(idBytes)]
 	lock.Lock()
@@ -227,6 +260,10 @@ func (s *Shard) mutableMergeObjectLSM(merge objects.MergeDocument,
 
 	if err := s.upsertObjectDataLSM(bucket, idBytes, objBytes, status.docID); err != nil {
 		return out, errors.Wrap(err, "upsert object data")
+	}
+
+	if err := s.mayUpsertObjectHashTree(obj, idBytes, status); err != nil {
+		return out, fmt.Errorf("object merge in hashtree: %w", err)
 	}
 
 	// do not updated inverted index, since this requires delta analysis, which
@@ -294,8 +331,10 @@ func mergeProps(previous *storobj.Object,
 
 	if len(merge.Vectors) == 0 {
 		next.Vectors = previous.Vectors
+		next.MultiVectors = previous.MultiVectors
 	} else {
 		next.Vectors = vectorsAsMap(merge.Vectors)
+		next.MultiVectors = multiVectorsAsMap(merge.Vectors)
 	}
 
 	next.Object.LastUpdateTimeUnix = merge.UpdateTime
@@ -308,7 +347,22 @@ func vectorsAsMap(in models.Vectors) map[string][]float32 {
 	if len(in) > 0 {
 		out := make(map[string][]float32)
 		for targetVector, vector := range in {
-			out[targetVector] = vector
+			if v, ok := vector.([]float32); ok {
+				out[targetVector] = v
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func multiVectorsAsMap(in models.Vectors) map[string][][]float32 {
+	if len(in) > 0 {
+		out := make(map[string][][]float32)
+		for targetVector, vector := range in {
+			if v, ok := vector.([][]float32); ok {
+				out[targetVector] = v
+			}
 		}
 		return out
 	}

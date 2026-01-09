@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -13,6 +13,7 @@ package hnsw
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"os"
@@ -23,15 +24,16 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/sirupsen/logrus"
-	enterrors "github.com/weaviate/weaviate/entities/errors"
-	entsentry "github.com/weaviate/weaviate/entities/sentry"
-
 	"github.com/pkg/errors"
+	"github.com/sirupsen/logrus"
+
 	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/cache"
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/compressionhelpers"
+	"github.com/weaviate/weaviate/adapters/repos/db/vector/hnsw/packedconn"
 	"github.com/weaviate/weaviate/entities/cyclemanager"
+	enterrors "github.com/weaviate/weaviate/entities/errors"
+	entsentry "github.com/weaviate/weaviate/entities/sentry"
 	"github.com/weaviate/weaviate/entities/storobj"
 )
 
@@ -78,16 +80,21 @@ func (h *hnsw) Delete(ids ...uint64) error {
 		}
 
 		if h.getEntrypoint() == id {
-			beforeDeleteEP := time.Now()
-			defer h.metrics.TrackDelete(beforeDeleteEP, "delete_entrypoint")
+			if err := func() error {
+				beforeDeleteEP := time.Now()
+				defer h.metrics.TrackDelete(beforeDeleteEP, "delete_entrypoint")
 
-			denyList := h.tombstonesAsDenyList()
-			if onlyNode, err := h.resetIfOnlyNode(node, denyList); err != nil {
-				return errors.Wrap(err, "reset index")
-			} else if !onlyNode {
-				if err := h.deleteEntrypoint(node, denyList); err != nil {
-					return errors.Wrap(err, "delete entrypoint")
+				denyList := h.tombstonesAsDenyList()
+				if onlyNode, err := h.resetIfOnlyNode(node, denyList); err != nil {
+					return errors.Wrap(err, "reset index")
+				} else if !onlyNode {
+					if err := h.deleteEntrypoint(node, denyList); err != nil {
+						return errors.Wrap(err, "delete entrypoint")
+					}
 				}
+				return nil
+			}(); err != nil {
+				return err
 			}
 		}
 	}
@@ -99,6 +106,10 @@ func (h *hnsw) DeleteMulti(docIDs ...uint64) error {
 	before := time.Now()
 	defer h.metrics.TrackDelete(before, "total")
 
+	if h.muvera.Load() {
+		return h.Delete(docIDs...)
+	}
+
 	for _, docID := range docIDs {
 		h.RLock()
 		vecIDs := h.docIDVectors[docID]
@@ -107,6 +118,11 @@ func (h *hnsw) DeleteMulti(docIDs ...uint64) error {
 		for _, id := range vecIDs {
 			if err := h.Delete(id); err != nil {
 				return err
+			}
+			idBytes := make([]byte, 8)
+			binary.BigEndian.PutUint64(idBytes, id)
+			if err := h.store.Bucket(h.id + "_mv_mappings").Delete(idBytes); err != nil {
+				return errors.Wrap(err, fmt.Sprintf("failed to delete %s_mv_mappings from the bucket", h.id))
 			}
 		}
 		h.Lock()
@@ -123,6 +139,8 @@ func (h *hnsw) resetIfEmpty() (empty bool, err error) {
 	defer h.resetLock.Unlock()
 	h.Lock()
 	defer h.Unlock()
+	h.tombstoneLock.Lock()
+	defer h.tombstoneLock.Unlock()
 
 	empty = func() bool {
 		h.shardedNodeLocks.RLock(h.entryPointID)
@@ -147,6 +165,8 @@ func (h *hnsw) resetIfOnlyNode(needle *vertex, denyList helpers.AllowList) (only
 	defer h.resetLock.Unlock()
 	h.Lock()
 	defer h.Unlock()
+	h.tombstoneLock.Lock()
+	defer h.tombstoneLock.Unlock()
 
 	onlyNode = func() bool {
 		h.shardedNodeLocks.RLockAll()
@@ -176,6 +196,7 @@ func (h *hnsw) resetUnlocked() error {
 	h.currentMaximumLayer = 0
 	h.initialInsertOnce = &sync.Once{}
 	h.nodes = make([]*vertex, cache.InitialSize)
+	h.tombstones = make(map[uint64]struct{})
 
 	return h.commitLog.Reset()
 }
@@ -331,7 +352,7 @@ func (h *hnsw) cleanUpTombstonedNodes(shouldAbort cyclemanager.ShouldAbortCallba
 	} else if !ok {
 		return executed, nil
 	}
-	h.reassignNeighbor(h.shutdownCtx, h.getEntrypoint(), deleteList, breakCleanUpTombstonedNodes)
+	h.reassignNeighbor(h.shutdownCtx, h.getEntrypoint(), deleteList, breakCleanUpTombstonedNodes, nil)
 
 	if ok, err := h.replaceDeletedEntrypoint(deleteList, breakCleanUpTombstonedNodes); err != nil {
 		return executed, err
@@ -443,6 +464,8 @@ func (h *hnsw) reassignNeighborsOf(ctx context.Context, deleteList helpers.Allow
 	ch := make(chan uint64)
 	var cancelled atomic.Bool
 
+	processedIDs := &sync.Map{}
+
 	for i := 0; i < tombstoneDeletionConcurrency(); i++ {
 		g.Go(func() error {
 			for {
@@ -458,15 +481,20 @@ func (h *hnsw) reassignNeighborsOf(ctx context.Context, deleteList helpers.Allow
 					if !ok {
 						return nil
 					}
+					// Check if already COMPLETED processing
+					if _, alreadyProcessed := processedIDs.Load(deletedID); alreadyProcessed {
+						continue
+					}
+
 					h.shardedNodeLocks.RLock(deletedID)
-					if uint64(size) < deletedID || h.nodes[deletedID] == nil {
+					if deletedID >= uint64(size) || deletedID >= uint64(len(h.nodes)) || h.nodes[deletedID] == nil {
 						h.shardedNodeLocks.RUnlock(deletedID)
 						continue
 					}
 					h.shardedNodeLocks.RUnlock(deletedID)
 					h.resetLock.RLock()
 					if h.getEntrypoint() != deletedID {
-						if _, err := h.reassignNeighbor(ctx, deletedID, deleteList, breakCleanUpTombstonedNodes); err != nil {
+						if _, err := h.reassignNeighbor(ctx, deletedID, deleteList, breakCleanUpTombstonedNodes, processedIDs); err != nil {
 							h.logger.WithError(err).WithField("action", "hnsw_tombstone_cleanup_error").
 								Errorf("class %s: shard %s: reassign neighbor", h.className, h.shardName)
 						}
@@ -525,6 +553,7 @@ func (h *hnsw) reassignNeighbor(
 	neighbor uint64,
 	deleteList helpers.AllowList,
 	breakCleanUpTombstonedNodes breakCleanUpTombstonedNodesFunc,
+	processedIDs *sync.Map,
 ) (ok bool, err error) {
 	if breakCleanUpTombstonedNodes() {
 		return false, nil
@@ -534,6 +563,11 @@ func (h *hnsw) reassignNeighbor(
 
 	h.RLock()
 	h.shardedNodeLocks.RLock(neighbor)
+	if neighbor >= uint64(len(h.nodes)) {
+		h.shardedNodeLocks.RUnlock(neighbor)
+		h.RUnlock()
+		return true, nil
+	}
 	neighborNode := h.nodes[neighbor]
 	h.shardedNodeLocks.RUnlock(neighbor)
 	currentMaximumLayer := h.currentMaximumLayer
@@ -576,7 +610,7 @@ func (h *hnsw) reassignNeighbor(
 	// just pass this dummy value to make the neighborFinderConnector happy
 	dummyEntrypoint := uint64(0)
 	if err := h.reconnectNeighboursOf(ctx, neighborNode, dummyEntrypoint, neighborVec, compressorDistancer,
-		neighborLevel, currentMaximumLayer, deleteList); err != nil {
+		neighborLevel, currentMaximumLayer, deleteList, processedIDs); err != nil {
 		return false, errors.Wrap(err, "find and connect neighbors")
 	}
 	neighborNode.unmarkAsMaintenance()
@@ -585,8 +619,10 @@ func (h *hnsw) reassignNeighbor(
 	return true, nil
 }
 
-func connectionsPointTo(connections [][]uint64, needles helpers.AllowList) bool {
-	for _, atLevel := range connections {
+func connectionsPointTo(connections *packedconn.Connections, needles helpers.AllowList) bool {
+	iter := connections.Iterator()
+	for iter.Next() {
+		_, atLevel := iter.Current()
 		for _, pointer := range atLevel {
 			if needles.Contains(pointer) {
 				return true
@@ -770,7 +806,7 @@ func (h *hnsw) isOnlyNode(needle *vertex, denyList helpers.AllowList) bool {
 
 func (h *hnsw) isOnlyNodeUnlocked(needle *vertex, denyList helpers.AllowList) bool {
 	for _, node := range h.nodes {
-		if node == nil || node.id == needle.id || denyList.Contains(node.id) || len(node.connections) == 0 {
+		if node == nil || node.id == needle.id || denyList.Contains(node.id) || node.connections.Layers() == 0 {
 			continue
 		}
 		return false
@@ -783,6 +819,19 @@ func (h *hnsw) hasTombstone(id uint64) bool {
 	defer h.tombstoneLock.RUnlock()
 	_, ok := h.tombstones[id]
 	return ok
+}
+
+// hasTombstones checks whether at least one node of the provided ids has a tombstone attached.
+func (h *hnsw) hasTombstones(ids []uint64) bool {
+	h.tombstoneLock.RLock()
+	defer h.tombstoneLock.RUnlock()
+
+	var has bool
+	for _, id := range ids {
+		_, ok := h.tombstones[id]
+		has = has || ok
+	}
+	return has
 }
 
 func (h *hnsw) addTombstone(ids ...uint64) error {
@@ -816,12 +865,25 @@ func (h *hnsw) removeTombstonesAndNodes(deleteList helpers.AllowList, breakClean
 
 		h.resetLock.Lock()
 		h.shardedNodeLocks.Lock(id)
-		h.nodes[id] = nil
+		if uint64(len(h.nodes)) > id {
+			h.nodes[id] = nil
+		}
 		h.shardedNodeLocks.Unlock(id)
 		if h.compressed.Load() {
 			h.compressor.Delete(context.TODO(), id)
 		} else {
 			h.cache.Delete(context.TODO(), id)
+		}
+		if h.muvera.Load() {
+			idBytes := make([]byte, 8)
+			binary.BigEndian.PutUint64(idBytes, id)
+			if err := h.store.Bucket(h.id + "_muvera_vectors").Delete(idBytes); err != nil {
+				h.logger.WithFields(logrus.Fields{
+					"action": "muvera_delete",
+					"id":     id,
+				}).WithError(err).
+					Warnf("cannot delete vector from muvera bucket")
+			}
 		}
 		if err := h.commitLog.DeleteNode(id); err != nil {
 			h.resetLock.Unlock()

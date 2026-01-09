@@ -4,13 +4,12 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
 
 //go:build integrationTest
-// +build integrationTest
 
 package hnsw
 
@@ -25,8 +24,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/hnsw/distancer"
+	"github.com/weaviate/weaviate/adapters/repos/db/vector/hnsw/packedconn"
 	"github.com/weaviate/weaviate/entities/cyclemanager"
 	ent "github.com/weaviate/weaviate/entities/vectorindex/hnsw"
+	"github.com/weaviate/weaviate/usecases/memwatch"
 )
 
 func TestUnreachablePoints(t *testing.T) {
@@ -48,6 +49,7 @@ func TestUnreachablePoints(t *testing.T) {
 		fmt.Printf("importing into hnsw\n")
 
 		index, err := New(Config{
+			AllocChecker:          memwatch.NewDummyMonitor(),
 			RootPath:              "doesnt-matter-as-committlogger-is-mocked-out",
 			ID:                    "recallbenchmark",
 			MakeCommitLoggerThunk: MakeNoopCommitLogger,
@@ -168,7 +170,7 @@ func (h *hnsw) cleanConnections() {
 		if h.nodes[i] == nil {
 			continue
 		}
-		h.nodes[i].connections = make([][]uint64, 1)
+		h.nodes[i].connections, _ = packedconn.NewWithMaxLayer(1)
 		h.nodes[i].level = 0
 	}
 }

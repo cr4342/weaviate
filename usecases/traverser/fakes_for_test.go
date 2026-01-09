@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,13 +14,12 @@ package traverser
 import (
 	"context"
 	"fmt"
-	"net/http"
 
 	"github.com/go-openapi/strfmt"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/mock"
-	"github.com/tailor-inc/graphql"
-	"github.com/tailor-inc/graphql/language/ast"
+	"github.com/tailor-platform/graphql"
+	"github.com/tailor-platform/graphql/language/ast"
 	"github.com/weaviate/weaviate/adapters/handlers/graphql/descriptions"
 	"github.com/weaviate/weaviate/entities/additional"
 	"github.com/weaviate/weaviate/entities/aggregation"
@@ -34,20 +33,8 @@ import (
 	"github.com/weaviate/weaviate/entities/searchparams"
 	"github.com/weaviate/weaviate/entities/storobj"
 	"github.com/weaviate/weaviate/entities/vectorindex/hnsw"
-	"github.com/weaviate/weaviate/usecases/modulecomponents/generictypes"
 	"github.com/weaviate/weaviate/usecases/modules"
-	"github.com/weaviate/weaviate/usecases/sharding"
 )
-
-type fakeLocks struct{}
-
-func (f *fakeLocks) LockConnector() (func() error, error) {
-	return func() error { return nil }, nil
-}
-
-func (f *fakeLocks) LockSchema() (func() error, error) {
-	return func() error { return nil }, nil
-}
 
 type ClassIndexCheck interface {
 	PropertyIndexed(property string) bool
@@ -83,14 +70,14 @@ func (f *fakeTxt2VecVectorizer) MoveAwayFrom(source []float32, target []float32,
 
 type fakeVectorSearcher struct {
 	mock.Mock
-	calledWithVector []float32
+	calledWithVector models.Vector
 	calledWithLimit  int
 	calledWithOffset int
 	results          []search.Result
 }
 
 func (f *fakeVectorSearcher) CrossClassVectorSearch(ctx context.Context,
-	vector []float32, targetVector string, offset, limit int, filters *filters.LocalFilter,
+	vector models.Vector, targetVector string, offset, limit int, filters *filters.LocalFilter,
 ) ([]search.Result, error) {
 	f.calledWithVector = vector
 	f.calledWithLimit = limit
@@ -106,7 +93,7 @@ func (f *fakeVectorSearcher) Aggregate(ctx context.Context,
 }
 
 func (f *fakeVectorSearcher) VectorSearch(ctx context.Context,
-	params dto.GetParams, targetVectors []string, searchVectors [][]float32,
+	params dto.GetParams, targetVectors []string, searchVectors []models.Vector,
 ) ([]search.Result, error) {
 	args := f.Called(params, searchVectors)
 	return args.Get(0).([]search.Result), args.Error(1)
@@ -221,10 +208,6 @@ func (f *fakeSchemaGetter) ReadOnlyClass(className string) *models.Class {
 	return f.schema.GetClass(className)
 }
 
-func (f *fakeSchemaGetter) CopyShardingState(class string) *sharding.State {
-	panic("not implemented")
-}
-
 func (f *fakeSchemaGetter) ShardOwner(class, shard string) (string, error) {
 	return shard, nil
 }
@@ -268,6 +251,14 @@ func (f *fakeSchemaGetter) ResolveParentNodes(string, string,
 
 func (f *fakeSchemaGetter) Statistics() map[string]any {
 	panic("not implemented")
+}
+
+func (f *fakeSchemaGetter) ResolveAlias(string) string {
+	return ""
+}
+
+func (f *fakeSchemaGetter) GetAliasesForClass(string) []*models.Alias {
+	return nil
 }
 
 type fakeInterpretation struct{}
@@ -379,10 +370,6 @@ func (m *fakeText2vecContextionaryModule) Init(params moduletools.ModuleInitPara
 	return nil
 }
 
-func (m *fakeText2vecContextionaryModule) RootHandler() http.Handler {
-	return nil
-}
-
 func (m *fakeText2vecContextionaryModule) Arguments() map[string]modulecapabilities.GraphQLArgument {
 	return newNearCustomTextModule(m.getExtender(), m.getProjector(), m.getPathBuilder(), m.getInterpretation()).Arguments()
 }
@@ -490,10 +477,6 @@ func (m *nearCustomTextModule) Name() string {
 }
 
 func (m *nearCustomTextModule) Init(params moduletools.ModuleInitParams) error {
-	return nil
-}
-
-func (m *nearCustomTextModule) RootHandler() http.Handler {
 	return nil
 }
 
@@ -861,7 +844,7 @@ type fakeSearcher struct {
 
 func (s *fakeSearcher) VectorSearches() map[string]modulecapabilities.VectorForParams[[]float32] {
 	vectorSearches := map[string]modulecapabilities.VectorForParams[[]float32]{}
-	vectorSearches["nearCustomText"] = generictypes.VectorForParams(s.vectorForNearTextParam)
+	vectorSearches["nearCustomText"] = s.vectorForNearTextParam
 	return vectorSearches
 }
 

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -82,13 +82,13 @@ func (c *Cacher) Build(ctx context.Context, objects []search.Result,
 	c.groupByProps = groupByProperties
 	err := c.findJobsFromResponse(objects, properties)
 	if err != nil {
-		return fmt.Errorf("build request cache: %v", err)
+		return fmt.Errorf("build request cache: %w", err)
 	}
 
 	c.dedupJobList()
 	err = c.fetchJobs(ctx)
 	if err != nil {
-		return fmt.Errorf("build request cache: %v", err)
+		return fmt.Errorf("build request cache: %w", err)
 	}
 
 	return nil

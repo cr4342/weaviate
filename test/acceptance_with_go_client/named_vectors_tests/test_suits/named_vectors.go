@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -12,13 +12,12 @@
 package test_suits
 
 import (
-	"os"
 	"testing"
 
 	"github.com/weaviate/weaviate/test/docker"
 )
 
-func AllTests(endpoint string) func(t *testing.T) {
+func AllTests(endpoint string, asyncIndexingEnabled bool) func(t *testing.T) {
 	return func(t *testing.T) {
 		t.Run("hybrid", testHybrid(endpoint))
 		t.Run("schema", testCreateSchema(endpoint))
@@ -34,16 +33,13 @@ func AllTests(endpoint string) func(t *testing.T) {
 		t.Run("generative modules", testNamedVectorsWithGenerativeModules(endpoint))
 		t.Run("aggregate", testAggregate(endpoint))
 		t.Run("vector index types", testVectorIndexTypesConfigurations(endpoint))
+		t.Run("colbert", testColBERT(endpoint, asyncIndexingEnabled))
+		t.Run("legacy vector index with quantization", testCompressedLegacyVectorIndex(endpoint))
 	}
 }
 
-func ComposeModules() (composeModules *docker.Compose) {
-	composeModules = docker.New().
-		WithText2VecContextionary().
-		WithText2VecTransformers().
-		WithText2VecOpenAI(os.Getenv("OPENAI_APIKEY"), os.Getenv("OPENAI_ORGANIZATION"), os.Getenv("AZURE_APIKEY")).
-		WithText2VecCohere(os.Getenv("COHERE_APIKEY")).
-		WithGenerativeOpenAI(os.Getenv("OPENAI_APIKEY"), os.Getenv("OPENAI_ORGANIZATION"), os.Getenv("AZURE_APIKEY")).
-		WithGenerativeCohere(os.Getenv("COHERE_APIKEY"))
-	return
+func ComposeModules() *docker.Compose {
+	return docker.New().
+		WithText2VecModel2Vec().
+		WithText2VecTransformersImage("semitechnologies/model2vec-inference:minishlab-potion-base-8M-1.0.0")
 }

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -45,6 +45,16 @@ func (sm *SchemaManager) QueryReadOnlyClasses(req *cmd.QueryRequest) ([]byte, er
 func (sm *SchemaManager) QuerySchema() ([]byte, error) {
 	// Build the response, marshal and return
 	response := cmd.QuerySchemaResponse{Schema: sm.schema.ReadOnlySchema()}
+	payload, err := json.Marshal(&response)
+	if err != nil {
+		return []byte{}, fmt.Errorf("could not marshal query response: %w", err)
+	}
+	return payload, nil
+}
+
+func (sm *SchemaManager) QueryCollectionsCount() ([]byte, error) {
+	// Build the response, marshal and return
+	response := cmd.QueryCollectionsCountResponse{Count: sm.schema.CollectionsCount()}
 	payload, err := json.Marshal(&response)
 	if err != nil {
 		return []byte{}, fmt.Errorf("could not marshal query response: %w", err)
@@ -124,6 +134,35 @@ func (sm *SchemaManager) QueryShardingState(req *cmd.QueryRequest) ([]byte, erro
 	state, version := sm.schema.CopyShardingState(subCommand.Class)
 	// Build the response, marshal and return
 	response := cmd.QueryShardingStateResponse{State: state, Version: version}
+	payload, err := json.Marshal(&response)
+	if err != nil {
+		return []byte{}, fmt.Errorf("could not marshal query response: %w", err)
+	}
+	return payload, nil
+}
+
+// QueryClassVersions returns the versions of the requested classes
+func (sm *SchemaManager) QueryClassVersions(req *cmd.QueryRequest) ([]byte, error) {
+	// Validate that the subcommand is the correct type
+	subCommand := cmd.QueryClassVersionsRequest{}
+	if err := json.Unmarshal(req.SubCommand, &subCommand); err != nil {
+		return []byte{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
+	}
+
+	// Read the meta class to get the class version
+	vclasses := sm.schema.ReadOnlyClasses(subCommand.Classes...)
+	if len(vclasses) == 0 {
+		return []byte{}, nil
+	}
+
+	// Build the response, marshal and return
+	classVersions := make(map[string]uint64, len(vclasses))
+	for _, vclass := range vclasses {
+		classVersions[vclass.Class.Class] = vclass.Version
+	}
+	response := cmd.QueryClassVersionsResponse{
+		Classes: classVersions,
+	}
 	payload, err := json.Marshal(&response)
 	if err != nil {
 		return []byte{}, fmt.Errorf("could not marshal query response: %w", err)

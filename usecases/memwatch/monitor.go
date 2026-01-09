@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -22,8 +22,10 @@ import (
 	"sync"
 	"time"
 
+	enterrors "github.com/weaviate/weaviate/entities/errors"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/storobj"
+	"github.com/weaviate/weaviate/usecases/monitoring"
 )
 
 const (
@@ -37,11 +39,6 @@ const (
 const (
 	MappingDelayInS = 2
 	mappingsEntries = 60 + MappingDelayInS
-)
-
-var (
-	ErrNotEnoughMemory   = fmt.Errorf("not enough memory")
-	ErrNotEnoughMappings = fmt.Errorf("not enough memory mappings")
 )
 
 // Monitor allows making statements about the memory ratio used by the application
@@ -100,7 +97,7 @@ func (m *Monitor) CheckAlloc(sizeInBytes int64) error {
 	defer m.mu.Unlock()
 
 	if float64(m.usedMemory+sizeInBytes)/float64(m.limit) > m.maxRatio {
-		return ErrNotEnoughMemory
+		return enterrors.ErrNotEnoughMemory
 	}
 
 	return nil
@@ -123,7 +120,7 @@ func (m *Monitor) CheckMappingAndReserve(numberMappings int64, reservationTimeIn
 	m.reservedMappings -= clearReservedMappings(m.lastReservationsClear, now, m.reservedMappingsBuffer)
 
 	if m.usedMappings+numberMappings+m.reservedMappings > m.maxMemoryMappings {
-		return ErrNotEnoughMappings
+		return enterrors.ErrNotEnoughMappings
 	}
 	if reservationTimeInS > 0 {
 		m.reservedMappings += numberMappings
@@ -178,6 +175,7 @@ func (m *Monitor) obtainCurrentUsage() {
 
 func (m *Monitor) obtainCurrentMappings() {
 	used := getCurrentMappings()
+	monitoring.GetMetrics().MmapProcMaps.Set(float64(used))
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.usedMappings = used

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -21,7 +21,7 @@ import (
 func NormalizedDistance(a, b []float32) (float32, error) {
 	sim, err := cosineSim(a, b)
 	if err != nil {
-		return 1, fmt.Errorf("normalized distance: %v", err)
+		return 1, fmt.Errorf("normalized distance: %w", err)
 	}
 
 	return (1 - sim) / 2, nil

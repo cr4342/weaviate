@@ -24,7 +24,7 @@ fi
 go install golang.org/x/tools/cmd/goimports@v0.1.12
 
 # Explicitly get yamplc package
-(go get github.com/go-openapi/runtime/yamlpc@v0.24.2)
+(go get github.com/go-openapi/runtime/yamlpc@v0.29.2)
 
 # Remove old stuff.
 (cd "$DIR"/..; rm -rf entities/models client adapters/handlers/rest/operations/)
@@ -35,10 +35,18 @@ go install golang.org/x/tools/cmd/goimports@v0.1.12
 echo Generate Deprecation code...
 (cd "$DIR"/..; GO111MODULE=on GOWORK=off go generate ./deprecations)
 
+echo Now add custom UnmarmarshalJSON code to models.Vectors swagger generated file.
+(cd "$DIR"/..; GO111MODULE=on go run ./tools/swagger_custom_code/main.go)
+
 echo Now add the header to the generated code too.
 (cd "$DIR"/..; GO111MODULE=on go run ./tools/license_headers/main.go)
-# goimports and exlucde hidden files and proto auto generate files
-(cd "$DIR"/..; goimports -w $(find . -type f -name '*.go' -not -name '*pb.go' -not -path './vendor/*'  -not -path "./.*/*"))
+# goimports and exclude hidden files and proto auto generated files, do this process in steps:
+# 1. regular go files (without test files) excluding test folder
+# 2. regular go files (without test files) only in test folder
+# 3. only *_test.go files
+(cd "$DIR"/..; goimports -w $(find . -type f -name '*.go' -not -name '*_test.go' -not -path './test/*' -not -name '*pb.go' -not -path './vendor/*' -not -path "./.*/*"))
+(cd "$DIR"/..; goimports -w $(find . -type f -name '*.go' -not -name '*_test.go' -path './test/*' -not -name '*pb.go' -not -path './vendor/*' -not -path "./.*/*"))
+(cd "$DIR"/..; goimports -w $(find . -type f -name '*_test.go' -not -name '*pb.go' -not -path './vendor/*' -not -path "./.*/*"))
 
 CHANGED=$(git status -s | wc -l)
 if [ "$CHANGED" -gt 0 ]; then

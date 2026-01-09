@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -20,6 +20,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/weaviate/weaviate/adapters/handlers/graphql/local/common_filters"
 	"github.com/weaviate/weaviate/entities/models"
+	"github.com/weaviate/weaviate/entities/search"
 	"github.com/weaviate/weaviate/entities/searchparams"
 	"github.com/weaviate/weaviate/entities/storobj"
 )
@@ -46,7 +47,7 @@ func TestSearcher(t *testing.T) {
 					Class: class,
 				}
 				sparse := func() ([]*storobj.Object, []float32, error) { return nil, nil, nil }
-				dense := func([]float32) ([]*storobj.Object, []float32, error) { return nil, nil, nil }
+				dense := func(models.Vector) ([]*storobj.Object, []float32, error) { return nil, nil, nil }
 				provider := &fakeModuleProvider{}
 				schemaGetter := newFakeSchemaManager()
 				targetVectorParamHelper := newFakeTargetVectorParamHelper()
@@ -78,7 +79,7 @@ func TestSearcher(t *testing.T) {
 						},
 					}, []float32{0.008}, nil
 				}
-				dense := func([]float32) ([]*storobj.Object, []float32, error) { return nil, nil, nil }
+				dense := func(models.Vector) ([]*storobj.Object, []float32, error) { return nil, nil, nil }
 				res, err := Search(ctx, params, logger, sparse, dense, nil, nil, nil, nil)
 				require.Nil(t, err)
 				assert.Len(t, res, 1)
@@ -102,7 +103,7 @@ func TestSearcher(t *testing.T) {
 					Class: class,
 				}
 				sparse := func() ([]*storobj.Object, []float32, error) { return nil, nil, nil }
-				dense := func([]float32) ([]*storobj.Object, []float32, error) {
+				dense := func(models.Vector) ([]*storobj.Object, []float32, error) {
 					return []*storobj.Object{
 						{
 							Object: models.Object{
@@ -151,7 +152,7 @@ func TestSearcher(t *testing.T) {
 						},
 					}, []float32{0.008}, nil
 				}
-				dense := func([]float32) ([]*storobj.Object, []float32, error) {
+				dense := func(models.Vector) ([]*storobj.Object, []float32, error) {
 					return []*storobj.Object{
 						{
 							Object: models.Object{
@@ -207,7 +208,7 @@ func TestSearcher(t *testing.T) {
 						},
 					}, []float32{0.008}, nil
 				}
-				dense := func([]float32) ([]*storobj.Object, []float32, error) {
+				dense := func(models.Vector) ([]*storobj.Object, []float32, error) {
 					return []*storobj.Object{
 						{
 							Object: models.Object{
@@ -261,7 +262,7 @@ func TestSearcher(t *testing.T) {
 						},
 					}, []float32{0.008}, nil
 				}
-				dense := func([]float32) ([]*storobj.Object, []float32, error) {
+				dense := func(models.Vector) ([]*storobj.Object, []float32, error) {
 					return nil, nil, nil
 				}
 				res, err := Search(ctx, params, logger, sparse, dense, nil, nil, nil, nil)
@@ -292,7 +293,7 @@ func TestSearcher(t *testing.T) {
 				sparse := func() ([]*storobj.Object, []float32, error) {
 					return nil, nil, nil
 				}
-				dense := func([]float32) ([]*storobj.Object, []float32, error) {
+				dense := func(models.Vector) ([]*storobj.Object, []float32, error) {
 					return []*storobj.Object{
 						{
 							Object: models.Object{
@@ -328,7 +329,7 @@ func TestSearcher(t *testing.T) {
 						Type:          "hybrid",
 						Alpha:         1.0,
 						NearVectorParams: &searchparams.NearVector{
-							Vectors:   [][]float32{{1, 2, 3}},
+							Vectors:   []models.Vector{[]float32{1, 2, 3}},
 							Certainty: 0.8,
 						},
 					},
@@ -337,7 +338,7 @@ func TestSearcher(t *testing.T) {
 				sparse := func() ([]*storobj.Object, []float32, error) {
 					return nil, nil, nil
 				}
-				dense := func([]float32) ([]*storobj.Object, []float32, error) {
+				dense := func(models.Vector) ([]*storobj.Object, []float32, error) {
 					return []*storobj.Object{
 						{
 							Object: models.Object{
@@ -377,4 +378,19 @@ type fakeModuleProvider struct {
 
 func (f *fakeModuleProvider) VectorFromInput(ctx context.Context, className, input, targetVector string) ([]float32, error) {
 	return f.vector, nil
+}
+
+func (f *fakeModuleProvider) MultiVectorFromInput(ctx context.Context, className, input, targetVector string) ([][]float32, error) {
+	panic("not implemented")
+}
+
+func (f *fakeModuleProvider) IsTargetVectorMultiVector(className, targetVector string) (bool, error) {
+	return false, nil
+}
+
+func (f *fakeModuleProvider) GetExploreAdditionalExtend(ctx context.Context, in []search.Result,
+	moduleParams map[string]interface{}, searchVector models.Vector,
+	argumentModuleParams map[string]interface{}) ([]search.Result, error,
+) {
+	return in, nil
 }

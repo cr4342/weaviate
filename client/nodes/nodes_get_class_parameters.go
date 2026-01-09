@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -72,16 +72,22 @@ NodesGetClassParams contains all the parameters to send to the API endpoint
 */
 type NodesGetClassParams struct {
 
-	// ClassName.
+	/* ClassName.
+
+	   The name of the collection (class) for which to retrieve node status.
+	*/
 	ClassName string
 
 	/* Output.
 
-	   Controls the verbosity of the output, possible values are: "minimal", "verbose". Defaults to "minimal".
+	   Controls the verbosity of the output, possible values are: `minimal`, `verbose`. Defaults to `minimal`.
 
 	   Default: "minimal"
 	*/
 	Output *string
+
+	// ShardName.
+	ShardName *string
 
 	timeout    time.Duration
 	Context    context.Context
@@ -169,6 +175,17 @@ func (o *NodesGetClassParams) SetOutput(output *string) {
 	o.Output = output
 }
 
+// WithShardName adds the shardName to the nodes get class params
+func (o *NodesGetClassParams) WithShardName(shardName *string) *NodesGetClassParams {
+	o.SetShardName(shardName)
+	return o
+}
+
+// SetShardName adds the shardName to the nodes get class params
+func (o *NodesGetClassParams) SetShardName(shardName *string) {
+	o.ShardName = shardName
+}
+
 // WriteToRequest writes these params to a swagger request
 func (o *NodesGetClassParams) WriteToRequest(r runtime.ClientRequest, reg strfmt.Registry) error {
 
@@ -194,6 +211,23 @@ func (o *NodesGetClassParams) WriteToRequest(r runtime.ClientRequest, reg strfmt
 		if qOutput != "" {
 
 			if err := r.SetQueryParam("output", qOutput); err != nil {
+				return err
+			}
+		}
+	}
+
+	if o.ShardName != nil {
+
+		// query param shardName
+		var qrShardName string
+
+		if o.ShardName != nil {
+			qrShardName = *o.ShardName
+		}
+		qShardName := qrShardName
+		if qShardName != "" {
+
+			if err := r.SetQueryParam("shardName", qShardName); err != nil {
 				return err
 			}
 		}

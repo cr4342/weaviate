@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,10 +14,12 @@ package inverted
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"strconv"
 	"time"
 
+	"github.com/weaviate/weaviate/entities/concurrency"
 	enterrors "github.com/weaviate/weaviate/entities/errors"
 
 	"github.com/google/uuid"
@@ -35,7 +37,9 @@ import (
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema"
 	"github.com/weaviate/weaviate/entities/storobj"
+	"github.com/weaviate/weaviate/entities/tokenizer"
 	"github.com/weaviate/weaviate/usecases/config"
+	"github.com/weaviate/weaviate/usecases/config/runtime"
 )
 
 type Searcher struct {
@@ -52,6 +56,9 @@ type Searcher struct {
 	nestedCrossRefLimit int64
 	bitmapFactory       *roaringset.BitmapFactory
 }
+
+var ErrOnlyStopwords = fmt.Errorf("invalid search term, only stopwords provided. " +
+	"Stopwords can be configured in class.invertedIndexConfig.stopwords")
 
 func NewSearcher(logger logrus.FieldLogger, store *lsmkv.Store,
 	getClass func(string) *models.Class, propIndices propertyspecific.Indices,
@@ -78,37 +85,50 @@ func NewSearcher(logger logrus.FieldLogger, store *lsmkv.Store,
 func (s *Searcher) Objects(ctx context.Context, limit int,
 	filter *filters.LocalFilter, sort []filters.Sort, additional additional.Properties,
 	className schema.ClassName, properties []string,
+	disableInvertedSorter *runtime.DynamicValue[bool],
 ) ([]*storobj.Object, error) {
-	allowList, err := s.docIDs(ctx, filter, additional, className, limit)
+	ctx = concurrency.CtxWithBudget(ctx, concurrency.TimesGOMAXPROCS(2))
+	beforeFilters := time.Now()
+	allowList, err := s.docIDs(ctx, filter, className, limit)
 	if err != nil {
 		return nil, err
 	}
+	defer allowList.Close()
+	helpers.AnnotateSlowQueryLog(ctx, "build_allow_list_took", time.Since(beforeFilters))
+	helpers.AnnotateSlowQueryLog(ctx, "allow_list_doc_ids_count", allowList.Len())
 
 	var it docIDsIterator
 	if len(sort) > 0 {
-		docIDs, err := s.sort(ctx, limit, sort, allowList, className)
+		beforeSort := time.Now()
+		docIDs, err := s.sort(ctx, limit, sort, allowList, className, disableInvertedSorter)
 		if err != nil {
 			return nil, fmt.Errorf("sort doc ids: %w", err)
 		}
+		helpers.AnnotateSlowQueryLog(ctx, "sort_doc_ids_took", time.Since(beforeSort))
 		it = newSliceDocIDsIterator(docIDs)
 	} else {
 		it = allowList.Iterator()
 	}
 
-	return s.objectsByDocID(it, additional, limit, properties)
+	beforeObjects := time.Now()
+	defer func() {
+		helpers.AnnotateSlowQueryLog(ctx, "objects_by_doc_ids_took", time.Since(beforeObjects))
+	}()
+	return s.objectsByDocID(ctx, it, additional, limit, properties)
 }
 
 func (s *Searcher) sort(ctx context.Context, limit int, sort []filters.Sort,
 	docIDs helpers.AllowList, className schema.ClassName,
+	disableInvertedSorter *runtime.DynamicValue[bool],
 ) ([]uint64, error) {
-	lsmSorter, err := sorter.NewLSMSorter(s.store, s.getClass, className)
+	lsmSorter, err := sorter.NewLSMSorter(s.store, s.getClass, className, disableInvertedSorter)
 	if err != nil {
 		return nil, err
 	}
 	return lsmSorter.SortDocIDs(ctx, limit, sort, docIDs)
 }
 
-func (s *Searcher) objectsByDocID(it docIDsIterator,
+func (s *Searcher) objectsByDocID(ctx context.Context, it docIDsIterator,
 	additional additional.Properties, limit int, properties []string,
 ) ([]*storobj.Object, error) {
 	bucket := s.store.Bucket(helpers.ObjectsBucketLSM)
@@ -116,35 +136,60 @@ func (s *Searcher) objectsByDocID(it docIDsIterator,
 		return nil, fmt.Errorf("objects bucket not found")
 	}
 
-	out := make([]*storobj.Object, it.Len())
-	docIDBytes := make([]byte, 8)
-
 	// Prevent unbounded iteration
 	if limit == 0 {
 		limit = int(config.DefaultQueryMaximumResults)
 	}
+	outlen := it.Len()
+	if outlen > limit {
+		outlen = limit
+	}
 
-	propStrings := make([]string, len(properties))
-	propStringsList := make([][]string, len(properties))
+	out := make([]*storobj.Object, outlen)
+	docIDBytes := make([]byte, 8)
+
+	propertyPaths := make([][]string, len(properties))
 	for j := range properties {
-		propStrings[j] = properties[j]
-		propStringsList[j] = []string{properties[j]}
+		propertyPaths[j] = []string{properties[j]}
 	}
 
 	props := &storobj.PropertyExtraction{
-		PropStrings:     propStrings,
-		PropStringsList: propStringsList,
+		PropertyPaths: propertyPaths,
 	}
 
+	deletedIds := sroar.NewBitmap()
+	deletedCount := 0
+	handleDeletedId := func(id uint64) {
+		if deletedIds.Set(id) {
+			if deletedCount++; deletedCount >= 1024 {
+				s.bitmapFactory.Remove(deletedIds)
+				deletedIds = sroar.NewBitmap().CloneToBuf(deletedIds.ToBuffer())
+				deletedCount = 0
+			}
+		}
+	}
+	defer func() {
+		if deletedCount > 0 {
+			s.bitmapFactory.Remove(deletedIds)
+		}
+	}()
+
 	i := 0
+	loop := 0
 	for docID, ok := it.Next(); ok; docID, ok = it.Next() {
+		if loop%1000 == 0 && ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		loop++
+
 		binary.LittleEndian.PutUint64(docIDBytes, docID)
-		res, err := bucket.GetBySecondary(0, docIDBytes)
+		res, err := bucket.GetBySecondary(ctx, 0, docIDBytes)
 		if err != nil {
 			return nil, err
 		}
 
 		if res == nil {
+			handleDeletedId(docID)
 			continue
 		}
 
@@ -182,56 +227,43 @@ func (s *Searcher) objectsByDocID(it docIDsIterator,
 func (s *Searcher) DocIDs(ctx context.Context, filter *filters.LocalFilter,
 	additional additional.Properties, className schema.ClassName,
 ) (helpers.AllowList, error) {
-	allow, err := s.docIDs(ctx, filter, additional, className, 0)
-	if err != nil {
-		return nil, err
-	}
-	// Some filters, such as NotEqual, return a theoretical range of docIDs
-	// which also includes a buffer in the underlying bitmap, to reduce the
-	// overhead of repopulating the base bitmap. Here we can truncate that
-	// buffer to ensure that the caller is receiving only the possible range
-	// of docIDs
-	return allow.Truncate(s.bitmapFactory.ActualMaxVal()), nil
+	ctx = concurrency.CtxWithBudget(ctx, concurrency.TimesGOMAXPROCS(2))
+	return s.docIDs(ctx, filter, className, 0)
 }
 
 func (s *Searcher) docIDs(ctx context.Context, filter *filters.LocalFilter,
-	additional additional.Properties, className schema.ClassName,
-	limit int,
+	className schema.ClassName, limit int,
 ) (helpers.AllowList, error) {
-	pv, err := s.extractPropValuePair(filter.Root, className)
+	pv, err := s.extractPropValuePair(ctx, filter.Root, className)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := pv.fetchDocIDs(ctx, s, limit); err != nil {
-		return nil, fmt.Errorf("fetch doc ids for prop/value pair: %w", err)
-	}
-
-	beforeMerge := time.Now()
-	helpers.AnnotateSlowQueryLog(ctx, "build_allow_list_merge_len", len(pv.children))
-	dbm, err := pv.mergeDocIDs()
+	beforeResolve := time.Now()
+	helpers.AnnotateSlowQueryLog(ctx, "build_allow_list_resolve_len", len(pv.children))
+	dbm, err := pv.resolveDocIDs(ctx, s, limit)
 	if err != nil {
-		return nil, fmt.Errorf("merge doc ids by operator: %w", err)
+		return nil, fmt.Errorf("resolve doc ids for prop/value pair: %w", err)
 	}
-	helpers.AnnotateSlowQueryLog(ctx, "build_allow_list_merge_took", time.Since(beforeMerge))
+	helpers.AnnotateSlowQueryLog(ctx, "build_allow_list_resolve_took", time.Since(beforeResolve))
 
-	return helpers.NewAllowListFromBitmap(dbm.docIDs), nil
+	return helpers.NewAllowListCloseableFromBitmap(dbm.docIDs, dbm.release), nil
 }
 
-func (s *Searcher) extractPropValuePair(filter *filters.Clause,
-	className schema.ClassName,
+func (s *Searcher) extractPropValuePair(
+	ctx context.Context, filter *filters.Clause, className schema.ClassName,
 ) (*propValuePair, error) {
 	class := s.getClass(className.String())
 	if class == nil {
 		return nil, fmt.Errorf("class %q not found", className)
 	}
-	out, err := newPropValuePair(class, s.logger)
+	out, err := newPropValuePair(class)
 	if err != nil {
 		return nil, fmt.Errorf("new prop value pair: %w", err)
 	}
 	if filter.Operands != nil {
 		// nested filter
-		children, err := s.extractPropValuePairs(filter.Operands, className)
+		children, err := s.extractPropValuePairs(ctx, filter.Operands, filter.Operator, className)
 		if err != nil {
 			return nil, err
 		}
@@ -240,8 +272,11 @@ func (s *Searcher) extractPropValuePair(filter *filters.Clause,
 		return out, nil
 	}
 
-	if filter.Operator == filters.ContainsAny || filter.Operator == filters.ContainsAll {
-		return s.extractContains(filter.On, filter.Value.Type, filter.Value.Value, filter.Operator, class)
+	switch filter.Operator {
+	case filters.ContainsAll, filters.ContainsAny, filters.ContainsNone:
+		return s.extractContains(ctx, filter.On, filter.Value.Type, filter.Value.Value, filter.Operator, class)
+	default:
+		// proceed
 	}
 
 	// on value or non-nested filter
@@ -299,27 +334,58 @@ func (s *Searcher) extractPropValuePair(filter *filters.Clause,
 	return s.extractPrimitiveProp(property, filter.Value.Type, filter.Value.Value, filter.Operator, class)
 }
 
-func (s *Searcher) extractPropValuePairs(operands []filters.Clause, className schema.ClassName) ([]*propValuePair, error) {
+func (s *Searcher) extractPropValuePairs(ctx context.Context,
+	operands []filters.Clause, operator filters.Operator, className schema.ClassName,
+) ([]*propValuePair, error) {
 	children := make([]*propValuePair, len(operands))
 	eg := enterrors.NewErrorGroupWrapper(s.logger)
-	// prevent unbounded concurrency, see
-	// https://github.com/weaviate/weaviate/issues/3179 for details
-	eg.SetLimit(2 * _NUMCPU)
+	outerConcurrencyLimit := concurrency.BudgetFromCtx(ctx, concurrency.GOMAXPROCS)
+	eg.SetLimit(outerConcurrencyLimit)
+
+	concurrencyReductionFactor := min(len(operands), outerConcurrencyLimit)
 
 	for i, clause := range operands {
 		i, clause := i, clause
 		eg.Go(func() error {
-			child, err := s.extractPropValuePair(&clause, className)
+			ctx := concurrency.ContextWithFractionalBudget(ctx, concurrencyReductionFactor, concurrency.GOMAXPROCS)
+			child, err := s.extractPropValuePair(ctx, &clause, className)
+			// check for stopword errors on ContainsAny operator only at the end
+			if err != nil && errors.Is(err, ErrOnlyStopwords) && operator == filters.ContainsAny {
+				return nil
+			}
 			if err != nil {
 				return fmt.Errorf("nested clause at pos %d: %w", i, err)
 			}
 			children[i] = child
-
 			return nil
 		}, clause)
 	}
 	if err := eg.Wait(); err != nil {
 		return nil, fmt.Errorf("nested query: %w", err)
+	}
+	i := 0
+	for _, c := range children {
+		if c != nil {
+			children[i] = c
+			i++
+		}
+	}
+	children = children[:i]
+
+	// if all children were stopwords and the operator is ContainsAny,
+	// we return the stopword error anyway for consistency with other
+	// filter behaviors
+	// The logic is, if at least one of the provided terms is a valid
+	// search term (i.e., not a stopword), we proceed with the search,
+	// as we can still match on that term.
+	// However, if all provided terms are stopwords, we return an error
+	// for consistency with other filter behaviors.
+	//
+	// TODO(amourao): the stopword logic should be rethought globally,
+	// as returning errors for specific filter values may generate unexpected
+	// results for the end user
+	if len(children) == 0 && operator == filters.ContainsAny {
+		return nil, ErrOnlyStopwords
 	}
 	return children, nil
 }
@@ -522,19 +588,27 @@ func (s *Searcher) extractTimestampProp(propName string, propType schema.DataTyp
 		}
 		byteValue = []byte(v)
 	case schema.DataTypeDate:
-		v, ok := value.(string)
-		if !ok {
-			return nil, fmt.Errorf("expected value to be string, got '%T'", value)
-		}
-		t, err := time.Parse(time.RFC3339, v)
-		if err != nil {
-			return nil, fmt.Errorf("trying parse time as RFC3339 string: %w", err)
+		var asInt64 int64
+
+		switch t := value.(type) {
+		case string:
+			parsed, err := time.Parse(time.RFC3339, t)
+			if err != nil {
+				return nil, fmt.Errorf("trying parse time as RFC3339 string: %w", err)
+			}
+			asInt64 = parsed.UnixMilli()
+
+		case time.Time:
+			asInt64 = t.UnixMilli()
+
+		default:
+			return nil, fmt.Errorf("expected value to be string or time.Time, got '%T'", value)
 		}
 
 		// if propType is a `valueDate`, we need to convert
 		// it to ms before fetching. this is the format by
 		// which our timestamps are indexed
-		byteValue = []byte(strconv.FormatInt(t.UnixMilli(), 10))
+		byteValue = []byte(strconv.FormatInt(asInt64, 10))
 	default:
 		return nil, fmt.Errorf(
 			"failed to extract timestamp prop, unsupported type '%T' for prop '%s'", propType, propName)
@@ -565,9 +639,9 @@ func (s *Searcher) extractTokenizableProp(prop *models.Property, propType schema
 		// if the operator is like, we cannot apply the regular text-splitting
 		// logic as it would remove all wildcard symbols
 		if operator == filters.OperatorLike {
-			terms = helpers.TokenizeWithWildcards(prop.Tokenization, valueString)
+			terms = tokenizer.TokenizeWithWildcardsForClass(prop.Tokenization, valueString, class.Class)
 		} else {
-			terms = helpers.Tokenize(prop.Tokenization, valueString)
+			terms = tokenizer.TokenizeForClass(prop.Tokenization, valueString, class.Class)
 		}
 	default:
 		return nil, fmt.Errorf("expected value type to be text, got %v", propType)
@@ -583,7 +657,7 @@ func (s *Searcher) extractTokenizableProp(prop *models.Property, propType schema
 
 	propValuePairs := make([]*propValuePair, 0, len(terms))
 	for _, term := range terms {
-		if s.stopwords.IsStopword(term) {
+		if s.stopwords.IsStopword(term) && prop.Tokenization == models.PropertyTokenizationWord {
 			continue
 		}
 		propValuePairs = append(propValuePairs, &propValuePair{
@@ -603,8 +677,7 @@ func (s *Searcher) extractTokenizableProp(prop *models.Property, propType schema
 	if len(propValuePairs) == 1 {
 		return propValuePairs[0], nil
 	}
-	return nil, fmt.Errorf("invalid search term, only stopwords provided. " +
-		"Stopwords can be configured in class.invertedIndexConfig.stopwords")
+	return nil, ErrOnlyStopwords
 }
 
 func (s *Searcher) extractPropertyLength(prop *models.Property, propType schema.DataType,
@@ -661,7 +734,8 @@ func (s *Searcher) extractPropertyNull(prop *models.Property, propType schema.Da
 	}, nil
 }
 
-func (s *Searcher) extractContains(path *filters.Path, propType schema.DataType, value interface{},
+func (s *Searcher) extractContains(ctx context.Context,
+	path *filters.Path, propType schema.DataType, value interface{},
 	operator filters.Operator, class *models.Class,
 ) (*propValuePair, error) {
 	var operands []filters.Clause
@@ -700,21 +774,37 @@ func (s *Searcher) extractContains(path *filters.Path, propType schema.DataType,
 		return nil, fmt.Errorf("unsupported type '%T' for '%v' operator", propType, operator)
 	}
 
-	children, err := s.extractPropValuePairs(operands, schema.ClassName(class.Class))
+	children, err := s.extractPropValuePairs(ctx, operands, operator, schema.ClassName(class.Class))
 	if err != nil {
 		return nil, err
 	}
-	out, err := newPropValuePair(class, s.logger)
+	out, err := newPropValuePair(class)
 	if err != nil {
 		return nil, fmt.Errorf("new prop value pair: %w", err)
 	}
+
 	out.children = children
-	// filters.ContainsAny
-	out.operator = filters.OperatorOr
-	if operator == filters.ContainsAll {
-		out.operator = filters.OperatorAnd
-	}
 	out.Class = class
+
+	switch operator {
+	case filters.ContainsAll:
+		out.operator = filters.OperatorAnd
+	case filters.ContainsAny:
+		out.operator = filters.OperatorOr
+	case filters.ContainsNone:
+		out.operator = filters.OperatorOr
+
+		parent, err := newPropValuePair(class)
+		if err != nil {
+			return nil, fmt.Errorf("new prop value pair: %w", err)
+		}
+		parent.operator = filters.OperatorNot
+		parent.children = []*propValuePair{out}
+		parent.Class = class
+		out = parent
+	default:
+		return nil, fmt.Errorf("unknown contains operator %v", operator)
+	}
 	return out, nil
 }
 
@@ -885,17 +975,18 @@ func (it *sliceDocIDsIterator) Len() int {
 }
 
 type docBitmap struct {
-	docIDs *sroar.Bitmap
+	docIDs  *sroar.Bitmap
+	release func()
 }
 
 // newUninitializedDocBitmap can be used whenever we can be sure that the first
 // user of the docBitmap will set or replace the bitmap, such as a row reader
 func newUninitializedDocBitmap() docBitmap {
-	return docBitmap{docIDs: nil}
+	return docBitmap{}
 }
 
 func newDocBitmap() docBitmap {
-	return docBitmap{docIDs: sroar.NewBitmap()}
+	return docBitmap{docIDs: sroar.NewBitmap(), release: func() {}}
 }
 
 func (dbm *docBitmap) count() int {

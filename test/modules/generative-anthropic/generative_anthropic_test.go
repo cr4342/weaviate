@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -28,15 +28,17 @@ func testGenerativeAnthropic(rest, grpc string) func(t *testing.T) {
 	return func(t *testing.T) {
 		helper.SetupClient(rest)
 		helper.SetupGRPCClient(t, grpc)
+		// Define path to test/helper/sample-schema/planets/data folder
+		dataFolderPath := "../../../test/helper/sample-schema/planets/data"
 		// Data
 		data := planets.Planets
 		// Define class
 		class := planets.BaseClass("PlanetsGenerativeTest")
 		class.VectorConfig = map[string]models.VectorConfig{
 			"description": {
-				Vectorizer: map[string]interface{}{
-					"text2vec-transformers": map[string]interface{}{
-						"properties":         []interface{}{"description"},
+				Vectorizer: map[string]any{
+					"text2vec-model2vec": map[string]any{
+						"properties":         []any{"description"},
 						"vectorizeClassName": false,
 					},
 				},
@@ -47,27 +49,29 @@ func testGenerativeAnthropic(rest, grpc string) func(t *testing.T) {
 			name               string
 			generativeModel    string
 			absentModuleConfig bool
+			withImages         bool
 		}{
 			{
-				name:            "claude-3-5-sonnet-20240620",
-				generativeModel: "claude-3-5-sonnet-20240620",
+				name:            "claude-haiku-4-5",
+				generativeModel: "claude-haiku-4-5",
 			},
 			{
-				name:            "claude-3-opus-20240229",
-				generativeModel: "claude-3-opus-20240229",
+				name:            "claude-sonnet-4-5",
+				generativeModel: "claude-sonnet-4-5",
 			},
 			{
-				name:            "claude-3-sonnet-20240229",
-				generativeModel: "claude-3-sonnet-20240229",
-			},
-			{
-				name:            "claude-3-haiku-20240307",
-				generativeModel: "claude-3-haiku-20240307",
+				name:            "claude-opus-4-1-20250805",
+				generativeModel: "claude-opus-4-1-20250805",
 			},
 			{
 				name:               "absent module config",
-				generativeModel:    "claude-3-5-sonnet-20240620",
+				generativeModel:    "claude-haiku-4-5",
 				absentModuleConfig: true,
+			},
+			{
+				name:            "claude-sonnet-4-5",
+				generativeModel: "claude-sonnet-4-5",
+				withImages:      true,
 			},
 		}
 		for _, tt := range tests {
@@ -75,8 +79,8 @@ func testGenerativeAnthropic(rest, grpc string) func(t *testing.T) {
 				if tt.absentModuleConfig {
 					t.Log("skipping adding module config configuration to class")
 				} else {
-					class.ModuleConfig = map[string]interface{}{
-						"generative-anthropic": map[string]interface{}{
+					class.ModuleConfig = map[string]any{
+						"generative-anthropic": map[string]any{
 							"model": tt.generativeModel,
 						},
 					}
@@ -86,7 +90,11 @@ func testGenerativeAnthropic(rest, grpc string) func(t *testing.T) {
 				defer helper.DeleteClass(t, class.Class)
 				// create objects
 				t.Run("create objects", func(t *testing.T) {
-					planets.InsertObjects(t, class.Class)
+					if tt.withImages {
+						planets.InsertObjectsWithImages(t, class.Class, dataFolderPath)
+					} else {
+						planets.InsertObjects(t, class.Class)
+					}
 				})
 				t.Run("check objects existence", func(t *testing.T) {
 					for _, planet := range data {
@@ -95,7 +103,8 @@ func testGenerativeAnthropic(rest, grpc string) func(t *testing.T) {
 							require.NoError(t, err)
 							require.NotNil(t, obj)
 							require.Len(t, obj.Vectors, 1)
-							assert.True(t, len(obj.Vectors["description"]) > 0)
+							require.IsType(t, []float32{}, obj.Vectors["description"])
+							assert.True(t, len(obj.Vectors["description"].([]float32)) > 0)
 						})
 					}
 				})
@@ -113,23 +122,77 @@ func testGenerativeAnthropic(rest, grpc string) func(t *testing.T) {
 				t.Run("create a tweet using grpc", func(t *testing.T) {
 					planets.CreateTweetTestGRPC(t, class.Class)
 				})
-				t.Run("create a tweet with params using grpc", func(t *testing.T) {
-					annthropic := &pb.GenerativeAnthropic{
+
+				params := func() *pb.GenerativeAnthropic {
+					params := &pb.GenerativeAnthropic{
 						MaxTokens:     grpchelper.ToPtr(int64(90)),
 						Model:         grpchelper.ToPtr(tt.generativeModel),
 						Temperature:   grpchelper.ToPtr(0.9),
 						TopK:          grpchelper.ToPtr(int64(90)),
-						TopP:          grpchelper.ToPtr(0.9),
 						StopSequences: &pb.TextArray{Values: []string{"stop"}},
 					}
 					if tt.absentModuleConfig {
-						annthropic.BaseUrl = grpchelper.ToPtr("https://api.anthropic.com")
+						params.BaseUrl = grpchelper.ToPtr("https://api.anthropic.com")
 					}
+					return params
+				}
+
+				t.Run("create a tweet with params using grpc", func(t *testing.T) {
 					planets.CreateTweetTestWithParamsGRPC(t, class.Class, &pb.GenerativeProvider{
 						ReturnMetadata: true,
-						Kind:           &pb.GenerativeProvider_Anthropic{Anthropic: annthropic},
+						Kind:           &pb.GenerativeProvider_Anthropic{Anthropic: params()},
 					})
 				})
+				if tt.withImages {
+					t.Run("image prompt", func(t *testing.T) {
+						t.Run("graphql", func(t *testing.T) {
+							prompt := "Describe image"
+							params := "anthropic:{imageProperties:\"image\"}"
+							planets.CreatePromptTestWithParams(t, class.Class, prompt, params)
+						})
+
+						singlePrompt := "Give a short answer: What's on the image?"
+						groupPrompt := "Give a short answer: What are on the following images?"
+
+						t.Run("grpc server stored images", func(t *testing.T) {
+							params := params()
+							params.ImageProperties = &pb.TextArray{Values: []string{"image"}}
+							planets.CreatePromptTestWithParamsGRPC(t, class.Class, singlePrompt, groupPrompt, &pb.GenerativeProvider{
+								ReturnMetadata: true,
+								Kind:           &pb.GenerativeProvider_Anthropic{Anthropic: params},
+							})
+						})
+
+						t.Run("grpc user provided images", func(t *testing.T) {
+							earth, err := planets.GetImageBlob(dataFolderPath, "earth")
+							require.NoError(t, err)
+							mars, err := planets.GetImageBlob(dataFolderPath, "mars")
+							require.NoError(t, err)
+
+							params := params()
+							params.Images = &pb.TextArray{Values: []string{earth, mars}}
+							planets.CreatePromptTestWithParamsGRPC(t, class.Class, singlePrompt, groupPrompt, &pb.GenerativeProvider{
+								ReturnMetadata: true,
+								Kind:           &pb.GenerativeProvider_Anthropic{Anthropic: params},
+							})
+						})
+
+						t.Run("grpc mixed images", func(t *testing.T) {
+							earth, err := planets.GetImageBlob(dataFolderPath, "earth")
+							require.NoError(t, err)
+							mars, err := planets.GetImageBlob(dataFolderPath, "mars")
+							require.NoError(t, err)
+
+							params := params()
+							params.Images = &pb.TextArray{Values: []string{earth, mars}}
+							params.ImageProperties = &pb.TextArray{Values: []string{"image"}}
+							planets.CreatePromptTestWithParamsGRPC(t, class.Class, singlePrompt, groupPrompt, &pb.GenerativeProvider{
+								ReturnMetadata: true,
+								Kind:           &pb.GenerativeProvider_Anthropic{Anthropic: params},
+							})
+						})
+					})
+				}
 			})
 		}
 	}

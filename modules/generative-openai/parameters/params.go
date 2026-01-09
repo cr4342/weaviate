@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -12,7 +12,7 @@
 package parameters
 
 import (
-	"github.com/tailor-inc/graphql/language/ast"
+	"github.com/tailor-platform/graphql/language/ast"
 	"github.com/weaviate/weaviate/usecases/modulecomponents/gqlparser"
 )
 
@@ -30,6 +30,10 @@ type Params struct {
 	Stop             []string
 	Temperature      *float64
 	TopP             *float64
+	Images           []*string
+	ImageProperties  []string
+	ReasoningEffort  *string
+	Verbosity        *string
 }
 
 func extract(field *ast.ObjectField) interface{} {
@@ -64,6 +68,14 @@ func extract(field *ast.ObjectField) interface{} {
 				out.Temperature = gqlparser.GetValueAsFloat64(f)
 			case "topP":
 				out.TopP = gqlparser.GetValueAsFloat64(f)
+			case "images":
+				out.Images = gqlparser.GetValueAsStringPtrArray(f)
+			case "imageProperties":
+				out.ImageProperties = gqlparser.GetValueAsStringArray(f)
+			case "reasoningEffort":
+				out.ReasoningEffort = gqlparser.GetValueAsString(f)
+			case "verbosity":
+				out.Verbosity = gqlparser.GetValueAsString(f)
 			default:
 				// do nothing
 			}

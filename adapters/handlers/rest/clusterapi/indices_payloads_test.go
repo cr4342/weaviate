@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -35,69 +35,118 @@ func Test_objectListPayload_Marshal(t *testing.T) {
 	id1 := strfmt.UUID("c6f85bf5-c3b7-4c1d-bd51-e899f9605336")
 	id2 := strfmt.UUID("88750a99-a72d-46c2-a582-89f02654391d")
 
-	objs := []*storobj.Object{
+	for _, tt := range []struct {
+		method string
+		objs   []*storobj.Object
+		assert func(t *testing.T, in, out []*storobj.Object)
+	}{
 		{
-			MarshallerVersion: 1,
-			Object: models.Object{
-				ID:                 id1,
-				Class:              "SomeClass",
-				CreationTimeUnix:   now.UnixMilli(),
-				LastUpdateTimeUnix: now.Add(time.Hour).UnixMilli(), // time-traveling ;)
-				Properties: map[string]interface{}{
-					"propA":    "this is prop A",
-					"propB":    "this is prop B",
-					"someDate": now.Format(time.RFC3339Nano),
-					"aNumber":  1e+06,
-					"crossRef": models.MultipleRef{
-						crossref.NewLocalhost("OtherClass", id1).
-							SingleRef(),
+			method: MethodGet,
+			objs: []*storobj.Object{
+				{
+					MarshallerVersion: 1,
+					Object: models.Object{
+						ID:                 id1,
+						Class:              "SomeClass",
+						CreationTimeUnix:   now.UnixMilli(),
+						LastUpdateTimeUnix: now.Add(time.Hour).UnixMilli(), // time-traveling ;)
+						Properties: map[string]interface{}{
+							"propA":    "this is prop A",
+							"propB":    "this is prop B",
+							"someDate": now.Format(time.RFC3339Nano),
+							"aNumber":  1e+06,
+							"crossRef": models.MultipleRef{
+								crossref.NewLocalhost("OtherClass", id1).
+									SingleRef(),
+							},
+						},
+						Additional: map[string]interface{}{
+							"score": 0.055465422484,
+						},
 					},
+					Vector:    vec1,
+					VectorLen: 5,
 				},
-				Additional: map[string]interface{}{
-					"score": 0.055465422484,
+				nil,
+				{
+					MarshallerVersion: 1,
+					Object: models.Object{
+						ID:                 id2,
+						Class:              "SomeClass",
+						CreationTimeUnix:   now.UnixMilli(),
+						LastUpdateTimeUnix: now.Add(time.Hour).UnixMilli(), // time-traveling ;)
+						Properties: map[string]interface{}{
+							"propA":    "this is prop A",
+							"propB":    "this is prop B",
+							"someDate": now.Format(time.RFC3339Nano),
+							"aNumber":  1e+06,
+							"crossRef": models.MultipleRef{
+								crossref.NewLocalhost("OtherClass", id2).
+									SingleRef(),
+							},
+						},
+						Additional: map[string]interface{}{
+							"score": 0.055465422484,
+						},
+					},
+					Vector:    vec2,
+					VectorLen: 5,
 				},
 			},
-			Vector:    vec1,
-			VectorLen: 5,
+			assert: func(t *testing.T, in, out []*storobj.Object) {
+				assert.Len(t, out, 2)
+				assert.EqualValues(t, in[0].Object, out[0].Object)
+				assert.EqualValues(t, in[0].ID(), out[0].ID())
+				assert.EqualValues(t, in[2].Object, out[1].Object)
+				assert.EqualValues(t, in[2].ID(), out[1].ID())
+			},
 		},
-		nil,
 		{
-			MarshallerVersion: 1,
-			Object: models.Object{
-				ID:                 id2,
-				Class:              "SomeClass",
-				CreationTimeUnix:   now.UnixMilli(),
-				LastUpdateTimeUnix: now.Add(time.Hour).UnixMilli(), // time-traveling ;)
-				Properties: map[string]interface{}{
-					"propA":    "this is prop A",
-					"propB":    "this is prop B",
-					"someDate": now.Format(time.RFC3339Nano),
-					"aNumber":  1e+06,
-					"crossRef": models.MultipleRef{
-						crossref.NewLocalhost("OtherClass", id2).
-							SingleRef(),
+			method: MethodPut,
+			objs: []*storobj.Object{
+				{
+					MarshallerVersion: 1,
+					Object: models.Object{
+						ID:                 id1,
+						Class:              "SomeClass",
+						CreationTimeUnix:   now.UnixMilli(),
+						LastUpdateTimeUnix: now.Add(time.Hour).UnixMilli(), // time-traveling ;)
+						Properties: map[string]interface{}{
+							"propA":    "this is prop A",
+							"propB":    "this is prop B",
+							"someDate": now.Format(time.RFC3339Nano),
+							"aNumber":  1e+06,
+							"crossRef": models.MultipleRef{
+								crossref.NewLocalhost("OtherClass", id1).
+									SingleRef(),
+							},
+						},
+						Additional: map[string]interface{}{
+							"score": 0.055465422484,
+						},
+						Vector: vec1,
 					},
-				},
-				Additional: map[string]interface{}{
-					"score": 0.055465422484,
+					Vector:    vec1,
+					VectorLen: 5,
 				},
 			},
-			Vector:    vec2,
-			VectorLen: 5,
+			assert: func(t *testing.T, in, out []*storobj.Object) {
+				assert.Len(t, out, 1)
+				assert.EqualValues(t, in[0].Object, out[0].Object)
+				assert.EqualValues(t, in[0].ID(), out[0].ID())
+			},
 		},
+	} {
+		t.Run(tt.method, func(t *testing.T) {
+			payload := objectListPayload{}
+			b, err := payload.Marshal(tt.objs, tt.method)
+			require.Nil(t, err)
+
+			received, err := payload.Unmarshal(b, tt.method)
+			require.Nil(t, err)
+			tt.assert(t, tt.objs, received)
+		})
 	}
-
-	payload := objectListPayload{}
-	b, err := payload.Marshal(objs)
-	require.Nil(t, err)
-
-	received, err := payload.Unmarshal(b)
-	require.Nil(t, err)
-	assert.Len(t, received, 2)
-	assert.EqualValues(t, objs[0].Object, received[0].Object)
-	assert.EqualValues(t, objs[0].ID(), received[0].ID())
-	assert.EqualValues(t, objs[2].Object, received[1].Object)
-	assert.EqualValues(t, objs[2].ID(), received[1].ID())
 }
 
 type searchParamsPayloadOld struct{}
@@ -149,17 +198,17 @@ func (p searchParamsPayloadOld) Unmarshal(in []byte) ([]float32, string, float32
 func TestBackwardCompatibilitySearch(t *testing.T) {
 	payload := searchParamsPayload{}
 	tests := []struct {
-		SearchVectors [][]float32
+		SearchVectors []models.Vector
 		Targets       []string
 		compatible    bool
 	}{
 		{
-			SearchVectors: [][]float32{{1, 2, 3}, {4, 5, 6}},
+			SearchVectors: []models.Vector{[]float32{1, 2, 3}, []float32{4, 5, 6}},
 			Targets:       []string{"target1", "target2"},
 			compatible:    false,
 		},
 		{
-			SearchVectors: [][]float32{{1, 2, 3}},
+			SearchVectors: []models.Vector{[]float32{1, 2, 3}},
 			Targets:       []string{"target1"},
 			compatible:    true,
 		},
@@ -167,7 +216,7 @@ func TestBackwardCompatibilitySearch(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run("test", func(t *testing.T) {
-			b126, err := payload.Marshal(tt.SearchVectors, tt.Targets, 10, nil, nil, nil, nil, nil, additional.Properties{}, nil, nil)
+			b126, err := payload.Marshal(tt.SearchVectors, tt.Targets, 0.7, 10, nil, nil, nil, nil, nil, additional.Properties{}, nil, nil)
 			require.Nil(t, err)
 
 			vecs, targets, _, _, _, _, _, _, _, _, _, _, err := payload.Unmarshal(b126)
@@ -177,7 +226,7 @@ func TestBackwardCompatibilitySearch(t *testing.T) {
 
 			if tt.compatible {
 				payloadOld := searchParamsPayloadOld{}
-				b125, err := payloadOld.Marshal(tt.SearchVectors[0], tt.Targets[0], 10, nil, nil, nil, nil, nil, additional.Properties{})
+				b125, err := payloadOld.Marshal(tt.SearchVectors[0].([]float32), tt.Targets[0], 10, nil, nil, nil, nil, nil, additional.Properties{})
 				require.Nil(t, err)
 				vecsOld, targetsOld, _, _, _, _, _, _, _, _, err := payloadOld.Unmarshal(b126)
 				require.Nil(t, err)
@@ -189,6 +238,90 @@ func TestBackwardCompatibilitySearch(t *testing.T) {
 				assert.Equal(t, tt.SearchVectors, vecs)
 				assert.Equal(t, tt.Targets, targets)
 
+			}
+		})
+	}
+}
+
+func Test_searchParametersPayload_Unmarshal(t *testing.T) {
+	tests := []struct {
+		name          string
+		payload       string
+		isMultiVector bool
+	}{
+		{
+			name: "regular vectors",
+			payload: `{
+				"limit": 10,
+				"TargetVectors": ["vector1", "vector2"],
+				"searchVectors": [[1.0, 2.0], [3.0, 4.0]]
+			}`,
+			isMultiVector: false,
+		},
+		{
+			name: "multi vectors",
+			payload: `{
+				"limit": 10,
+				"TargetVectors": ["vector1", "vector2"],
+				"searchVectors": [[[1.0, 2.0], [3.0, 4.0]], [[11.0], [33.0]]]
+			}`,
+			isMultiVector: true,
+		},
+		{
+			name: "empty search vectors",
+			payload: `{
+				"searchVector": [1,2,3],
+				"targetVector": "target1",
+				"limit": 10,
+				"filters": null,
+				"keywordRanking": null,
+				"sort": null,
+				"cursor": null,
+				"groupBy": null,
+				"additional": {
+					"classification": false,
+					"refMeta": false,
+					"vector": false,
+					"vectors": null,
+					"certainty": false,
+					"id": false,
+					"creationTimeUnix": false,
+					"lastUpdateTimeUnix": false,
+					"moduleParams": null,
+					"distance": false,
+					"score": false,
+					"explainScore": false,
+					"isConsistent": false,
+					"group": false,
+					"noProps": true
+				}
+			}`,
+			isMultiVector: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var par searchParametersPayload
+			err := json.Unmarshal([]byte(tt.payload), &par)
+			require.NoError(t, err)
+			if par.SearchVectors != nil {
+				require.Len(t, par.SearchVectors, 2)
+				if tt.isMultiVector {
+					for _, vec := range par.SearchVectors {
+						vector, ok := vec.([][]float32)
+						assert.True(t, ok)
+						assert.True(t, len(vector) > 0)
+					}
+				} else {
+					for _, vec := range par.SearchVectors {
+						vector, ok := vec.([]float32)
+						assert.True(t, ok)
+						assert.True(t, len(vector) > 0)
+					}
+				}
+			} else {
+				require.NotNil(t, par.Additional)
+				assert.True(t, par.Additional.NoProps)
 			}
 		})
 	}

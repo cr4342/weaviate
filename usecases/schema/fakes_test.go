@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -75,6 +75,14 @@ func (f *fakeSchemaManager) DeleteTenants(_ context.Context, class string, req *
 	return 0, args.Error(0)
 }
 
+func (f *fakeSchemaManager) ResolveAlias(alias string) string {
+	return ""
+}
+
+func (f *fakeSchemaManager) GetAliasesForClass(class string) []*models.Alias {
+	return nil
+}
+
 func (f *fakeSchemaManager) Join(ctx context.Context, nodeID, raftAddr string, voter bool) error {
 	args := f.Called(ctx, nodeID, raftAddr, voter)
 	return args.Error(0)
@@ -87,10 +95,6 @@ func (f *fakeSchemaManager) Remove(ctx context.Context, nodeID string) error {
 
 func (f *fakeSchemaManager) Stats() map[string]any {
 	return map[string]any{}
-}
-
-func (f *fakeSchemaManager) StoreSchemaV1() error {
-	return nil
 }
 
 func (f *fakeSchemaManager) ClassEqual(name string) string {
@@ -130,20 +134,36 @@ func (f *fakeSchemaManager) QuerySchema() (models.Schema, error) {
 	return args.Get(0).(models.Schema), args.Error(1)
 }
 
+func (f *fakeSchemaManager) QueryCollectionsCount() (int, error) {
+	args := f.Called()
+	return args.Get(0).(int), args.Error(1)
+}
+
 func (f *fakeSchemaManager) QueryReadOnlyClasses(classes ...string) (map[string]versioned.Class, error) {
 	args := f.Called(classes)
 
 	models := args.Get(0)
 	if models == nil {
-		return nil, args.Error(2)
+		return nil, args.Error(1)
 	}
 
 	return models.(map[string]versioned.Class), nil
 }
 
-func (f *fakeSchemaManager) QueryTenants(class string, tenants []string) ([]*models.TenantResponse, uint64, error) {
+func (f *fakeSchemaManager) QueryClassVersions(classes ...string) (map[string]uint64, error) {
+	args := f.Called(classes)
+
+	models := args.Get(0)
+	if models == nil {
+		return nil, args.Error(1)
+	}
+
+	return models.(map[string]uint64), nil
+}
+
+func (f *fakeSchemaManager) QueryTenants(class string, tenants []string) ([]*models.Tenant, uint64, error) {
 	args := f.Called(class, tenants)
-	return args.Get(0).([]*models.TenantResponse), 0, args.Error(2)
+	return args.Get(0).([]*models.Tenant), 0, args.Error(2)
 }
 
 func (f *fakeSchemaManager) QueryShardOwner(class, shard string) (string, uint64, error) {
@@ -174,6 +194,12 @@ func (f *fakeSchemaManager) ReadOnlyClass(class string) *models.Class {
 	return model.(*models.Class)
 }
 
+func (f *fakeSchemaManager) ReadOnlyVersionedClass(class string) versioned.Class {
+	args := f.Called(class)
+	model := args.Get(0)
+	return model.(versioned.Class)
+}
+
 func (f *fakeSchemaManager) ReadOnlyClassWithVersion(ctx context.Context, class string, version uint64) (*models.Class, error) {
 	args := f.Called(ctx, class, version)
 	model := args.Get(0)
@@ -188,14 +214,8 @@ func (f *fakeSchemaManager) ReadOnlySchema() models.Schema {
 	return args.Get(0).(models.Schema)
 }
 
-func (f *fakeSchemaManager) CopyShardingState(class string) *sharding.State {
-	args := f.Called(class)
-	return args.Get(0).(*sharding.State)
-}
-
-func (f *fakeSchemaManager) CopyShardingStateWithVersion(ctx context.Context, class string, version uint64) (*sharding.State, error) {
-	args := f.Called(ctx, class, version)
-	return args.Get(0).(*sharding.State), args.Error(1)
+func (f *fakeSchemaManager) Aliases() map[string]string {
+	return nil
 }
 
 func (f *fakeSchemaManager) ShardReplicas(class, shard string) ([]string, error) {
@@ -233,9 +253,24 @@ func (f *fakeSchemaManager) TenantsShardsWithVersion(ctx context.Context, versio
 	return map[string]string{args.String(0): args.String(1)}, args.Error(2)
 }
 
-func (f *fakeSchemaManager) Read(class string, reader func(*models.Class, *sharding.State) error) error {
+func (f *fakeSchemaManager) Read(class string, retryIfClassNotFound bool, reader func(*models.Class, *sharding.State) error) error {
 	args := f.Called(class, reader)
 	return args.Error(0)
+}
+
+func (f *fakeSchemaManager) ReadSchema(reader func(models.Class, uint64)) error {
+	args := f.Called(reader)
+	return args.Error(0)
+}
+
+func (f *fakeSchemaManager) Shards(class string) ([]string, error) {
+	args := f.Called(class)
+	return args.Get(0).([]string), args.Error(1)
+}
+
+func (f *fakeSchemaManager) LocalShards(class string) ([]string, error) {
+	args := f.Called(class)
+	return args.Get(0).([]string), args.Error(1)
 }
 
 func (f *fakeSchemaManager) GetShardsStatus(class, tenant string) (models.ShardStatusList, error) {
@@ -247,6 +282,31 @@ func (f *fakeSchemaManager) WaitForUpdate(ctx context.Context, schemaVersion uin
 	return nil
 }
 
+func (f *fakeSchemaManager) CreateAlias(ctx context.Context, alias string, class *models.Class) (uint64, error) {
+	args := f.Called(ctx, alias, class)
+	return 0, args.Error(0)
+}
+
+func (f *fakeSchemaManager) ReplaceAlias(ctx context.Context, alias *models.Alias, newClass *models.Class) (uint64, error) {
+	args := f.Called(ctx, alias, newClass)
+	return 0, args.Error(0)
+}
+
+func (f *fakeSchemaManager) DeleteAlias(ctx context.Context, alias string) (uint64, error) {
+	args := f.Called(ctx, alias)
+	return 0, args.Error(0)
+}
+
+func (f *fakeSchemaManager) GetAlias(ctx context.Context, alias string) (*models.Alias, error) {
+	args := f.Called(ctx, alias)
+	return args.Get(0).(*models.Alias), args.Error(1)
+}
+
+func (f *fakeSchemaManager) GetAliases(ctx context.Context, alias string, class *models.Class) ([]*models.Alias, error) {
+	args := f.Called(ctx, alias, class)
+	return args.Get(0).([]*models.Alias), args.Error(1)
+}
+
 type fakeStore struct {
 	collections map[string]*models.Class
 	parser      Parser
@@ -255,7 +315,7 @@ type fakeStore struct {
 func NewFakeStore() *fakeStore {
 	return &fakeStore{
 		collections: make(map[string]*models.Class),
-		parser:      *NewParser(fakes.NewFakeClusterState(), dummyParseVectorConfig, &fakeValidator{}, fakeModulesProvider{}),
+		parser:      *NewParser(fakes.NewFakeClusterState(), dummyParseVectorConfig, &fakeValidator{}, fakeModulesProvider{}, nil),
 	}
 }
 
@@ -287,4 +347,17 @@ func (f *fakeStore) UpdateClass(cls *models.Class) error {
 	cls.VectorIndexConfig = u.VectorIndexConfig
 	cls.InvertedIndexConfig = u.InvertedIndexConfig
 	return nil
+}
+
+// fakeSchemaManagerWithAlias wraps the fakeSchemaManager to provide alias resolution support
+type fakeSchemaManagerWithAlias struct {
+	*fakeSchemaManager
+	aliasMap map[string]string
+}
+
+func (f *fakeSchemaManagerWithAlias) ResolveAlias(alias string) string {
+	if resolvedClass, exists := f.aliasMap[alias]; exists {
+		return resolvedClass
+	}
+	return ""
 }

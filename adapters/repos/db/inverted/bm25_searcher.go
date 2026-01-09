@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -19,13 +19,16 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/weaviate/weaviate/entities/additional"
+	"github.com/weaviate/weaviate/entities/concurrency"
 	enterrors "github.com/weaviate/weaviate/entities/errors"
 
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 	"github.com/weaviate/sroar"
+	"github.com/weaviate/weaviate/adapters/handlers/graphql/local/common_filters"
 	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
 	"github.com/weaviate/weaviate/adapters/repos/db/inverted/stopwords"
 	"github.com/weaviate/weaviate/adapters/repos/db/inverted/terms"
@@ -37,17 +40,19 @@ import (
 	"github.com/weaviate/weaviate/entities/schema"
 	"github.com/weaviate/weaviate/entities/searchparams"
 	"github.com/weaviate/weaviate/entities/storobj"
+	"github.com/weaviate/weaviate/entities/tokenizer"
 )
 
 type BM25Searcher struct {
-	config         schema.BM25Config
-	store          *lsmkv.Store
-	getClass       func(string) *models.Class
-	classSearcher  ClassSearcher // to allow recursive searches on ref-props
-	propIndices    propertyspecific.Indices
-	propLenTracker propLengthRetriever
-	logger         logrus.FieldLogger
-	shardVersion   uint16
+	config           schema.BM25Config
+	store            *lsmkv.Store
+	getClass         func(string) *models.Class
+	classSearcher    ClassSearcher // to allow recursive searches on ref-props
+	propIndices      propertyspecific.Indices
+	propLenTracker   propLengthRetriever
+	logger           logrus.FieldLogger
+	shardVersion     uint16
+	stopWordDetector stopwords.StopwordDetector
 }
 
 type propLengthRetriever interface {
@@ -64,18 +69,19 @@ type termListRequest struct {
 
 func NewBM25Searcher(config schema.BM25Config, store *lsmkv.Store,
 	getClass func(string) *models.Class, propIndices propertyspecific.Indices,
-	classSearcher ClassSearcher, propLenTracker propLengthRetriever,
+	classSearcher ClassSearcher, stopwords stopwords.StopwordDetector, propLenTracker propLengthRetriever,
 	logger logrus.FieldLogger, shardVersion uint16,
 ) *BM25Searcher {
 	return &BM25Searcher{
-		config:         config,
-		store:          store,
-		getClass:       getClass,
-		propIndices:    propIndices,
-		classSearcher:  classSearcher,
-		propLenTracker: propLenTracker,
-		logger:         logger.WithField("action", "bm25_search"),
-		shardVersion:   shardVersion,
+		config:           config,
+		store:            store,
+		getClass:         getClass,
+		propIndices:      propIndices,
+		classSearcher:    classSearcher,
+		propLenTracker:   propLenTracker,
+		logger:           logger.WithField("action", "bm25_search"),
+		shardVersion:     shardVersion,
+		stopWordDetector: stopwords,
 	}
 }
 
@@ -98,13 +104,28 @@ func (b *BM25Searcher) BM25F(ctx context.Context, filterDocIds helpers.AllowList
 	var scores []float32
 	var err error
 
-	if os.Getenv("USE_BLOCKMAX_WAND") == "true" {
-		objs, scores, err = b.wandBlock(ctx, filterDocIds, class, keywordRanking, limit, additional)
-	} else {
+	// TODO: amourao - move this to the global config
+	useWand := os.Getenv("USE_BLOCKMAX_WAND") == "false"
+	method := "blockmaxwand"
+	start := time.Now()
+	if useWand {
 		objs, scores, err = b.wand(ctx, filterDocIds, class, keywordRanking, limit, additional)
+	} else {
+		objs, scores, useWand, err = b.wandBlock(ctx, filterDocIds, class, keywordRanking, limit, additional)
 	}
+
+	if useWand {
+		method = "wand"
+	}
+	end := time.Since(start)
+	if filterDocIds != nil {
+		helpers.AnnotateSlowQueryLog(ctx, "kwd_filter_size", filterDocIds.Len())
+	}
+	helpers.AnnotateSlowQueryLog(ctx, "kwd_method", method)
+	helpers.AnnotateSlowQueryLog(ctx, "kwd_time", end)
+
 	if err != nil {
-		return nil, nil, errors.Wrap(err, "wand")
+		return nil, nil, errors.Wrap(err, method)
 	}
 
 	return objs, scores, nil
@@ -114,17 +135,17 @@ func (b *BM25Searcher) GetPropertyLengthTracker() *JsonShardMetaData {
 	return b.propLenTracker.(*JsonShardMetaData)
 }
 
-func (b *BM25Searcher) generateQueryTermsAndStats(class *models.Class, params searchparams.KeywordRanking) (float64, map[string][]string, map[string][]string, map[string][]int, map[string]float32, float64, error) {
-	N := float64(b.store.Bucket(helpers.ObjectsBucketLSM).Count())
-
-	var stopWordDetector *stopwords.Detector
-	if class.InvertedIndexConfig != nil && class.InvertedIndexConfig.Stopwords != nil {
-		var err error
-		stopWordDetector, err = stopwords.NewDetectorFromConfig(*(class.InvertedIndexConfig.Stopwords))
-		if err != nil {
-			return 0, nil, nil, nil, nil, 0, err
-		}
+func (b *BM25Searcher) generateQueryTermsAndStats(ctx context.Context, class *models.Class, params searchparams.KeywordRanking) (bool, float64, map[string][]string, map[string][]string, map[string][]int, map[string]float32, float64, error) {
+	count, err := b.store.Bucket(helpers.ObjectsBucketLSM).Count(ctx)
+	if err != nil {
+		return false, 0, nil, nil, nil, nil, 0, fmt.Errorf("count objects: %w", err)
 	}
+	N := float64(count)
+
+	// This flag checks whether all buckets are of the inverted strategy,
+	// and thus, compatible with BlockMaxWAND, or if there are other strategies present,
+	// which would require the old WAND implementation.
+	allBucketsAreInverted := true
 
 	// There are currently cases, for different tokenization:
 	// word, lowercase, whitespace and field.
@@ -135,15 +156,15 @@ func (b *BM25Searcher) generateQueryTermsAndStats(class *models.Class, params se
 	propNamesByTokenization := map[string][]string{}
 	propertyBoosts := make(map[string]float32, len(params.Properties))
 
-	for _, tokenization := range helpers.Tokenizations {
-		queryTerms, dupBoosts := helpers.TokenizeAndCountDuplicates(tokenization, params.Query)
+	for _, tokenization := range tokenizer.Tokenizations {
+		queryTerms, dupBoosts := tokenizer.TokenizeAndCountDuplicatesForClass(tokenization, params.Query, class.Class)
 		queryTermsByTokenization[tokenization] = queryTerms
 		duplicateBoostsByTokenization[tokenization] = dupBoosts
 
 		// stopword filtering for word tokenization
 		if tokenization == models.PropertyTokenizationWord {
 			queryTerms, dupBoosts = b.removeStopwordsFromQueryTerms(queryTermsByTokenization[tokenization],
-				duplicateBoostsByTokenization[tokenization], stopWordDetector)
+				duplicateBoostsByTokenization[tokenization])
 			queryTermsByTokenization[tokenization] = queryTerms
 			duplicateBoostsByTokenization[tokenization] = dupBoosts
 		}
@@ -165,7 +186,16 @@ func (b *BM25Searcher) generateQueryTermsAndStats(class *models.Class, params se
 
 		propMean, err := b.GetPropertyLengthTracker().PropertyMean(property)
 		if err != nil {
-			return 0, nil, nil, nil, nil, 0, err
+			return false, 0, nil, nil, nil, nil, 0, err
+		}
+
+		bucket := b.GetBucket(property)
+		if bucket == nil {
+			return false, 0, nil, nil, nil, nil, 0, fmt.Errorf("could not find bucket for property %v", property)
+		}
+
+		if bucket.Strategy() != lsmkv.StrategyInverted {
+			allBucketsAreInverted = false
 		}
 
 		// A NaN here is the results of a corrupted prop length tracker.
@@ -179,18 +209,18 @@ func (b *BM25Searcher) generateQueryTermsAndStats(class *models.Class, params se
 
 		prop, err := schema.GetPropertyByName(class, property)
 		if err != nil {
-			return 0, nil, nil, nil, nil, 0, err
+			return false, 0, nil, nil, nil, nil, 0, err
 		}
 
 		switch dt, _ := schema.AsPrimitive(prop.DataType); dt {
 		case schema.DataTypeText, schema.DataTypeTextArray:
 			if _, exists := propNamesByTokenization[prop.Tokenization]; !exists {
-				return 0, nil, nil, nil, nil, 0, fmt.Errorf("cannot handle tokenization '%v' of property '%s'",
+				return false, 0, nil, nil, nil, nil, 0, fmt.Errorf("cannot handle tokenization '%v' of property '%s'",
 					prop.Tokenization, prop.Name)
 			}
 			propNamesByTokenization[prop.Tokenization] = append(propNamesByTokenization[prop.Tokenization], property)
 		default:
-			return 0, nil, nil, nil, nil, 0, fmt.Errorf("cannot handle datatype '%v' of property '%s'", dt, prop.Name)
+			return false, 0, nil, nil, nil, nil, 0, fmt.Errorf("cannot handle datatype '%v' of property '%s'", dt, prop.Name)
 		}
 	}
 
@@ -203,21 +233,24 @@ func (b *BM25Searcher) generateQueryTermsAndStats(class *models.Class, params se
 	if math.IsNaN(averagePropLength) || averagePropLength == 0 {
 		averagePropLength = 40.0
 	}
-	return N, propNamesByTokenization, queryTermsByTokenization, duplicateBoostsByTokenization, propertyBoosts, averagePropLength, nil
+	return allBucketsAreInverted, N, propNamesByTokenization, queryTermsByTokenization, duplicateBoostsByTokenization, propertyBoosts, averagePropLength, nil
 }
 
 func (b *BM25Searcher) wand(
 	ctx context.Context, filterDocIds helpers.AllowList, class *models.Class, params searchparams.KeywordRanking, limit int, additional additional.Properties,
 ) ([]*storobj.Object, []float32, error) {
-	N, propNamesByTokenization, queryTermsByTokenization, duplicateBoostsByTokenization, propertyBoosts, averagePropLength, err := b.generateQueryTermsAndStats(class, params)
+	start := time.Now()
+
+	_, N, propNamesByTokenization, queryTermsByTokenization, duplicateBoostsByTokenization, propertyBoosts, averagePropLength, err := b.generateQueryTermsAndStats(ctx, class, params)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	allRequests := make([]termListRequest, 0, 1000)
 	allQueryTerms := make([]string, 0, 1000)
+	minimumOrTokensMatch := math.MaxInt64
 
-	for _, tokenization := range helpers.Tokenizations {
+	for _, tokenization := range tokenizer.Tokenizations {
 		propNames := propNamesByTokenization[tokenization]
 		if len(propNames) > 0 {
 			queryTerms, duplicateBoosts := queryTermsByTokenization[tokenization], duplicateBoostsByTokenization[tokenization]
@@ -231,9 +264,20 @@ func (b *BM25Searcher) wand(
 				})
 				allQueryTerms = append(allQueryTerms, queryTerm)
 			}
+			minimumOrTokensMatchByTokenization := params.MinimumOrTokensMatch
+			if params.SearchOperator == common_filters.SearchOperatorAnd {
+				minimumOrTokensMatchByTokenization = len(queryTerms)
+			}
+			if minimumOrTokensMatchByTokenization < minimumOrTokensMatch {
+				minimumOrTokensMatch = minimumOrTokensMatchByTokenization
+			}
+			helpers.AnnotateSlowQueryLog(ctx, "kwd_2_terms_"+tokenization, len(queryTerms))
 		}
 	}
 
+	tokenizationTime := time.Since(start)
+	helpers.AnnotateSlowQueryLog(ctx, "kwd_1_tok_time", tokenizationTime)
+	start = time.Now()
 	results := make([]*terms.Term, len(allRequests))
 
 	eg := enterrors.NewErrorGroupWrapper(b.logger)
@@ -262,16 +306,21 @@ func (b *BM25Searcher) wand(
 			termResult, termErr := b.createTerm(N, filterDocIds, term, termId, propNames, propertyBoosts, duplicateBoost, ctx)
 			if termErr != nil {
 				err = termErr
-				return
+				return err
 			}
 			results[termId] = termResult
-			return
+			return err
 		})
 	}
 
 	if err := eg.Wait(); err != nil {
 		return nil, nil, err
 	}
+
+	if ctx.Err() != nil {
+		return nil, nil, fmt.Errorf("after createTerm: %w", ctx.Err())
+	}
+
 	// all results. Sum up the length of the results from all terms to get an upper bound of how many results there are
 	if limit == 0 {
 		for _, res := range results {
@@ -293,15 +342,29 @@ func (b *BM25Searcher) wand(
 		Count: len(allRequests),
 	}
 
-	topKHeap := terms.DoWand(limit, combinedTerms, averagePropLength, params.AdditionalExplanations)
+	termSearchTime := time.Since(start)
+	helpers.AnnotateSlowQueryLog(ctx, "kwd_3_term_time", termSearchTime)
+	start = time.Now()
+	topKHeap := lsmkv.DoWand(ctx, limit, combinedTerms, averagePropLength, params.AdditionalExplanations, minimumOrTokensMatch, b.logger)
 
-	return b.getTopKObjects(topKHeap, params.AdditionalExplanations, allQueryTerms, additional)
+	wandTime := time.Since(start)
+	helpers.AnnotateSlowQueryLog(ctx, "kwd_4_wand_time", wandTime)
+
+	if ctx.Err() != nil {
+		return nil, nil, fmt.Errorf("after DoWand: %w", ctx.Err())
+	}
+
+	start = time.Now()
+	objects, scores, err := b.getTopKObjects(topKHeap, params.AdditionalExplanations, allQueryTerms, additional)
+
+	fetchTime := time.Since(start)
+	helpers.AnnotateSlowQueryLog(ctx, "kwd_5_objects_time", fetchTime)
+	helpers.AnnotateSlowQueryLog(ctx, "kwd_6_res_count", len(objects))
+	return objects, scores, err
 }
 
-func (b *BM25Searcher) removeStopwordsFromQueryTerms(queryTerms []string,
-	duplicateBoost []int, detector *stopwords.Detector,
-) ([]string, []int) {
-	if detector == nil || len(queryTerms) == 0 {
+func (b *BM25Searcher) removeStopwordsFromQueryTerms(queryTerms []string, duplicateBoost []int) ([]string, []int) {
+	if b.stopWordDetector == nil || len(queryTerms) == 0 {
 		return queryTerms, duplicateBoost
 	}
 
@@ -312,7 +375,7 @@ WordLoop:
 			return queryTerms, duplicateBoost
 		}
 		queryTerm := queryTerms[i]
-		if detector.IsStopword(queryTerm) {
+		if b.stopWordDetector.IsStopword(queryTerm) {
 			queryTerms[i] = queryTerms[len(queryTerms)-1]
 			queryTerms = queryTerms[:len(queryTerms)-1]
 			duplicateBoost[i] = duplicateBoost[len(duplicateBoost)-1]
@@ -379,7 +442,24 @@ func (b *BM25Searcher) getTopKObjects(topKHeap *priorityqueue.Queue[[]*terms.Doc
 		}
 	}
 
+	objs, scores = b.sortResultsByExternalId(objs, scores)
+
 	return objs, scores, nil
+}
+
+func (b *BM25Searcher) getTopKIds(topKHeap *priorityqueue.Queue[[]*terms.DocPointerWithScore]) ([]uint64, []float32, [][]*terms.DocPointerWithScore, error) {
+	scores := make([]float32, 0, topKHeap.Len())
+	ids := make([]uint64, 0, topKHeap.Len())
+	explanations := make([][]*terms.DocPointerWithScore, 0, topKHeap.Len())
+	for topKHeap.Len() > 0 {
+		res := topKHeap.Pop()
+		ids = append(ids, res.ID)
+		scores = append(scores, res.Dist)
+		if res.Value != nil {
+			explanations = append(explanations, res.Value)
+		}
+	}
+	return ids, scores, explanations, nil
 }
 
 func (b *BM25Searcher) createTerm(N float64, filterDocIds helpers.AllowList, query string, queryTermIndex int, propertyNames []string, propertyBoosts map[string]float32, duplicateTextBoost int, ctx context.Context) (*terms.Term, error) {
@@ -438,10 +518,14 @@ func (b *BM25Searcher) createTerm(N float64, filterDocIds helpers.AllowList, que
 		return termResult, err
 	}
 
+	if ctx.Err() != nil {
+		return termResult, fmt.Errorf("after DocPointerWithScoreList: %w", ctx.Err())
+	}
+
 	if filterDocIds != nil {
 		for _, docIDs := range filteredDocIDsThread {
 			if docIDs != nil {
-				filteredDocIDs.Or(docIDs)
+				filteredDocIDs.OrConc(docIDs, concurrency.SROAR_MERGE)
 			}
 		}
 	}

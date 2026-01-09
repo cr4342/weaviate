@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -15,9 +15,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
+	"slices"
+	"strings"
 	"time"
 
+	"github.com/go-openapi/strfmt"
 	"github.com/sirupsen/logrus"
+
 	"github.com/weaviate/weaviate/entities/backup"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/usecases/auth/authorization"
@@ -30,6 +35,13 @@ var (
 
 const (
 	errMsgHigherVersion = "unable to restore backup as it was produced by a higher version"
+)
+
+type AllBackupsOrder string
+
+const (
+	AllBackupsOrderAsc  AllBackupsOrder = "asc"
+	AllBackupsOrderDesc AllBackupsOrder = "desc"
 )
 
 // Scheduler assigns backup operations to coordinators.
@@ -60,12 +72,12 @@ func NewScheduler(
 			sourcer,
 			client,
 			schema,
-			logger, nodeResolver),
+			logger, nodeResolver, backends),
 		restorer: newCoordinator(
 			sourcer,
 			client,
 			schema,
-			logger, nodeResolver),
+			logger, nodeResolver, backends),
 	}
 	return m
 }
@@ -80,7 +92,7 @@ func (s *Scheduler) CleanupUnfinishedBackups(ctx context.Context) {
 			continue
 		}
 		for _, bak := range backups {
-			if backupNotCompleted(bak.Status) {
+			if backupNotCompleted(bak.Status, bak.Error) {
 				bak.Status = backup.Cancelled
 				bak.Error = "backup canceled due to node restart"
 				// TODO: make compatible with override bucket/path?
@@ -101,10 +113,11 @@ func (s *Scheduler) CleanupUnfinishedBackups(ctx context.Context) {
 	}
 }
 
-func backupNotCompleted(status backup.Status) bool {
+func backupNotCompleted(status backup.Status, errorStr string) bool {
 	return status == backup.Started ||
 		status == backup.Transferred ||
-		status == backup.Transferring
+		status == backup.Transferring ||
+		strings.Contains(errorStr, "might be down")
 }
 
 func (s *Scheduler) Backup(ctx context.Context, pr *models.Principal, req *BackupRequest,
@@ -124,7 +137,7 @@ func (s *Scheduler) Backup(ctx context.Context, pr *models.Principal, req *Backu
 		return nil, backup.NewErrUnprocessable(err)
 	}
 
-	if err := s.authorizer.Authorize(pr, authorization.CREATE, authorization.Backups(classes...)...); err != nil {
+	if err := s.authorizer.Authorize(ctx, pr, authorization.CREATE, authorization.Backups(classes...)...); err != nil {
 		return nil, err
 	}
 
@@ -159,7 +172,7 @@ func (s *Scheduler) Backup(ctx context.Context, pr *models.Principal, req *Backu
 // Restore loads the backup and restores classes in temporary directories on the filesystem.
 // The final backup restoration is orchestrated by the raft store.
 func (s *Scheduler) Restore(ctx context.Context, pr *models.Principal,
-	req *BackupRequest,
+	req *BackupRequest, overwriteAlais bool,
 ) (_ *models.BackupRestoreResponse, err error) {
 	defer func(begin time.Time) {
 		logOperation(s.logger, "try_restore", req.ID, req.Backend, begin, err)
@@ -178,7 +191,7 @@ func (s *Scheduler) Restore(ctx context.Context, pr *models.Principal,
 		return nil, backup.NewErrUnprocessable(err)
 	}
 
-	if err := s.authorizer.Authorize(pr, authorization.CREATE, authorization.Backups(meta.Classes()...)...); err != nil {
+	if err := s.authorizer.Authorize(ctx, pr, authorization.CREATE, authorization.Backups(meta.Classes()...)...); err != nil {
 		return nil, err
 	}
 
@@ -195,13 +208,16 @@ func (s *Scheduler) Restore(ctx context.Context, pr *models.Principal,
 	}
 
 	rReq := Request{
-		Method:      OpRestore,
-		ID:          req.ID,
-		Backend:     req.Backend,
-		Compression: req.Compression,
-		Classes:     meta.Classes(),
-		Bucket:      req.Bucket,
-		Path:        req.Path,
+		Method:                OpRestore,
+		ID:                    req.ID,
+		Backend:               req.Backend,
+		Compression:           req.Compression,
+		Classes:               meta.Classes(),
+		Bucket:                req.Bucket,
+		Path:                  req.Path,
+		UserRestoreOption:     req.UserRestoreOption,
+		RbacRestoreOption:     req.RbacRestoreOption,
+		RestoreOverwriteAlias: overwriteAlais,
 	}
 	err = s.restorer.Restore(ctx, store, &rReq, meta, schema)
 	if err != nil {
@@ -275,7 +291,7 @@ func (s *Scheduler) Cancel(ctx context.Context, principal *models.Principal, bac
 
 	meta, _ := store.Meta(ctx, GlobalBackupFile, overrideBucket, overridePath)
 	if meta != nil {
-		if err := s.authorizer.Authorize(principal, authorization.DELETE, authorization.Backups(meta.Classes()...)...); err != nil {
+		if err := s.authorizer.Authorize(ctx, principal, authorization.DELETE, authorization.Backups(meta.Classes()...)...); err != nil {
 			return err
 		}
 		// if existed meta and not in the next cases shall be cancellable
@@ -304,14 +320,55 @@ func (s *Scheduler) Cancel(ctx context.Context, principal *models.Principal, bac
 	return nil
 }
 
-func (s *Scheduler) List(ctx context.Context, principal *models.Principal, backend string) (*models.BackupListResponse, error) {
+func (s *Scheduler) List(ctx context.Context, principal *models.Principal, backend string, sortingOrder *string) (*models.BackupListResponse, error) {
 	var err error
 	defer func(begin time.Time) {
 		logOperation(s.logger, "list_backup", "", backend, time.Now(), err)
 	}(time.Now())
 
-	// TODO : wire it with newly implemented list backups
-	return nil, fmt.Errorf("not implemented")
+	backupBackend, err := s.backends.BackupBackend(backend)
+	if err != nil {
+		return nil, err
+	}
+
+	backups, err := backupBackend.AllBackups(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	slices.SortFunc(backups, sortBackups(AllBackupsOrder(*sortingOrder)))
+
+	response := make(models.BackupListResponse, len(backups))
+	for i, b := range backups {
+		response[i] = &models.BackupListResponseItems0{
+			ID:          b.ID,
+			Classes:     b.Classes(),
+			Status:      string(b.Status),
+			StartedAt:   strfmt.DateTime(b.StartedAt.UTC()),
+			CompletedAt: strfmt.DateTime(b.CompletedAt.UTC()),
+			Size:        float64(b.PreCompressionSizeBytes) / (1024 * 1024 * 1024), // Convert bytes to GiB,
+		}
+	}
+
+	return &response, nil
+}
+
+func sortBackups(order AllBackupsOrder) func(a, b *backup.DistributedBackupDescriptor) int {
+	cmp := 1
+	if order == AllBackupsOrderDesc {
+		cmp = -1
+	}
+
+	return func(a, b *backup.DistributedBackupDescriptor) int {
+		if a.StartedAt.Before(b.StartedAt) {
+			return -cmp
+		}
+		if a.StartedAt.After(b.StartedAt) {
+			return cmp
+		}
+
+		return 0
+	}
 }
 
 func coordBackend(provider BackupBackendProvider, backend, id, overrideBucket, overridePath string) (coordStore, error) {
@@ -334,19 +391,29 @@ func (s *Scheduler) validateBackupRequest(ctx context.Context, store coordStore,
 	if len(req.Include) > 0 && len(req.Exclude) > 0 {
 		return nil, errIncludeExclude
 	}
+
 	if dup := findDuplicate(req.Include); dup != "" {
 		return nil, fmt.Errorf("class list 'include' contains duplicate: %s", dup)
 	}
-	classes := req.Include
-	if len(classes) == 0 {
-		classes = s.backupper.selector.ListClasses(ctx)
-		// no classes exist in the DB
-		if len(classes) == 0 {
-			return nil, fmt.Errorf("no available classes to backup, there's nothing to do here")
-		}
+
+	// Get all available classes first for wildcard expansion
+	allClasses := s.backupper.selector.ListClasses(ctx)
+	if len(allClasses) == 0 {
+		return nil, fmt.Errorf("no available classes to backup, there's nothing to do here")
 	}
-	if classes = filterClasses(classes, req.Exclude); len(classes) == 0 {
-		return nil, fmt.Errorf("empty class list: please choose from : %v", classes)
+
+	// Expand wildcards in Include list
+	include := expandWildcards(req.Include, allClasses)
+
+	// Expand wildcards in Exclude list
+	exclude := expandWildcards(req.Exclude, allClasses)
+
+	classes := include
+	if len(classes) == 0 {
+		classes = allClasses
+	}
+	if classes = filterClasses(classes, exclude); len(classes) == 0 {
+		return nil, fmt.Errorf("empty class list: please choose from : %v", allClasses)
 	}
 
 	if err := s.backupper.selector.Backupable(ctx, classes); err != nil {
@@ -365,11 +432,8 @@ func (s *Scheduler) checkIfBackupExists(ctx context.Context, store coordStore, r
 	if err == nil && meta.Status != backup.Cancelled {
 		return fmt.Errorf("backup %q already exists at %q", req.ID, destPath)
 	}
-	if _, ok := err.(backup.ErrNotFound); !ok {
-		return fmt.Errorf("check if backup %q exists at %q: %w", req.ID, destPath, err)
-	}
-	var errNotFound backup.ErrNotFound
-	if !errors.As(err, &errNotFound) {
+
+	if !errors.As(err, &backup.ErrNotFound{}) {
 		return fmt.Errorf("check if backup %q exists at %q: %w", req.ID, destPath, err)
 	}
 	return nil
@@ -382,6 +446,7 @@ func (s *Scheduler) validateRestoreRequest(ctx context.Context, store coordStore
 	if len(req.Include) > 0 && len(req.Exclude) > 0 {
 		return nil, errIncludeExclude
 	}
+	// Check for duplicates in raw patterns early (before backend operations)
 	if dup := findDuplicate(req.Include); dup != "" {
 		return nil, fmt.Errorf("class list 'include' contains duplicate: %s", dup)
 	}
@@ -390,7 +455,7 @@ func (s *Scheduler) validateRestoreRequest(ctx context.Context, store coordStore
 	if err != nil {
 		notFoundErr := backup.ErrNotFound{}
 		if errors.As(err, &notFoundErr) {
-			return nil, fmt.Errorf("backup id %q does not exist: %v: %w", req.ID, notFoundErr, errMetaNotFound)
+			return nil, fmt.Errorf("backup id %q does not exist: %w: %w", req.ID, notFoundErr, errMetaNotFound)
 		}
 		return nil, fmt.Errorf("find backup %s: %w", destPath, err)
 	}
@@ -407,14 +472,21 @@ func (s *Scheduler) validateRestoreRequest(ctx context.Context, store coordStore
 		return nil, fmt.Errorf("%s: %s > %s", errMsgHigherVersion, v, Version)
 	}
 	cs := meta.Classes()
-	if len(req.Include) > 0 {
-		if first := meta.AllExist(req.Include); first != "" {
+
+	// Expand wildcards in Include list against backup's classes
+	include := expandWildcards(req.Include, cs)
+
+	// Expand wildcards in Exclude list against backup's classes
+	exclude := expandWildcards(req.Exclude, cs)
+
+	if len(include) > 0 {
+		if first := meta.AllExist(include); first != "" {
 			err = fmt.Errorf("class %s doesn't exist in the backup, but does have %v: ", first, cs)
 			return nil, err
 		}
-		meta.Include(req.Include)
+		meta.Include(include)
 	} else {
-		meta.Exclude(req.Exclude)
+		meta.Exclude(exclude)
 	}
 	if meta.RemoveEmpty().Count() == 0 {
 		return nil, fmt.Errorf("nothing left to restore: please choose from : %v", cs)
@@ -497,4 +569,48 @@ func findDuplicate(xs []string) string {
 		m[x] = struct{}{}
 	}
 	return ""
+}
+
+// matchesWildcard checks if a class name matches a wildcard pattern.
+// Patterns support '*' (matches any sequence) and '?' (matches any single character).
+func matchesWildcard(pattern, className string) bool {
+	matched, err := path.Match(pattern, className)
+	if err != nil {
+		return false
+	}
+	return matched
+}
+
+// expandWildcards expands patterns (which may contain wildcards) against a list of candidate classes.
+// Non-wildcard patterns are passed through as-is. Wildcard patterns are expanded to matching classes.
+func expandWildcards(patterns, candidates []string) []string {
+	if len(patterns) == 0 {
+		return patterns
+	}
+
+	result := make([]string, 0, len(patterns))
+	seen := make(map[string]struct{}, len(patterns))
+
+	for _, pattern := range patterns {
+		// Check if pattern contains wildcard characters
+		if strings.ContainsAny(pattern, "*?") {
+			// Expand wildcard pattern against candidates
+			for _, candidate := range candidates {
+				if matchesWildcard(pattern, candidate) {
+					if _, exists := seen[candidate]; !exists {
+						seen[candidate] = struct{}{}
+						result = append(result, candidate)
+					}
+				}
+			}
+		} else {
+			// Non-wildcard pattern - add as-is
+			if _, exists := seen[pattern]; !exists {
+				seen[pattern] = struct{}{}
+				result = append(result, pattern)
+			}
+		}
+	}
+
+	return result
 }

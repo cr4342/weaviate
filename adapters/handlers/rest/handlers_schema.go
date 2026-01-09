@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -17,10 +17,12 @@ import (
 
 	"github.com/go-openapi/runtime/middleware"
 	"github.com/sirupsen/logrus"
+
+	restCtx "github.com/weaviate/weaviate/adapters/handlers/rest/context"
 	"github.com/weaviate/weaviate/adapters/handlers/rest/operations"
 	"github.com/weaviate/weaviate/adapters/handlers/rest/operations/schema"
 	"github.com/weaviate/weaviate/entities/models"
-	authErrors "github.com/weaviate/weaviate/usecases/auth/authorization/errors"
+	authzerrors "github.com/weaviate/weaviate/usecases/auth/authorization/errors"
 	"github.com/weaviate/weaviate/usecases/monitoring"
 	uco "github.com/weaviate/weaviate/usecases/objects"
 	schemaUC "github.com/weaviate/weaviate/usecases/schema"
@@ -34,11 +36,13 @@ type schemaHandlers struct {
 func (s *schemaHandlers) addClass(params schema.SchemaObjectsCreateParams,
 	principal *models.Principal,
 ) middleware.Responder {
-	_, _, err := s.manager.AddClass(params.HTTPRequest.Context(), principal, params.ObjectClass)
+	ctx := restCtx.AddPrincipalToContext(params.HTTPRequest.Context(), principal)
+
+	_, _, err := s.manager.AddClass(ctx, principal, params.ObjectClass)
 	if err != nil {
 		s.metricRequestsTotal.logError(params.ObjectClass.Class, err)
 		switch {
-		case errors.As(err, &authErrors.Forbidden{}):
+		case errors.As(err, &authzerrors.Forbidden{}):
 			return schema.NewSchemaObjectsCreateForbidden().
 				WithPayload(errPayloadFromSingleErr(err))
 		default:
@@ -54,16 +58,17 @@ func (s *schemaHandlers) addClass(params schema.SchemaObjectsCreateParams,
 func (s *schemaHandlers) updateClass(params schema.SchemaObjectsUpdateParams,
 	principal *models.Principal,
 ) middleware.Responder {
-	err := s.manager.UpdateClass(params.HTTPRequest.Context(), principal, params.ClassName,
+	ctx := restCtx.AddPrincipalToContext(params.HTTPRequest.Context(), principal)
+	err := s.manager.UpdateClass(ctx, principal, params.ClassName,
 		params.ObjectClass)
 	if err != nil {
 		s.metricRequestsTotal.logError(params.ClassName, err)
-		if err == schemaUC.ErrNotFound {
+		if errors.Is(err, schemaUC.ErrNotFound) {
 			return schema.NewSchemaObjectsUpdateNotFound()
 		}
 
 		switch {
-		case errors.As(err, &authErrors.Forbidden{}):
+		case errors.As(err, &authzerrors.Forbidden{}):
 			return schema.NewSchemaObjectsUpdateForbidden().
 				WithPayload(errPayloadFromSingleErr(err))
 		default:
@@ -79,11 +84,12 @@ func (s *schemaHandlers) updateClass(params schema.SchemaObjectsUpdateParams,
 func (s *schemaHandlers) getClass(params schema.SchemaObjectsGetParams,
 	principal *models.Principal,
 ) middleware.Responder {
-	class, _, err := s.manager.GetConsistentClass(params.HTTPRequest.Context(), principal, params.ClassName, *params.Consistency)
+	ctx := restCtx.AddPrincipalToContext(params.HTTPRequest.Context(), principal)
+	class, _, err := s.manager.GetConsistentClass(ctx, principal, params.ClassName, *params.Consistency)
 	if err != nil {
 		s.metricRequestsTotal.logError(params.ClassName, err)
 		switch {
-		case errors.As(err, &authErrors.Forbidden{}):
+		case errors.As(err, &authzerrors.Forbidden{}):
 			return schema.NewSchemaObjectsGetForbidden().
 				WithPayload(errPayloadFromSingleErr(err))
 		default:
@@ -106,7 +112,7 @@ func (s *schemaHandlers) deleteClass(params schema.SchemaObjectsDeleteParams, pr
 	if err != nil {
 		s.metricRequestsTotal.logError(params.ClassName, err)
 		switch {
-		case errors.As(err, &authErrors.Forbidden{}):
+		case errors.As(err, &authzerrors.Forbidden{}):
 			return schema.NewSchemaObjectsDeleteForbidden().
 				WithPayload(errPayloadFromSingleErr(err))
 		default:
@@ -121,11 +127,12 @@ func (s *schemaHandlers) deleteClass(params schema.SchemaObjectsDeleteParams, pr
 func (s *schemaHandlers) addClassProperty(params schema.SchemaObjectsPropertiesAddParams,
 	principal *models.Principal,
 ) middleware.Responder {
-	_, _, err := s.manager.AddClassProperty(params.HTTPRequest.Context(), principal, s.manager.ReadOnlyClass(params.ClassName), params.ClassName, false, params.Body)
+	ctx := restCtx.AddPrincipalToContext(params.HTTPRequest.Context(), principal)
+	_, _, err := s.manager.AddClassProperty(ctx, principal, s.manager.ReadOnlyClass(params.ClassName), params.ClassName, false, params.Body)
 	if err != nil {
 		s.metricRequestsTotal.logError(params.ClassName, err)
 		switch {
-		case errors.As(err, &authErrors.Forbidden{}):
+		case errors.As(err, &authzerrors.Forbidden{}):
 			return schema.NewSchemaObjectsPropertiesAddForbidden().
 				WithPayload(errPayloadFromSingleErr(err))
 		default:
@@ -139,11 +146,11 @@ func (s *schemaHandlers) addClassProperty(params schema.SchemaObjectsPropertiesA
 }
 
 func (s *schemaHandlers) getSchema(params schema.SchemaDumpParams, principal *models.Principal) middleware.Responder {
-	dbSchema, err := s.manager.GetConsistentSchema(principal, *params.Consistency)
+	dbSchema, err := s.manager.GetConsistentSchema(params.HTTPRequest.Context(), principal, *params.Consistency)
 	if err != nil {
 		s.metricRequestsTotal.logError("", err)
 		switch {
-		case errors.As(err, &authErrors.Forbidden{}):
+		case errors.As(err, &authzerrors.Forbidden{}):
 			return schema.NewSchemaDumpForbidden().
 				WithPayload(errPayloadFromSingleErr(err))
 		default:
@@ -160,6 +167,7 @@ func (s *schemaHandlers) getSchema(params schema.SchemaDumpParams, principal *mo
 func (s *schemaHandlers) getShardsStatus(params schema.SchemaObjectsShardsGetParams,
 	principal *models.Principal,
 ) middleware.Responder {
+	ctx := restCtx.AddPrincipalToContext(params.HTTPRequest.Context(), principal)
 	var tenant string
 	if params.Tenant == nil {
 		tenant = ""
@@ -167,11 +175,11 @@ func (s *schemaHandlers) getShardsStatus(params schema.SchemaObjectsShardsGetPar
 		tenant = *params.Tenant
 	}
 
-	status, err := s.manager.ShardsStatus(params.HTTPRequest.Context(), principal, params.ClassName, tenant)
+	status, err := s.manager.ShardsStatus(ctx, principal, params.ClassName, tenant)
 	if err != nil {
 		s.metricRequestsTotal.logError("", err)
 		switch {
-		case errors.As(err, &authErrors.Forbidden{}):
+		case errors.As(err, &authzerrors.Forbidden{}):
 			return schema.NewSchemaObjectsShardsGetForbidden().
 				WithPayload(errPayloadFromSingleErr(err))
 		default:
@@ -189,12 +197,13 @@ func (s *schemaHandlers) getShardsStatus(params schema.SchemaObjectsShardsGetPar
 func (s *schemaHandlers) updateShardStatus(params schema.SchemaObjectsShardsUpdateParams,
 	principal *models.Principal,
 ) middleware.Responder {
+	ctx := restCtx.AddPrincipalToContext(params.HTTPRequest.Context(), principal)
 	_, err := s.manager.UpdateShardStatus(
-		params.HTTPRequest.Context(), principal, params.ClassName, params.ShardName, params.Body.Status)
+		ctx, principal, params.ClassName, params.ShardName, params.Body.Status)
 	if err != nil {
 		s.metricRequestsTotal.logError("", err)
 		switch {
-		case errors.As(err, &authErrors.Forbidden{}):
+		case errors.As(err, &authzerrors.Forbidden{}):
 			return schema.NewSchemaObjectsShardsGetForbidden().
 				WithPayload(errPayloadFromSingleErr(err))
 		default:
@@ -212,12 +221,13 @@ func (s *schemaHandlers) updateShardStatus(params schema.SchemaObjectsShardsUpda
 func (s *schemaHandlers) createTenants(params schema.TenantsCreateParams,
 	principal *models.Principal,
 ) middleware.Responder {
+	ctx := restCtx.AddPrincipalToContext(params.HTTPRequest.Context(), principal)
 	_, err := s.manager.AddTenants(
-		params.HTTPRequest.Context(), principal, params.ClassName, params.Body)
+		ctx, principal, params.ClassName, params.Body)
 	if err != nil {
 		s.metricRequestsTotal.logError(params.ClassName, err)
 		switch {
-		case errors.As(err, &authErrors.Forbidden{}):
+		case errors.As(err, &authzerrors.Forbidden{}):
 			return schema.NewTenantsCreateForbidden().
 				WithPayload(errPayloadFromSingleErr(err))
 		default:
@@ -233,12 +243,13 @@ func (s *schemaHandlers) createTenants(params schema.TenantsCreateParams,
 func (s *schemaHandlers) updateTenants(params schema.TenantsUpdateParams,
 	principal *models.Principal,
 ) middleware.Responder {
+	ctx := restCtx.AddPrincipalToContext(params.HTTPRequest.Context(), principal)
 	updatedTenants, err := s.manager.UpdateTenants(
-		params.HTTPRequest.Context(), principal, params.ClassName, params.Body)
+		ctx, principal, params.ClassName, params.Body)
 	if err != nil {
 		s.metricRequestsTotal.logError(params.ClassName, err)
 		switch {
-		case errors.As(err, &authErrors.Forbidden{}):
+		case errors.As(err, &authzerrors.Forbidden{}):
 			return schema.NewTenantsUpdateForbidden().
 				WithPayload(errPayloadFromSingleErr(err))
 		default:
@@ -254,12 +265,13 @@ func (s *schemaHandlers) updateTenants(params schema.TenantsUpdateParams,
 func (s *schemaHandlers) deleteTenants(params schema.TenantsDeleteParams,
 	principal *models.Principal,
 ) middleware.Responder {
+	ctx := restCtx.AddPrincipalToContext(params.HTTPRequest.Context(), principal)
 	err := s.manager.DeleteTenants(
-		params.HTTPRequest.Context(), principal, params.ClassName, params.Tenants)
+		ctx, principal, params.ClassName, params.Tenants)
 	if err != nil {
 		s.metricRequestsTotal.logError(params.ClassName, err)
 		switch {
-		case errors.As(err, &authErrors.Forbidden{}):
+		case errors.As(err, &authzerrors.Forbidden{}):
 			return schema.NewTenantsDeleteForbidden().
 				WithPayload(errPayloadFromSingleErr(err))
 		default:
@@ -275,11 +287,12 @@ func (s *schemaHandlers) deleteTenants(params schema.TenantsDeleteParams,
 func (s *schemaHandlers) getTenants(params schema.TenantsGetParams,
 	principal *models.Principal,
 ) middleware.Responder {
-	tenants, err := s.manager.GetConsistentTenants(params.HTTPRequest.Context(), principal, params.ClassName, *params.Consistency, nil)
+	ctx := restCtx.AddPrincipalToContext(params.HTTPRequest.Context(), principal)
+	tenants, err := s.manager.GetConsistentTenants(ctx, principal, params.ClassName, *params.Consistency, nil)
 	if err != nil {
 		s.metricRequestsTotal.logError(params.ClassName, err)
 		switch {
-		case errors.As(err, &authErrors.Forbidden{}):
+		case errors.As(err, &authzerrors.Forbidden{}):
 			return schema.NewTenantsGetForbidden().
 				WithPayload(errPayloadFromSingleErr(err))
 		default:
@@ -289,18 +302,26 @@ func (s *schemaHandlers) getTenants(params schema.TenantsGetParams,
 	}
 
 	s.metricRequestsTotal.logOk(params.ClassName)
-	return schema.NewTenantsGetOK().WithPayload(schemaUC.TenantResponsesToTenants(tenants))
+	return schema.NewTenantsGetOK().WithPayload(tenants)
 }
 
 func (s *schemaHandlers) getTenant(
 	params schema.TenantsGetOneParams,
 	principal *models.Principal,
 ) middleware.Responder {
-	tenants, err := s.manager.GetConsistentTenants(params.HTTPRequest.Context(), principal, params.ClassName, *params.Consistency, []string{params.TenantName})
+	ctx := restCtx.AddPrincipalToContext(params.HTTPRequest.Context(), principal)
+	tenant, err := s.manager.GetConsistentTenant(ctx, principal, params.ClassName, *params.Consistency, params.TenantName)
 	if err != nil {
 		s.metricRequestsTotal.logError(params.ClassName, err)
+		if errors.Is(err, schemaUC.ErrNotFound) {
+			return schema.NewTenantsGetOneNotFound()
+		}
+		if errors.Is(err, schemaUC.ErrUnexpectedMultiple) {
+			return schema.NewTenantsGetOneInternalServerError().
+				WithPayload(errPayloadFromSingleErr(err))
+		}
 		switch {
-		case errors.As(err, &authErrors.Forbidden{}):
+		case errors.As(err, &authzerrors.Forbidden{}):
 			return schema.NewTenantsGetOneForbidden().
 				WithPayload(errPayloadFromSingleErr(err))
 		default:
@@ -308,29 +329,24 @@ func (s *schemaHandlers) getTenant(
 				WithPayload(errPayloadFromSingleErr(err))
 		}
 	}
-	if len(tenants) == 0 {
+	if tenant == nil {
 		s.metricRequestsTotal.logUserError(params.ClassName)
-		return schema.NewTenantsGetOneNotFound()
+		return schema.NewTenantsGetOneUnprocessableEntity().
+			WithPayload(errPayloadFromSingleErr(fmt.Errorf("tenant '%s' not found when it should have been", params.TenantName)))
 	}
-	// we shouldn't ever get more than 1 tenant here, just adding handling to be safe
-	if len(tenants) > 1 {
-		return schema.NewTenantsGetOneInternalServerError().
-			WithPayload(errPayloadFromSingleErr(
-				fmt.Errorf("internal error: multiple tenants found: %v", tenants)))
-	}
-	// at this point we know we have exactly 1 tenant
 	s.metricRequestsTotal.logOk(params.ClassName)
-	return schema.NewTenantsGetOneOK().WithPayload(tenants[0])
+	return schema.NewTenantsGetOneOK().WithPayload(tenant)
 }
 
 func (s *schemaHandlers) tenantExists(params schema.TenantExistsParams, principal *models.Principal) middleware.Responder {
-	if err := s.manager.ConsistentTenantExists(params.HTTPRequest.Context(), principal, params.ClassName, *params.Consistency, params.TenantName); err != nil {
+	ctx := restCtx.AddPrincipalToContext(params.HTTPRequest.Context(), principal)
+	if err := s.manager.ConsistentTenantExists(ctx, principal, params.ClassName, *params.Consistency, params.TenantName); err != nil {
 		s.metricRequestsTotal.logError(params.ClassName, err)
 		if errors.Is(err, schemaUC.ErrNotFound) {
 			return schema.NewTenantExistsNotFound()
 		}
 		switch {
-		case errors.As(err, &authErrors.Forbidden{}):
+		case errors.As(err, &authzerrors.Forbidden{}):
 			return schema.NewTenantExistsForbidden().
 				WithPayload(errPayloadFromSingleErr(err))
 		default:
@@ -385,7 +401,7 @@ func newSchemaRequestsTotal(metrics *monitoring.PrometheusMetrics, logger logrus
 
 func (e *schemaRequestsTotal) logError(className string, err error) {
 	switch {
-	case errors.As(err, &authErrors.Forbidden{}):
+	case errors.As(err, &authzerrors.Forbidden{}):
 		e.logUserError(className)
 	case errors.As(err, &uco.ErrMultiTenancy{}):
 		e.logUserError(className)

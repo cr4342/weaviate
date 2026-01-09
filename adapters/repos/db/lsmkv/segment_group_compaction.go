@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -26,6 +26,7 @@ import (
 	"github.com/weaviate/weaviate/adapters/repos/db/lsmkv/segmentindex"
 	"github.com/weaviate/weaviate/adapters/repos/db/roaringset"
 	"github.com/weaviate/weaviate/adapters/repos/db/roaringsetrange"
+	"github.com/weaviate/weaviate/usecases/config"
 )
 
 // findCompactionCandidates looks for pair of segments eligible for compaction
@@ -69,6 +70,9 @@ func (sg *SegmentGroup) findCompactionCandidates() (pair []int, level uint16) {
 	// SegmentGroup should refrain from flushing until its
 	// shard indicates otherwise
 	if sg.isReadyOnly() {
+		sg.logger.WithField("action", "lsm_compaction").
+			WithField("path", sg.dir).
+			Debug("compaction halted due to shard READONLY status")
 		return nil, 0
 	}
 
@@ -80,25 +84,66 @@ func (sg *SegmentGroup) findCompactionCandidates() (pair []int, level uint16) {
 		return nil, 0
 	}
 
+	// Due to sg.segments array being sometimes build in the incorrect order (not by ascending
+	// timestamps), segments' levels due to ongoing compactions might have gotten mixed up resulting
+	// in some segments never being picked up for further compactions.
+	// Introduced change fixes segment's levels by selecting pairs with unordered levels and computing
+	// new level for compacted segment to restore descending order of segments' levels eventually.
+	// Unordered segments are compacted only when ordered pair was not found (fixed in lazy manner).
+	// Segment's size limit is IGNORED when unordered segments are merged.
+	//
+	// For given segments and their levels
+	// 		s20 s19 s18 s17 s16 s15 s14 s13 s12 s11 s10 s09 s08 s07 s06 s05 s04 s03 s02 s01
+	//		 06  07  09  08  07  06  05  04  03  05  04  03  02  07  06  12  11  10  09  08
+	// ordered segments are s05-s01, unordered are s20-s06.
+	// lastOrderedPos=15 (s05), lastOrderedLvl=12 (s05)
+	//
+	// More examples of candidates selection for further compactions can be found in
+	// TestSegmentGroup_CompactionPairToFixLevelsOrder
+	isUnordered := false
+	var lPos, lastOrderedPos int
+	var lLvl, rLvl, lastOrderedLvl uint16
+	var lSeg, rSeg Segment
+
 	matchingPairFound := false
 	leftoverPairFound := false
-	var matchingLeftId, leftoverLeftId int
-	var matchingLevel, leftoverLevel uint16
+	var matchingPos, leftoverPos int
+	var matchingLvl, leftoverLvl uint16
 
 	// as newest segments are prioritized, loop in reverse order
-	for leftId := len(sg.segments) - 2; leftId >= 0; leftId-- {
-		left, right := sg.segments[leftId], sg.segments[leftId+1]
+	for i := len(sg.segments) - 2; i >= 0; i-- {
+		lPos = i
+		lSeg, rSeg = sg.segments[lPos], sg.segments[lPos+1]
+		lLvl, rLvl = lSeg.getLevel(), rSeg.getLevel()
 
-		if left.level == right.level {
-			if sg.compactionFitsSizeLimit(left, right) {
+		// unordered levels discovered, stop further search and move on
+		// to fixing segment levels if no matching/leftover pair was found so far
+		if lLvl < rLvl {
+			isUnordered = true
+			lastOrderedLvl = rLvl
+			lastOrderedPos = lPos + 1
+			break
+		}
+
+		if lLvl == rLvl {
+			if sg.compactionFitsSizeLimit(lSeg, rSeg) {
 				// max size not exceeded
 				matchingPairFound = true
-				matchingLeftId = leftId
-				matchingLevel = left.level + 1
+				matchingPos = lPos
+				matchingLvl = lLvl + 1
+				// this is for bucket migrations with re-ingestion, specifically
+				// for the new incoming data (ingest) bucket.
+				// we don't want to change the level of the segments on ingest data,
+				// so that, when we copy the segments to the bucket with the reingested
+				// data, the levels are all still at zero, and they can be compacted
+				// with the existing re-ingested segments.
+				if sg.keepLevelCompaction {
+					matchingLvl = lLvl
+				}
 			} else if matchingPairFound {
 				// older segment of same level as pair's level exist.
 				// keep unchanged level
-				matchingLevel = left.level
+				matchingLvl = lLvl
 			}
 		} else {
 			if matchingPairFound {
@@ -107,23 +152,67 @@ func (sg *SegmentGroup) findCompactionCandidates() (pair []int, level uint16) {
 				break
 			}
 			if sg.compactLeftOverSegments && !leftoverPairFound {
-				// eftover segments enabled, none leftover pair found yet
-				if sg.compactionFitsSizeLimit(left, right) && isSimilarSegmentSizes(left.size, right.size) {
+				// leftover segments enabled, none leftover pair found yet
+				if sg.compactionFitsSizeLimit(lSeg, rSeg) && isSimilarSegmentSizes(lSeg.Size(), rSeg.Size()) {
 					// max size not exceeded, segment sizes similar despite different levels
 					leftoverPairFound = true
-					leftoverLeftId = leftId
-					leftoverLevel = left.level
+					leftoverPos = lPos
+					leftoverLvl = lLvl
 				}
 			}
 		}
 	}
 
 	if matchingPairFound {
-		return []int{matchingLeftId, matchingLeftId + 1}, matchingLevel
+		return []int{matchingPos, matchingPos + 1}, matchingLvl
 	}
 	if leftoverPairFound {
-		return []int{leftoverLeftId, leftoverLeftId + 1}, leftoverLevel
+		return []int{leftoverPos, leftoverPos + 1}, leftoverLvl
 	}
+
+	// no pair found, but unordered levels discovered
+	if isUnordered {
+		// just one unordered segment (left). merge with right one, keep right one's level
+		if lastOrderedPos == 1 {
+			return []int{0, 1}, lastOrderedLvl
+		}
+
+		var candidatePos int
+		var candidateLvl uint16
+		candidatePairFound := false
+		for i := lastOrderedPos - 2; i >= 0; i-- {
+			lPos = i
+			lLvl, rLvl = sg.segments[lPos].getLevel(), sg.segments[lPos+1].getLevel()
+
+			if lLvl > rLvl {
+				if !candidatePairFound {
+					// if left segment is the 1st one (right being 2nd), take max ordered level new compacted one
+					// to match ordered segments, otherwise keep left+right ones' level
+					if lPos == 0 && lastOrderedLvl > lLvl {
+						return []int{0, 1}, lastOrderedLvl
+					}
+					return []int{lPos, lPos + 1}, lLvl
+				}
+				break
+			}
+			if lLvl == rLvl {
+				candidatePos = lPos
+				candidateLvl = lLvl + 1
+				candidatePairFound = true
+			}
+		}
+		if candidatePairFound {
+			return []int{candidatePos, candidatePos + 1}, candidateLvl
+		}
+		// no pair was found, meaning left level < right level
+		// if only 2 segments are unordered, new level should match last one ordered
+		if lastOrderedPos == 2 {
+			return []int{0, 1}, lastOrderedLvl
+		}
+		// if more segments are unordered, get right level as new one
+		return []int{0, 1}, rLvl
+	}
+
 	return nil, 0
 }
 
@@ -167,26 +256,43 @@ func isSimilarSegmentSizes(leftSize, rightSize int64) bool {
 	return lowerSize*factorDef >= higherSize
 }
 
-// segmentAtPos retrieves the segment for the given position using a read-lock
-func (sg *SegmentGroup) segmentAtPos(pos int) *segment {
-	sg.maintenanceLock.RLock()
-	defer sg.maintenanceLock.RUnlock()
-
-	return sg.segments[pos]
-}
-
 func segmentID(path string) string {
 	filename := filepath.Base(path)
-	return strings.TrimSuffix(strings.TrimPrefix(filename, "segment-"), ".db")
+	filename, _, _ = strings.Cut(filename, ".")
+	return strings.TrimPrefix(filename, "segment-")
 }
 
-func (sg *SegmentGroup) compactOnce() (bool, error) {
+func segmentExtraInfo(level uint16, strategy segmentindex.Strategy) string {
+	return fmt.Sprintf(".l%d.s%d", level, strategy)
+}
+
+func (sg *SegmentGroup) compactOnce() (compacted bool, err error) {
 	// Is it safe to only occasionally lock instead of the entire duration? Yes,
 	// because other than compaction the only change to the segments array could
 	// be an append because of a new flush cycle, so we do not need to guarantee
 	// that the array contents stay stable over the duration of an entire
 	// compaction. We do however need to protect against a read-while-write (race
 	// condition) on the array. Thus any read from sg.segments need to protected
+	start := time.Now()
+
+	sg.metrics.IncCompactionCount(sg.strategy)
+	sg.metrics.IncCompactionInProgress(sg.strategy)
+
+	defer func() {
+		sg.metrics.DecCompactionInProgress(sg.strategy)
+
+		if err != nil {
+			sg.metrics.IncCompactionFailureCount(sg.strategy)
+			return
+		}
+
+		if !compacted {
+			sg.metrics.IncCompactionNoOp(sg.strategy)
+			return
+		}
+
+		sg.metrics.ObserveCompactionDuration(sg.strategy, time.Since(start))
+	}()
 
 	pair, level := sg.findCompactionCandidates()
 	if pair == nil {
@@ -214,110 +320,93 @@ func (sg *SegmentGroup) compactOnce() (bool, error) {
 		}
 	}
 
-	leftSegment := sg.segmentAtPos(pair[0])
-	rightSegment := sg.segmentAtPos(pair[1])
+	var left, right Segment
+	func() {
+		sg.maintenanceLock.RLock()
+		defer sg.maintenanceLock.RUnlock()
 
-	path := filepath.Join(sg.dir, "segment-"+segmentID(leftSegment.path)+"_"+segmentID(rightSegment.path)+".db.tmp")
+		left = sg.segments[pair[0]]
+		right = sg.segments[pair[1]]
+	}()
+
+	strategy := left.getStrategy()
+	leftPath := left.getPath()
+	rightPath := right.getPath()
+
+	var filename string
+	if sg.writeSegmentInfoIntoFileName {
+		filename = "segment-" + segmentID(leftPath) + "_" + segmentID(rightPath) + segmentExtraInfo(level, strategy) + ".db.tmp"
+	} else {
+		filename = "segment-" + segmentID(leftPath) + "_" + segmentID(rightPath) + ".db.tmp"
+	}
+	path := filepath.Join(sg.dir, filename)
 
 	f, err := os.Create(path)
 	if err != nil {
 		return false, err
 	}
 
-	scratchSpacePath := rightSegment.path + "compaction.scratch.d"
-
-	strategy := leftSegment.strategy
-	secondaryIndices := leftSegment.secondaryIndexCount
+	scratchSpacePath := rightPath + "compaction.scratch.d"
+	secondaryIndices := left.getSecondaryIndexCount()
 	cleanupTombstones := !sg.keepTombstones && pair[0] == 0
+	maxNewFileSize := left.Size() + right.Size()
 
-	pathLabel := "n/a"
-	if sg.metrics != nil && !sg.metrics.groupClasses {
-		pathLabel = sg.dir
-	}
 	switch strategy {
 
 	// TODO: call metrics just once with variable strategy label
 
 	case segmentindex.StrategyReplace:
-		c := newCompactorReplace(f, leftSegment.newCursor(),
-			rightSegment.newCursor(), level, secondaryIndices, scratchSpacePath, cleanupTombstones)
-
-		if sg.metrics != nil {
-			sg.metrics.CompactionReplace.With(prometheus.Labels{"path": pathLabel}).Inc()
-			defer sg.metrics.CompactionReplace.With(prometheus.Labels{"path": pathLabel}).Dec()
-		}
+		c := newCompactorReplace(f, left.newCursor(), right.newCursor(),
+			level, secondaryIndices, scratchSpacePath, cleanupTombstones,
+			sg.enableChecksumValidation, maxNewFileSize, sg.allocChecker)
 
 		if err := c.do(); err != nil {
 			return false, err
 		}
 	case segmentindex.StrategySetCollection:
-		c := newCompactorSetCollection(f, leftSegment.newCollectionCursor(),
-			rightSegment.newCollectionCursor(), level, secondaryIndices,
-			scratchSpacePath, cleanupTombstones)
-
-		if sg.metrics != nil {
-			sg.metrics.CompactionSet.With(prometheus.Labels{"path": pathLabel}).Inc()
-			defer sg.metrics.CompactionSet.With(prometheus.Labels{"path": pathLabel}).Dec()
-		}
+		c := newCompactorSetCollection(f, left.newCollectionCursor(), right.newCollectionCursor(),
+			level, secondaryIndices, scratchSpacePath, cleanupTombstones,
+			sg.enableChecksumValidation, maxNewFileSize, sg.allocChecker, sg.shouldSkipKey)
 
 		if err := c.do(); err != nil {
 			return false, err
 		}
 	case segmentindex.StrategyMapCollection:
-		c := newCompactorMapCollection(f,
-			leftSegment.newCollectionCursorReusable(),
-			rightSegment.newCollectionCursorReusable(),
-			level, secondaryIndices, scratchSpacePath, sg.mapRequiresSorting, cleanupTombstones)
-
-		if sg.metrics != nil {
-			sg.metrics.CompactionMap.With(prometheus.Labels{"path": pathLabel}).Inc()
-			defer sg.metrics.CompactionMap.With(prometheus.Labels{"path": pathLabel}).Dec()
-		}
+		c := newCompactorMapCollection(f, left.newCollectionCursorReusable(), right.newCollectionCursorReusable(),
+			level, secondaryIndices, scratchSpacePath, sg.mapRequiresSorting, cleanupTombstones,
+			sg.enableChecksumValidation, maxNewFileSize, sg.allocChecker)
 
 		if err := c.do(); err != nil {
 			return false, err
 		}
 	case segmentindex.StrategyRoaringSet:
-		leftCursor := leftSegment.newRoaringSetCursor()
-		rightCursor := rightSegment.newRoaringSetCursor()
-
-		c := roaringset.NewCompactor(f, leftCursor, rightCursor,
-			level, scratchSpacePath, cleanupTombstones)
-
-		if sg.metrics != nil {
-			sg.metrics.CompactionRoaringSet.With(prometheus.Labels{"path": pathLabel}).Set(1)
-			defer sg.metrics.CompactionRoaringSet.With(prometheus.Labels{"path": pathLabel}).Set(0)
-		}
+		c := roaringset.NewCompactor(f, left.newRoaringSetCursor(), right.newRoaringSetCursor(),
+			level, scratchSpacePath, cleanupTombstones,
+			sg.enableChecksumValidation, maxNewFileSize, sg.allocChecker)
 
 		if err := c.Do(); err != nil {
 			return false, err
 		}
 
 	case segmentindex.StrategyRoaringSetRange:
-		leftCursor := leftSegment.newRoaringSetRangeCursor()
-		rightCursor := rightSegment.newRoaringSetRangeCursor()
-
-		c := roaringsetrange.NewCompactor(f, leftCursor, rightCursor,
-			level, cleanupTombstones)
-
-		if sg.metrics != nil {
-			sg.metrics.CompactionRoaringSetRange.With(prometheus.Labels{"path": pathLabel}).Set(1)
-			defer sg.metrics.CompactionRoaringSetRange.With(prometheus.Labels{"path": pathLabel}).Set(0)
-		}
+		c := roaringsetrange.NewCompactor(f, left.newRoaringSetRangeCursor(), right.newRoaringSetRangeCursor(),
+			level, cleanupTombstones, sg.enableChecksumValidation, maxNewFileSize)
 
 		if err := c.Do(); err != nil {
 			return false, err
 		}
 	case segmentindex.StrategyInverted:
-		c := newCompactorInverted(f,
-			leftSegment.newInvertedCursorReusable(),
-			rightSegment.newInvertedCursorReusable(),
-			level, secondaryIndices, scratchSpacePath, cleanupTombstones)
-
-		if sg.metrics != nil {
-			sg.metrics.CompactionMap.With(prometheus.Labels{"path": pathLabel}).Inc()
-			defer sg.metrics.CompactionMap.With(prometheus.Labels{"path": pathLabel}).Dec()
+		avgPropLen, _ := sg.GetAveragePropertyLength()
+		b := float64(config.DefaultBM25b)
+		k1 := float64(config.DefaultBM25k1)
+		if sg.bm25config != nil {
+			b = sg.bm25config.B
+			k1 = sg.bm25config.K1
 		}
+
+		c := newCompactorInverted(f, left.newInvertedCursorReusable(), right.newInvertedCursorReusable(),
+			level, secondaryIndices, scratchSpacePath, cleanupTombstones,
+			k1, b, avgPropLen, maxNewFileSize, sg.allocChecker, sg.enableChecksumValidation)
 
 		if err := c.do(); err != nil {
 			return false, err
@@ -334,182 +423,163 @@ func (sg *SegmentGroup) compactOnce() (bool, error) {
 		return false, errors.Wrap(err, "close compacted segment file")
 	}
 
-	if err := sg.replaceCompactedSegments(pair[0], pair[1], path); err != nil {
-		return false, errors.Wrap(err, "replace compacted segments")
-	}
-
-	return true, nil
-}
-
-func (sg *SegmentGroup) replaceCompactedSegments(old1, old2 int,
-	newPathTmp string,
-) error {
-	sg.maintenanceLock.RLock()
-	updatedCountNetAdditions := sg.segments[old1].countNetAdditions +
-		sg.segments[old2].countNetAdditions
-	sg.maintenanceLock.RUnlock()
-
-	// WIP: we could add a random suffix to the tmp file to avoid conflicts
-	precomputedFiles, err := preComputeSegmentMeta(newPathTmp,
-		updatedCountNetAdditions, sg.logger,
-		sg.useBloomFilter, sg.calcCountNetAdditions)
+	newSegment, err := sg.preinitializeNewSegment(path, pair[0], pair[1])
 	if err != nil {
-		return fmt.Errorf("precompute segment meta: %w", err)
+		return false, errors.Wrap(err, "preinitialize new segment")
 	}
 
-	oldL, oldR, err := sg.replaceCompactedSegmentsBlocking(old1, old2, precomputedFiles)
+	replacer := newSegmentReplacer(sg, pair[0], pair[1], newSegment)
+	oldLeft, oldRight, err := replacer.switchOnDisk()
 	if err != nil {
-		return fmt.Errorf("replace compacted segments (blocking): %w", err)
+		return false, fmt.Errorf("replace compacted segments on disk: %w", err)
 	}
 
-	if err := sg.deleteOldSegmentsNonBlocking(oldL, oldR); err != nil {
+	if err := replacer.switchInMemory(); err != nil {
+		return false, fmt.Errorf("replace compacted segments (blocking): %w", err)
+	}
+
+	// NOTE: The delete logic will wait for the ref count to reach zero, to
+	// ensure we are not deleting any segments that are still being referenced,
+	// e.g. from cursor or other "slow" readers.
+	//
+	// The whole compaction cycle is single-threaded, so waiting for a delete,
+	// also means we are essentially delaying the next compaction. That is not
+	// ideal and also not strictly necessary. We could extract the delete logic
+	// into a simple job queue that runs in a separate goroutine.
+	//
+	// However, https://github.com/weaviate/weaviate/pull/9104, where
+	// ref-counting is introduced, is already a significant change at the point
+	// of writing this comment. Thus, to minimize further risks, we keep the
+	// existing logic for now.
+	if err := sg.deleteOldSegmentsFromDisk(oldLeft, oldRight); err != nil {
 		// don't abort if the delete fails, we can still continue (albeit
 		// without freeing disk space that should have been freed). The
 		// compaction itself was successful.
 		sg.logger.WithError(err).WithFields(logrus.Fields{
 			"action":     "lsm_replace_compacted_segments_delete_files",
-			"file_left":  oldL.path,
-			"file_right": oldR.path,
+			"file_left":  oldLeft.getPath(),
+			"file_right": oldRight.getPath(),
 		}).Error("failed to delete file already marked for deletion")
 	}
 
-	return nil
+	sg.metrics.DecSegmentTotalByStrategy(sg.strategy)
+	sg.metrics.ObserveSegmentSize(sg.strategy, newSegment.Size())
+
+	return true, nil
 }
 
-const replaceSegmentWarnThreshold = 300 * time.Millisecond
+func (sg *SegmentGroup) preinitializeNewSegment(newPathTmp string, oldPos ...int) (*segment, error) {
+	// WIP: we could add a random suffix to the tmp file to avoid conflicts
 
-func (sg *SegmentGroup) replaceCompactedSegmentsBlocking(
-	old1, old2 int, precomputedFiles []string,
-) (*segment, *segment, error) {
-	// We need a maintenanceLock.Lock() to switch segments, however, we can't
-	// simply call Lock(). Due to the write-preferring nature of the RWMutex this
-	// would mean that if any RLock() holder still holds the lock, all future
-	// RLock() holders would be blocked until we release the Lock() again.
-	//
-	// Typical RLock() holders are user operations that are short-lived. However,
-	// the flush routine also requires an RLock() and could potentially hold it
-	// for minutes. This is problematic, so we need to synchronize with the flush
-	// routine by obtaining the flushVsCompactLock.
-	//
-	// This gives us the guarantee that – until we have released the
-	// flushVsCompactLock – no flush routine will try to obtain a long-lived
-	// maintenanceLock.RLock().
-	sg.flushVsCompactLock.Lock()
-	defer sg.flushVsCompactLock.Unlock()
+	// as a guardrail validate that the segment is considered a .tmp segment.
+	// This way we can be sure that we're not accidentally operating on a live
+	// segment as the segment group completely ignores .tmp segment files
+	if !strings.HasSuffix(newPathTmp, ".tmp") {
+		return nil, fmt.Errorf("pre computing a segment expects a .tmp segment path")
+	}
+
+	updatedCountNetAdditions := 0
+	if len(oldPos) > 0 {
+		func() {
+			sg.maintenanceLock.RLock()
+			defer sg.maintenanceLock.RUnlock()
+
+			for i := range oldPos {
+				updatedCountNetAdditions += sg.segments[oldPos[i]].getCountNetAdditions()
+			}
+		}()
+	}
+
+	seg, err := newSegment(newPathTmp, sg.logger, sg.metrics, nil,
+		segmentConfig{
+			mmapContents:                 sg.mmapContents,
+			useBloomFilter:               sg.useBloomFilter,
+			calcCountNetAdditions:        sg.calcCountNetAdditions,
+			overwriteDerived:             true,
+			enableChecksumValidation:     sg.enableChecksumValidation,
+			MinMMapSize:                  sg.MinMMapSize,
+			allocChecker:                 sg.allocChecker,
+			precomputedCountNetAdditions: &updatedCountNetAdditions,
+			fileList:                     make(map[string]int64), // empty to not check if bloom/cna files already exist
+			writeMetadata:                sg.writeMetadata,
+		})
+	if err != nil {
+		return nil, fmt.Errorf("initialize new segment: %w", err)
+	}
+
+	return seg, nil
+}
+
+func (sg *SegmentGroup) waitForReferenceCountToReachZero(segments ...Segment) {
+	if len(segments) == 0 {
+		return
+	}
+
+	const (
+		tickerInterval = 100 * time.Millisecond
+		warnThreshold  = 10 * time.Second
+		warnInterval   = 10 * time.Second
+	)
 
 	start := time.Now()
-	beforeMaintenanceLock := time.Now()
-	sg.maintenanceLock.Lock()
-	if time.Since(beforeMaintenanceLock) > 100*time.Millisecond {
-		sg.logger.WithField("duration", time.Since(beforeMaintenanceLock)).
-			Debug("compaction took more than 100ms to acquire maintenance lock")
-	}
-	defer sg.maintenanceLock.Unlock()
+	var lastWarn time.Time
+	t := time.NewTicker(tickerInterval)
+	for {
+		sg.segmentRefCounterLock.Lock()
 
-	leftSegment := sg.segments[old1]
-	rightSegment := sg.segments[old2]
-
-	if err := leftSegment.close(); err != nil {
-		return nil, nil, errors.Wrap(err, "close disk segment")
-	}
-
-	if err := rightSegment.close(); err != nil {
-		return nil, nil, errors.Wrap(err, "close disk segment")
-	}
-
-	if err := leftSegment.markForDeletion(); err != nil {
-		return nil, nil, errors.Wrap(err, "drop disk segment")
-	}
-
-	if err := rightSegment.markForDeletion(); err != nil {
-		return nil, nil, errors.Wrap(err, "drop disk segment")
-	}
-
-	err := fsync(sg.dir)
-	if err != nil {
-		return nil, nil, fmt.Errorf("fsync segment directory %s: %w", sg.dir, err)
-	}
-
-	sg.segments[old1] = nil
-	sg.segments[old2] = nil
-
-	var newPath string
-	// the old segments have been deleted, we can now safely remove the .tmp
-	// extension from the new segment itself and the pre-computed files which
-	// carried the name of the second old segment
-	for i, path := range precomputedFiles {
-		updated, err := sg.stripTmpExtension(path, segmentID(leftSegment.path), segmentID(rightSegment.path))
-		if err != nil {
-			return nil, nil, errors.Wrap(err, "strip .tmp extension of new segment")
+		allZero := true
+		var pos, count int
+		for i, seg := range segments {
+			if refs := seg.getRefs(); refs != 0 {
+				allZero = false
+				pos = i
+				count = refs
+				break
+			}
 		}
 
-		if i == 0 {
-			// the first element in the list is the segment itself
-			newPath = updated
+		sg.segmentRefCounterLock.Unlock()
+
+		if allZero {
+			return
 		}
-	}
 
-	seg, err := newSegment(newPath, sg.logger, sg.metrics, nil,
-		sg.mmapContents, sg.useBloomFilter, sg.calcCountNetAdditions, false)
-	if err != nil {
-		return nil, nil, errors.Wrap(err, "create new segment")
-	}
+		now := time.Now()
+		if sinceStart := now.Sub(start); sinceStart >= warnThreshold {
+			if lastWarn.IsZero() || now.Sub(lastWarn) >= warnInterval {
+				sg.logger.WithFields(logrus.Fields{
+					"action":           "lsm_compaction_wait_refcount",
+					"path":             sg.dir,
+					"segment_position": pos,
+					"refcount":         count,
+					"total_wait":       sinceStart,
+				}).Warnf("still waiting for segments to reach refcount=0 (waited %.2fs so far)", sinceStart.Seconds())
+				lastWarn = now
+			}
+		}
 
-	sg.segments[old2] = seg
-
-	sg.segments = append(sg.segments[:old1], sg.segments[old1+1:]...)
-
-	sg.observeReplaceCompactedDuration(start, old1, leftSegment, rightSegment)
-	return leftSegment, rightSegment, nil
-}
-
-func (sg *SegmentGroup) observeReplaceCompactedDuration(
-	start time.Time, segmentIdx int, left, right *segment,
-) {
-	// observe duration - warn if it took too long
-	took := time.Since(start)
-	fields := sg.logger.WithFields(logrus.Fields{
-		"action":        "lsm_replace_compacted_segments_blocking",
-		"segment_index": segmentIdx,
-		"path_left":     left.path,
-		"path_right":    right.path,
-		"took":          took,
-	})
-	msg := fmt.Sprintf("replacing compacted segments took %s", took)
-	if took > replaceSegmentWarnThreshold {
-		fields.Warn(msg)
-	} else {
-		fields.Debug(msg)
+		<-t.C
 	}
 }
 
-func (sg *SegmentGroup) deleteOldSegmentsNonBlocking(segments ...*segment) error {
+func (sg *SegmentGroup) deleteOldSegmentsFromDisk(segments ...Segment) error {
+	// wait for ref count to reach zero, close and delete files
 	// At this point those segments are no longer used, so we can drop them
 	// without holding the maintenance lock and therefore not block readers.
+	sg.waitForReferenceCountToReachZero(segments...)
 
+	// it is now safe to close and drop them
 	for pos, seg := range segments {
+		if err := seg.close(); err != nil {
+			return fmt.Errorf("close segment at pos %d: %w", pos, err)
+		}
+
 		if err := seg.dropMarked(); err != nil {
 			return fmt.Errorf("drop segment at pos %d: %w", pos, err)
 		}
 	}
 
 	return nil
-}
-
-func (sg *SegmentGroup) stripTmpExtension(oldPath, left, right string) (string, error) {
-	ext := filepath.Ext(oldPath)
-	if ext != ".tmp" {
-		return "", errors.Errorf("segment %q did not have .tmp extension", oldPath)
-	}
-	newPath := oldPath[:len(oldPath)-len(ext)]
-
-	newPath = strings.ReplaceAll(newPath, fmt.Sprintf("%s_%s", left, right), right)
-
-	if err := os.Rename(oldPath, newPath); err != nil {
-		return "", errors.Wrapf(err, "rename %q -> %q", oldPath, newPath)
-	}
-
-	return newPath, nil
 }
 
 func (sg *SegmentGroup) monitorSegments() {
@@ -522,7 +592,7 @@ func (sg *SegmentGroup) monitorSegments() {
 	if sg.metrics.criticalBucketsOnly {
 		bucket := path.Base(sg.dir)
 		if bucket != helpers.ObjectsBucketLSM &&
-			bucket != helpers.VectorsCompressedBucketLSM {
+			!strings.HasPrefix(bucket, helpers.VectorsCompressedBucketLSM) {
 			return
 		}
 		if bucket == helpers.ObjectsBucketLSM {
@@ -531,7 +601,7 @@ func (sg *SegmentGroup) monitorSegments() {
 				"path":     sg.dir,
 			}).Set(float64(sg.Len()))
 		}
-		if bucket == helpers.VectorsCompressedBucketLSM {
+		if strings.HasPrefix(bucket, helpers.VectorsCompressedBucketLSM) {
 			sg.metrics.CompressedVecsBucketSegments.With(prometheus.Labels{
 				"strategy": sg.strategy,
 				"path":     sg.dir,
@@ -558,6 +628,7 @@ type segmentLevelStats struct {
 	indexes  map[uint16]int
 	payloads map[uint16]int
 	count    map[uint16]int
+	unloaded int
 }
 
 func newSegmentLevelStats() segmentLevelStats {
@@ -565,6 +636,7 @@ func newSegmentLevelStats() segmentLevelStats {
 		indexes:  map[uint16]int{},
 		payloads: map[uint16]int{},
 		count:    map[uint16]int{},
+		unloaded: 0,
 	}
 }
 
@@ -575,15 +647,20 @@ func (sg *SegmentGroup) segmentLevelStats() segmentLevelStats {
 	stats := newSegmentLevelStats()
 
 	for _, seg := range sg.segments {
-		stats.count[seg.level]++
+		if !seg.isLoaded() {
+			stats.unloaded++
+			continue
+		}
+		level := seg.getLevel()
+		stats.count[level]++
 
-		cur := stats.indexes[seg.level]
-		cur += seg.index.Size()
-		stats.indexes[seg.level] = cur
+		cur := stats.indexes[level]
+		cur += seg.indexSize()
+		stats.indexes[level] = cur
 
-		cur = stats.payloads[seg.level]
-		cur += seg.PayloadSize()
-		stats.payloads[seg.level] = cur
+		cur = stats.payloads[level]
+		cur += seg.payloadSize()
+		stats.payloads[level] = cur
 	}
 
 	return stats
@@ -647,14 +724,19 @@ func (s *segmentLevelStats) report(metrics *Metrics,
 			"path":     dir,
 		}).Set(float64(count))
 	}
+
+	metrics.SegmentUnloaded.With(prometheus.Labels{
+		"strategy": strategy,
+		"path":     dir,
+	}).Set(float64(s.unloaded))
 }
 
-func (sg *SegmentGroup) compactionFitsSizeLimit(left, right *segment) bool {
+func (sg *SegmentGroup) compactionFitsSizeLimit(left, right Segment) bool {
 	if sg.maxSegmentSize == 0 {
 		// no limit is set, always return true
 		return true
 	}
 
-	totalSize := left.size + right.size
+	totalSize := left.Size() + right.Size()
 	return totalSize <= sg.maxSegmentSize
 }

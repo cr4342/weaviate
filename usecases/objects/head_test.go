@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -34,7 +34,6 @@ func Test_HeadObject(t *testing.T) {
 		mockedOk  bool
 		mockedErr error
 		authErr   error
-		lockErr   error
 		wantOK    bool
 		wantCode  int
 	}{
@@ -65,17 +64,10 @@ func Test_HeadObject(t *testing.T) {
 			wantOK:   false,
 			wantCode: StatusForbidden,
 		},
-		{
-			class:    cls,
-			lockErr:  errAny,
-			wantOK:   false,
-			wantCode: StatusInternalServerError,
-		},
 	}
 	for i, tc := range tests {
 		m.authorizer.SetErr(tc.authErr)
-		m.locks.Err = tc.lockErr
-		if tc.authErr == nil && tc.lockErr == nil {
+		if tc.authErr == nil {
 			m.repo.On("Exists", tc.class, id).Return(tc.mockedOk, tc.mockedErr).Once()
 		}
 		ok, err := m.Manager.HeadObject(context.Background(), nil, tc.class, id, nil, "")

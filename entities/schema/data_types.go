@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,6 +14,7 @@ package schema
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -82,6 +83,10 @@ func (dt DataType) AsName() string {
 	return strings.ReplaceAll(dt.String(), "[]", "Array")
 }
 
+func (dt DataType) IsPrimitive() bool {
+	return slices.Contains(PrimitiveDataTypes, dt)
+}
+
 var PrimitiveDataTypes []DataType = []DataType{
 	DataTypeText, DataTypeInt, DataTypeNumber, DataTypeBoolean, DataTypeDate,
 	DataTypeGeoCoordinates, DataTypePhoneNumber, DataTypeBlob, DataTypeTextArray,
@@ -97,6 +102,8 @@ var DeprecatedPrimitiveDataTypes []DataType = []DataType{
 	// deprecated as of v1.19
 	DataTypeString, DataTypeStringArray,
 }
+
+var allPrimitiveDataTypes []DataType = append(PrimitiveDataTypes, DeprecatedPrimitiveDataTypes...)
 
 type PropertyKind int
 
@@ -293,9 +300,9 @@ func FindPropertyDataTypeWithRefsAndAuth(authorizedGetClass func(string) (*model
 
 func AsPrimitive(dataType []string) (DataType, bool) {
 	if len(dataType) == 1 {
-		for _, dt := range append(PrimitiveDataTypes, DeprecatedPrimitiveDataTypes...) {
-			if dataType[0] == dt.String() {
-				return dt, true
+		for i := range allPrimitiveDataTypes {
+			if dataType[0] == allPrimitiveDataTypes[i].String() {
+				return allPrimitiveDataTypes[i], true
 			}
 		}
 		if len(dataType[0]) == 0 {

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -15,6 +15,7 @@ import (
 	"fmt"
 
 	"github.com/weaviate/weaviate/entities/dto"
+	"github.com/weaviate/weaviate/entities/models"
 
 	"github.com/weaviate/weaviate/entities/searchparams"
 )
@@ -138,12 +139,20 @@ func ExtractHybridSearch(source map[string]interface{}, explainScore bool) (*sea
 	} else {
 		args.FusionAlgorithm = HybridFusionDefault
 	}
-	if _, ok := source["vector"]; ok {
-		vector := source["vector"].([]interface{})
-		args.Vector = make([]float32, len(vector))
+
+	switch vector := source["vector"].(type) {
+	case nil:
+		args.Vector = nil
+	case []float32, [][]float32, models.C11yVector:
+		args.Vector = vector
+	case []interface{}:
+		v := make([]float32, len(vector))
 		for i, value := range vector {
-			args.Vector[i] = float32(value.(float64))
+			v[i] = float32(value.(float64))
 		}
+		args.Vector = v
+	default:
+		return nil, nil, fmt.Errorf("cannot parse vector: unrecognized vector type: %T", source["vector"])
 	}
 
 	if _, ok := source["properties"]; ok {
@@ -151,6 +160,15 @@ func ExtractHybridSearch(source map[string]interface{}, explainScore bool) (*sea
 		args.Properties = make([]string, len(properties))
 		for i, value := range properties {
 			args.Properties[i] = value.(string)
+		}
+	}
+
+	operator, ok := source["bm25SearchOperator"]
+	if ok {
+		operator := operator.(map[string]interface{})
+		args.SearchOperator = operator["operator"].(string)
+		if operator["minimumOrTokensMatch"] != nil {
+			args.MinimumOrTokensMatch = int(operator["minimumOrTokensMatch"].(int))
 		}
 	}
 

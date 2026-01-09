@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -17,6 +17,7 @@ const (
 	StrategySetCollection = "setcollection"
 	StrategyMapCollection = "mapcollection"
 	StrategyRoaringSet    = "roaringset"
+	StrategyInverted      = "inverted"
 )
 
 type SegmentStrategy uint16
@@ -26,6 +27,7 @@ const (
 	SegmentStrategySetCollection
 	SegmentStrategyMapCollection
 	SegmentStrategyRoaringSet
+	SegmentStrategyInverted
 )
 
 func SegmentStrategyFromString(in string) SegmentStrategy {
@@ -38,6 +40,8 @@ func SegmentStrategyFromString(in string) SegmentStrategy {
 		return SegmentStrategyMapCollection
 	case StrategyRoaringSet:
 		return SegmentStrategyRoaringSet
+	case StrategyInverted:
+		return SegmentStrategyInverted
 	default:
 		panic("unsupported strategy")
 	}

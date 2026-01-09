@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -19,15 +19,17 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"time"
 
 	"github.com/sirupsen/logrus"
+	bolt "go.etcd.io/bbolt"
+	bolterrors "go.etcd.io/bbolt/errors"
+
 	"github.com/weaviate/weaviate/cluster/types"
 	enterrors "github.com/weaviate/weaviate/entities/errors"
 	"github.com/weaviate/weaviate/entities/models"
-	"github.com/weaviate/weaviate/usecases/schema"
 	ucs "github.com/weaviate/weaviate/usecases/schema"
 	"github.com/weaviate/weaviate/usecases/sharding"
-	bolt "go.etcd.io/bbolt"
 )
 
 var (
@@ -48,6 +50,11 @@ const (
 	eTypeShard        byte = 4
 	eTypeMeta         byte = 5
 	eTypeSharingState byte = 15
+)
+
+const (
+	// BoltDBTimeout is the timeout for acquiring file lock when opening BoltDB
+	BoltDBTimeout = 5 * time.Second
 )
 
 // config configuration specific the stored schema
@@ -90,7 +97,7 @@ func NewStore(homeDir string, logger logrus.FieldLogger) *store {
 }
 
 func initBoltDB(filePath string, version int, cfg *config) (*bolt.DB, error) {
-	db, err := bolt.Open(filePath, 0o600, nil)
+	db, err := bolt.Open(filePath, 0o600, &bolt.Options{Timeout: BoltDBTimeout})
 	if err != nil {
 		return nil, fmt.Errorf("open %q: %w", filePath, err)
 	}
@@ -387,7 +394,7 @@ func (r *store) saveAllTx(ctx context.Context, root *bolt.Bucket, ss ucs.State) 
 		for cls, _ := rootCursor.First(); cls != nil; {
 			if cls[0] == eTypeClass {
 				err := root.DeleteBucket(cls)
-				if err != nil && !errors.Is(err, bolt.ErrBucketNotFound) {
+				if err != nil && !errors.Is(err, bolterrors.ErrBucketNotFound) {
 					return err
 				}
 			}
@@ -462,21 +469,21 @@ func copyFile(dst, src string) error {
 
 func createClassPayload(class *models.Class,
 	shardingState *sharding.State,
-) (pl schema.ClassPayload, err error) {
+) (pl ucs.ClassPayload, err error) {
 	pl.Name = class.Class
 	if pl.Metadata, err = json.Marshal(class); err != nil {
 		return pl, fmt.Errorf("marshal class %q metadata: %w", pl.Name, err)
 	}
 	if shardingState != nil {
 		ss := *shardingState
-		pl.Shards = make([]schema.KeyValuePair, len(ss.Physical))
+		pl.Shards = make([]ucs.KeyValuePair, len(ss.Physical))
 		i := 0
 		for name, shard := range ss.Physical {
 			data, err := json.Marshal(shard)
 			if err != nil {
 				return pl, fmt.Errorf("marshal shard %q metadata: %w", name, err)
 			}
-			pl.Shards[i] = schema.KeyValuePair{Key: name, Value: data}
+			pl.Shards[i] = ucs.KeyValuePair{Key: name, Value: data}
 			i++
 		}
 		ss.Physical = nil
@@ -497,16 +504,4 @@ func (r *store) LoadLegacySchema() (map[string]types.ClassState, error) {
 		res[c.Class] = types.ClassState{Class: *c, Shards: *legacySchema.ShardingState[c.Class]}
 	}
 	return res, nil
-}
-
-func (r *store) SaveLegacySchema(cluster map[string]types.ClassState) error {
-	states := ucs.NewState(len(cluster))
-
-	for _, s := range cluster {
-		currState := s // new var to avoid passing pointer to s
-		states.ObjectSchema.Classes = append(states.ObjectSchema.Classes, &currState.Class)
-		states.ShardingState[s.Class.Class] = &currState.Shards
-	}
-
-	return r.Save(context.Background(), states)
 }

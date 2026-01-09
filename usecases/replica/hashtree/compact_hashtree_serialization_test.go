@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -23,7 +23,7 @@ import (
 func TestCompactHashTreeSerialization(t *testing.T) {
 	capacity := uint64(math.MaxUint64)
 
-	for h := 1; h < 10; h++ {
+	for h := 0; h < 10; h++ {
 		ht, err := NewCompactHashTree(capacity, h)
 		require.NoError(t, err)
 

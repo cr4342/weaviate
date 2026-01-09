@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestConfig_Authentication(t *testing.T) {
@@ -70,4 +71,28 @@ func TestConfig_Authentication(t *testing.T) {
 
 		assert.Nil(t, err, "should not error")
 	})
+}
+
+func TestDbUserAuth(t *testing.T) {
+	tests := []struct {
+		name          string
+		staticEnabled bool
+		dbEnabled     bool
+		expected      bool
+	}{
+		{"none enabled", false, false, false},
+		{"both enabled", true, true, true},
+		{"only static", true, false, true},
+		{"only db", false, true, true},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			auth := Authentication{
+				APIKey: StaticAPIKey{Enabled: test.staticEnabled}, DBUsers: DbUsers{Enabled: test.dbEnabled},
+			}
+
+			require.Equal(t, auth.AnyApiKeyAvailable(), test.expected)
+		})
+	}
 }

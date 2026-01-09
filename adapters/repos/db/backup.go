@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -13,10 +13,17 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
+	"github.com/weaviate/weaviate/entities/models"
+	"github.com/weaviate/weaviate/usecases/sharding"
+
+	"github.com/weaviate/weaviate/entities/diskio"
 	enterrors "github.com/weaviate/weaviate/entities/errors"
 
 	"github.com/pkg/errors"
@@ -66,12 +73,23 @@ func (db *DB) BackupDescriptors(ctx context.Context, bakid string, classes []str
 	f := func() {
 		for _, c := range classes {
 			desc := backup.ClassDescriptor{Name: c}
-			idx := db.GetIndex(schema.ClassName(c))
-			if idx == nil {
-				desc.Error = fmt.Errorf("class %v doesn't exist any more", c)
-			} else if err := idx.descriptor(ctx, bakid, &desc); err != nil {
-				desc.Error = fmt.Errorf("backup class %v descriptor: %w", c, err)
-			}
+			func() {
+				idx := db.GetIndex(schema.ClassName(c))
+				if idx == nil {
+					desc.Error = fmt.Errorf("class %v doesn't exist any more", c)
+					return
+				}
+				idx.closeLock.RLock()
+				defer idx.closeLock.RUnlock()
+				if idx.closed {
+					desc.Error = fmt.Errorf("index for class %v is closed", c)
+					return
+				}
+				if err := idx.descriptor(ctx, bakid, &desc); err != nil {
+					desc.Error = fmt.Errorf("backup class %v descriptor: %w", c, err)
+				}
+			}()
+
 			ds <- desc
 			if desc.Error != nil {
 				break
@@ -92,13 +110,21 @@ func (db *DB) ShardsBackup(
 		return cd, fmt.Errorf("no index for class %q", class)
 	}
 
+	idx.closeLock.RLock()
+	defer idx.closeLock.RUnlock()
+	if idx.closed {
+		return cd, fmt.Errorf("index for class %q is closed", class)
+	}
+
 	if err := idx.initBackup(bakID); err != nil {
 		return cd, fmt.Errorf("init backup state for class %q: %w", class, err)
 	}
 
 	defer func() {
 		if err != nil {
-			enterrors.GoWrapper(func() { idx.ReleaseBackup(ctx, bakID) }, db.logger)
+			enterrors.GoWrapper(func() {
+				idx.ReleaseBackup(ctx, bakID) // closelock is still hold from above
+			}, db.logger)
 		}
 	}()
 
@@ -112,19 +138,24 @@ func (db *DB) ShardsBackup(
 	}
 
 	// prevent writing into the index during collection of metadata
-	idx.shardTransferMutex.Lock()
-	defer idx.shardTransferMutex.Unlock()
 	for shardName, shard := range sm {
-		if err := shard.HaltForTransfer(ctx); err != nil {
-			return cd, fmt.Errorf("class %q: shard %q: begin backup: %w", class, shardName, err)
-		}
+		if err := func() error {
+			if err := shard.HaltForTransfer(ctx, false, 0); err != nil {
+				return fmt.Errorf("class %q: shard %q: begin backup: %w", class, shardName, err)
+			}
+			idx.backupLock.Lock(shardName)
+			defer idx.backupLock.Unlock(shardName)
 
-		sd := backup.ShardDescriptor{Name: shardName}
-		if err := shard.ListBackupFiles(ctx, &sd); err != nil {
-			return cd, fmt.Errorf("class %q: shard %q: list backup files: %w", class, shardName, err)
-		}
+			sd := backup.ShardDescriptor{Name: shardName}
+			if err := shard.ListBackupFiles(ctx, &sd); err != nil {
+				return fmt.Errorf("class %q: shard %q: list backup files: %w", class, shardName, err)
+			}
 
-		cd.Shards = append(cd.Shards, &sd)
+			cd.Shards = append(cd.Shards, &sd)
+			return nil
+		}(); err != nil {
+			return cd, err
+		}
 	}
 
 	return cd, nil
@@ -150,7 +181,19 @@ func (db *DB) ReleaseBackup(ctx context.Context, bakID, class string) (err error
 
 	idx := db.GetIndex(schema.ClassName(class))
 	if idx != nil {
+		idx.closeLock.RLock()
+		defer idx.closeLock.RUnlock()
 		return idx.ReleaseBackup(ctx, bakID)
+	} else {
+		// index has been deleted in the meantime. Cleanup files that were kept to complete backup
+		path := filepath.Join(db.config.RootPath, backup.DeleteMarkerAdd(indexID(schema.ClassName(class))))
+		exists, err := diskio.DirExists(path)
+		if err != nil {
+			return err
+		}
+		if exists {
+			return os.RemoveAll(path)
+		}
 	}
 	return nil
 }
@@ -159,34 +202,43 @@ func (db *DB) ClassExists(name string) bool {
 	return db.IndexExists(schema.ClassName(name))
 }
 
-// Returns the list of nodes where shards of class are contained.
+// Shards returns the list of nodes where shards of class are contained.
 // If there are no shards for the class, returns an empty list
 // If there are shards for the class but no nodes are found, return an error
 func (db *DB) Shards(ctx context.Context, class string) ([]string, error) {
-	unique := make(map[string]struct{})
+	var nodes []string
+	var shardCount int
 
-	ss := db.schemaGetter.CopyShardingState(class)
-	if len(ss.Physical) == 0 {
-		return []string{}, nil
-	}
-
-	for _, shard := range ss.Physical {
-		for _, node := range shard.BelongsToNodes {
-			unique[node] = struct{}{}
+	err := db.schemaReader.Read(class, true, func(_ *models.Class, state *sharding.State) error {
+		if state == nil {
+			return fmt.Errorf("unable to retrieve sharding state for class %s", class)
 		}
+		shardCount = len(state.Physical)
+		if shardCount == 0 {
+			nodes = []string{}
+			return nil
+		}
+
+		unique := make(map[string]struct{})
+		for _, shard := range state.Physical {
+			for _, node := range shard.BelongsToNodes {
+				unique[node] = struct{}{}
+			}
+		}
+
+		nodes = make([]string, 0, len(unique))
+		for node := range unique {
+			nodes = append(nodes, node)
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("failed to read sharding state for class %s: %w", class, err)
 	}
 
-	var (
-		nodes   = make([]string, len(unique))
-		counter = 0
-	)
-
-	for node := range unique {
-		nodes[counter] = node
-		counter++
-	}
-	if len(nodes) == 0 {
-		return nil, fmt.Errorf("found %v shards, but has 0 nodes", len(ss.Physical))
+	if shardCount > 0 && len(nodes) == 0 {
+		return nil, fmt.Errorf("found %d shards but no nodes for class %s", shardCount, class)
 	}
 
 	return nodes, nil
@@ -210,18 +262,20 @@ func (i *Index) descriptor(ctx context.Context, backupID string, desc *backup.Cl
 	}
 	defer func() {
 		if err != nil {
+			// closelock is hold by the caller
 			enterrors.GoWrapper(func() { i.ReleaseBackup(ctx, backupID) }, i.logger)
 		}
 	}()
-	// prevent writing into the index during collection of metadata
-	i.shardTransferMutex.Lock()
-	defer i.shardTransferMutex.Unlock()
 
 	if err = i.ForEachShard(func(name string, s ShardLike) error {
-		if err = s.HaltForTransfer(ctx); err != nil {
+		if err = s.HaltForTransfer(ctx, false, 0); err != nil {
 			return fmt.Errorf("pause compaction and flush: %w", err)
 		}
+		// prevent writing into the index during collection of metadata
+		i.backupLock.Lock(name)
+		defer i.backupLock.Unlock(name)
 		var sd backup.ShardDescriptor
+
 		if err := s.ListBackupFiles(ctx, &sd); err != nil {
 			return fmt.Errorf("list shard %v files: %w", s.Name(), err)
 		}
@@ -238,6 +292,14 @@ func (i *Index) descriptor(ctx context.Context, backupID string, desc *backup.Cl
 	if desc.Schema, err = i.marshalSchema(); err != nil {
 		return fmt.Errorf("marshal schema %w", err)
 	}
+	if desc.Aliases, err = i.marshalAliases(); err != nil {
+		return fmt.Errorf("marshal aliases %w", err)
+	}
+	// this has to be set true, even if aliases list is empty.
+	// because eventhen JSON key `aliases` will be present in
+	// newer backups. To avoid failing to backup old backups that doesn't
+	// understand `aliases` key in the ClassDescriptor.
+	desc.AliasesIncluded = true
 	return ctx.Err()
 }
 
@@ -289,12 +351,24 @@ func (i *Index) resumeMaintenanceCycles(ctx context.Context) (lastErr error) {
 }
 
 func (i *Index) marshalShardingState() ([]byte, error) {
-	b, err := i.getSchema.CopyShardingState(i.Config.ClassName.String()).JSON()
+	var jsonBytes []byte
+	err := i.schemaReader.Read(i.Config.ClassName.String(), true, func(_ *models.Class, state *sharding.State) error {
+		if state == nil {
+			return fmt.Errorf("unable to retrieve sharding state for class %s", i.Config.ClassName.String())
+		}
+		bytes, jsonErr := state.JSON()
+		if jsonErr != nil {
+			return jsonErr
+		}
+
+		jsonBytes = bytes
+		return nil
+	})
 	if err != nil {
 		return nil, errors.Wrap(err, "marshal sharding state")
 	}
 
-	return b, nil
+	return jsonBytes, nil
 }
 
 func (i *Index) marshalSchema() ([]byte, error) {
@@ -306,10 +380,14 @@ func (i *Index) marshalSchema() ([]byte, error) {
 	return b, err
 }
 
-const (
-	mutexRetryDuration  = time.Millisecond * 500
-	mutexNotifyDuration = 20 * time.Second
-)
+func (i *Index) marshalAliases() ([]byte, error) {
+	aliases := i.getSchema.GetAliasesForClass(i.Config.ClassName.String())
+	b, err := json.Marshal(aliases)
+	if err != nil {
+		return nil, errors.Wrap(err, "marshal aliases failed to get aliases for collection")
+	}
+	return b, err
+}
 
 // shardTransfer is an adapter built around rwmutex that facilitates cooperative blocking between write and read locks
 type shardTransfer struct {

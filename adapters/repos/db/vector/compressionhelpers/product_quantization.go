@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -178,6 +178,23 @@ type PQData struct {
 	TrainingLimit       int
 }
 
+type PQStats struct {
+	Ks int `json:"centroids"`
+	M  int `json:"segments"`
+}
+
+func (p PQStats) CompressionType() string {
+	return "pq"
+}
+
+func (p PQStats) CompressionRatio(dimensions int) float64 {
+	// PQ compression: original size = dimensions * 4 bytes (float32)
+	// compressed size = segments * 1 byte (one code per segment)
+	originalSize := dimensions * 4
+	compressedSize := p.M // segments
+	return float64(originalSize) / float64(compressedSize)
+}
+
 type PQEncoder interface {
 	Encode(x []float32) byte
 	Centroid(b byte) []float32
@@ -300,11 +317,14 @@ func (pq *ProductQuantizer) DistanceBetweenCompressedVectors(x, y []byte) (float
 	}
 
 	dist := float32(0)
+	stride := pq.ks * pq.ks
+	globalDistances := pq.globalDistances
 
 	for i := 0; i < pq.m; i++ {
-		cX := ExtractCode8(x, i)
-		cY := ExtractCode8(y, i)
-		dist += pq.globalDistances[i*pq.ks*pq.ks+int(cX)*pq.ks+int(cY)]
+		segmentBase := i * stride
+		cX := int(x[i])
+		cY := int(y[i])
+		dist += globalDistances[segmentBase+cX*pq.ks+cY]
 	}
 
 	return pq.distance.Wrap(dist), nil
@@ -386,7 +406,7 @@ func (pq *ProductQuantizer) Fit(data [][]float32) error {
 				return
 			}
 			mutex.Unlock()
-			pq.kms[i] = NewKMeans(
+			pq.kms[i] = NewKMeansEncoder(
 				pq.ks,
 				pq.ds,
 				int(i),
@@ -428,4 +448,11 @@ func (pq *ProductQuantizer) CenterAt(vec []float32) *DistanceLookUpTable {
 
 func (pq *ProductQuantizer) Distance(encoded []byte, lut *DistanceLookUpTable) float32 {
 	return lut.LookUp(encoded, pq)
+}
+
+func (pq *ProductQuantizer) Stats() CompressionStats {
+	return PQStats{
+		Ks: pq.ks,
+		M:  pq.m,
+	}
 }

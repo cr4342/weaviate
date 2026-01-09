@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -24,6 +24,7 @@ import (
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
+	"github.com/weaviate/weaviate/adapters/repos/db/lsmkv"
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/common"
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/compressionhelpers"
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/hnsw/distancer"
@@ -31,6 +32,7 @@ import (
 	"github.com/weaviate/weaviate/entities/cyclemanager"
 	"github.com/weaviate/weaviate/entities/storobj"
 	ent "github.com/weaviate/weaviate/entities/vectorindex/hnsw"
+	"github.com/weaviate/weaviate/usecases/memwatch"
 )
 
 func Test_NoRaceCompressionRecall(t *testing.T) {
@@ -69,6 +71,7 @@ func Test_NoRaceCompressionRecall(t *testing.T) {
 				}
 				rescored := false
 				index, _ := New(Config{
+					AllocChecker:          memwatch.NewDummyMonitor(),
 					RootPath:              path,
 					ID:                    "recallbenchmark",
 					MakeCommitLoggerThunk: MakeNoopCommitLogger,
@@ -86,6 +89,7 @@ func Test_NoRaceCompressionRecall(t *testing.T) {
 						rescored = true
 						return container.Slice, nil
 					},
+					MakeBucketOptions: lsmkv.MakeNoopBucketOptions,
 				}, uc, cyclemanager.NewCallbackGroupNoop(), testinghelpers.NewDummyStore(t))
 				init := time.Now()
 				compressionhelpers.Concurrently(logger, uint64(vectors_size), func(id uint64) {
@@ -110,7 +114,7 @@ func Test_NoRaceCompressionRecall(t *testing.T) {
 				}
 				truths := make([][]uint64, queries_size)
 				compressionhelpers.Concurrently(logger, uint64(len(queries)), func(i uint64) {
-					truths[i], _ = testinghelpers.BruteForce(logger, vectors, queries[i], k, distanceWrapper(distancer))
+					truths[i], _ = testinghelpers.BruteForce(logger, vectors, queries[i], k, testinghelpers.DistanceWrapper(distancer))
 				})
 				index.UpdateUserConfig(uc, func() {
 					fmt.Printf("Time to compress: %s\n", time.Since(before))
@@ -149,13 +153,6 @@ func Test_NoRaceCompressionRecall(t *testing.T) {
 				wg.Wait()
 			})
 		}
-	}
-}
-
-func distanceWrapper(provider distancer.Provider) func(x, y []float32) float32 {
-	return func(x, y []float32) float32 {
-		dist, _ := provider.SingleDist(x, y)
-		return dist
 	}
 }
 

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -19,25 +19,26 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+
 	"github.com/weaviate/weaviate/adapters/handlers/rest/operations/authz"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/usecases/auth/authorization"
 	"github.com/weaviate/weaviate/usecases/auth/authorization/conv"
-	"github.com/weaviate/weaviate/usecases/auth/authorization/mocks"
 )
 
 func TestRemovePermissionsSuccessUpdate(t *testing.T) {
-	authorizer := mocks.NewAuthorizer(t)
-	controller := mocks.NewController(t)
+	authorizer := authorization.NewMockAuthorizer(t)
+	controller := NewMockControllerAndGetUsers(t)
 	logger, _ := test.NewNullLogger()
 
 	principal := &models.Principal{Username: "user1"}
 	params := authz.RemovePermissionsParams{
-		ID: "test",
+		ID:          "test",
+		HTTPRequest: req,
 		Body: authz.RemovePermissionsBody{
 			Permissions: []*models.Permission{
 				{
-					Action: String("manage_roles"),
+					Action: String("create_roles"),
 					Roles:  &models.PermissionRoles{},
 				},
 			},
@@ -46,7 +47,7 @@ func TestRemovePermissionsSuccessUpdate(t *testing.T) {
 	policies, err := conv.PermissionToPolicies(params.Body.Permissions...)
 	require.Nil(t, err)
 
-	authorizer.On("Authorize", principal, authorization.UPDATE, authorization.Roles(params.ID)[0]).Return(nil)
+	authorizer.On("Authorize", mock.Anything, principal, authorization.VerbWithScope(authorization.UPDATE, authorization.ROLE_SCOPE_ALL), authorization.Roles(params.ID)[0]).Return(nil)
 	controller.On("GetRoles", params.ID).Return(map[string][]authorization.Policy{params.ID: {
 		{Resource: "whatever", Verb: authorization.READ, Domain: "whatever"},
 		{Resource: "whatever", Verb: authorization.READ, Domain: "whatever"},
@@ -76,7 +77,8 @@ func TestRemovePermissionsBadRequest(t *testing.T) {
 		{
 			name: "role has to have at least 1 permission",
 			params: authz.RemovePermissionsParams{
-				ID: "someRole",
+				ID:          "someRole",
+				HTTPRequest: req,
 				Body: authz.RemovePermissionsBody{
 					Permissions: []*models.Permission{},
 				},
@@ -91,7 +93,7 @@ func TestRemovePermissionsBadRequest(t *testing.T) {
 		// 			Name: String("someName"),
 		// 			Permissions: []*models.Permission{
 		// 				{
-		// 					Action: String("manage_roles"),
+		// 					Action: String("create_roles"),
 		// 				},
 		// 			},
 		// 		},
@@ -102,23 +104,24 @@ func TestRemovePermissionsBadRequest(t *testing.T) {
 		{
 			name: "update builtin role",
 			params: authz.RemovePermissionsParams{
-				ID: authorization.BuiltInRoles[0],
+				ID:          authorization.BuiltInRoles[0],
+				HTTPRequest: req,
 				Body: authz.RemovePermissionsBody{
 					Permissions: []*models.Permission{
 						{
-							Action: String("manage_roles"),
+							Action: String("create_roles"),
 						},
 					},
 				},
 			},
 			principal:     &models.Principal{Username: "user1"},
-			expectedError: "you can not update builtin role",
+			expectedError: "you cannot update built-in role",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			controller := mocks.NewController(t)
+			controller := NewMockControllerAndGetUsers(t)
 			logger, _ := test.NewNullLogger()
 
 			h := &authZHandlers{
@@ -149,11 +152,12 @@ func TestRemovePermissionsForbidden(t *testing.T) {
 		{
 			name: "remove permissions",
 			params: authz.RemovePermissionsParams{
-				ID: "someRole",
+				ID:          "someRole",
+				HTTPRequest: req,
 				Body: authz.RemovePermissionsBody{
 					Permissions: []*models.Permission{
 						{
-							Action: String("manage_roles"),
+							Action: String("read_roles"),
 							Roles:  &models.PermissionRoles{},
 						},
 					},
@@ -167,11 +171,15 @@ func TestRemovePermissionsForbidden(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			authorizer := mocks.NewAuthorizer(t)
-			controller := mocks.NewController(t)
+			authorizer := authorization.NewMockAuthorizer(t)
+			controller := NewMockControllerAndGetUsers(t)
 			logger, _ := test.NewNullLogger()
 
-			authorizer.On("Authorize", tt.principal, authorization.UPDATE, authorization.Roles(tt.params.ID)[0]).Return(tt.authorizeErr)
+			authorizer.On("Authorize", mock.Anything, tt.principal, authorization.VerbWithScope(authorization.UPDATE, authorization.ROLE_SCOPE_ALL), authorization.Roles(tt.params.ID)[0]).Return(tt.authorizeErr)
+			if tt.authorizeErr != nil {
+				// 2nd Call if update failed
+				authorizer.On("Authorize", mock.Anything, tt.principal, authorization.VerbWithScope(authorization.UPDATE, authorization.ROLE_SCOPE_MATCH), authorization.Roles(tt.params.ID)[0]).Return(tt.authorizeErr)
+			}
 
 			h := &authZHandlers{
 				authorizer: authorizer,
@@ -201,12 +209,15 @@ func TestRemovePermissionsRoleNotFound(t *testing.T) {
 		{
 			name: "role not found",
 			params: authz.RemovePermissionsParams{
-				ID: "some role",
+				ID:          "some role",
+				HTTPRequest: req,
 				Body: authz.RemovePermissionsBody{
 					Permissions: []*models.Permission{
 						{
-							Action:      String(authorization.CreateCollections),
-							Collections: &models.PermissionCollections{},
+							Action: String(authorization.CreateCollections),
+							Collections: &models.PermissionCollections{
+								Collection: String("*"),
+							},
 						},
 					},
 				},
@@ -218,11 +229,11 @@ func TestRemovePermissionsRoleNotFound(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			authorizer := mocks.NewAuthorizer(t)
-			controller := mocks.NewController(t)
+			authorizer := authorization.NewMockAuthorizer(t)
+			controller := NewMockControllerAndGetUsers(t)
 			logger, _ := test.NewNullLogger()
 
-			authorizer.On("Authorize", tt.principal, authorization.UPDATE, authorization.Roles(tt.params.ID)[0]).Return(nil)
+			authorizer.On("Authorize", mock.Anything, tt.principal, authorization.VerbWithScope(authorization.UPDATE, authorization.ROLE_SCOPE_ALL), authorization.Roles(tt.params.ID)[0]).Return(nil)
 			controller.On("GetRoles", tt.params.ID).Return(map[string][]authorization.Policy{}, nil)
 
 			h := &authZHandlers{
@@ -250,11 +261,12 @@ func TestRemovePermissionsInternalServerError(t *testing.T) {
 		{
 			name: "update some role",
 			params: authz.RemovePermissionsParams{
-				ID: "someRole",
+				ID:          "someRole",
+				HTTPRequest: req,
 				Body: authz.RemovePermissionsBody{
 					Permissions: []*models.Permission{
 						{
-							Action: String("manage_roles"),
+							Action: String("update_roles"),
 							Roles:  &models.PermissionRoles{},
 						},
 					},
@@ -268,11 +280,11 @@ func TestRemovePermissionsInternalServerError(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			authorizer := mocks.NewAuthorizer(t)
-			controller := mocks.NewController(t)
+			authorizer := authorization.NewMockAuthorizer(t)
+			controller := NewMockControllerAndGetUsers(t)
 			logger, _ := test.NewNullLogger()
 
-			authorizer.On("Authorize", tt.principal, authorization.UPDATE, authorization.Roles(tt.params.ID)[0]).Return(nil)
+			authorizer.On("Authorize", mock.Anything, tt.principal, authorization.VerbWithScope(authorization.UPDATE, authorization.ROLE_SCOPE_ALL), authorization.Roles(tt.params.ID)[0]).Return(nil)
 			controller.On("GetRoles", tt.params.ID).Return(map[string][]authorization.Policy{tt.params.ID: {
 				{Resource: "whatever", Verb: authorization.READ, Domain: "whatever"},
 				{Resource: "whatever", Verb: authorization.READ, Domain: "whatever"},

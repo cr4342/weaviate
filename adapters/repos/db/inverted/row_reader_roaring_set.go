@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -19,6 +19,7 @@ import (
 	"github.com/weaviate/sroar"
 	"github.com/weaviate/weaviate/adapters/repos/db/lsmkv"
 	"github.com/weaviate/weaviate/adapters/repos/db/roaringset"
+	"github.com/weaviate/weaviate/entities/concurrency"
 	"github.com/weaviate/weaviate/entities/filters"
 )
 
@@ -28,7 +29,7 @@ type RowReaderRoaringSet struct {
 	value         []byte
 	operator      filters.Operator
 	newCursor     func() lsmkv.CursorRoaringSet
-	getter        func(key []byte) (*sroar.Bitmap, error)
+	getter        func(key []byte) (*sroar.Bitmap, func(), error)
 	bitmapFactory *roaringset.BitmapFactory
 }
 
@@ -66,7 +67,7 @@ func NewRowReaderRoaringSet(bucket *lsmkv.Bucket, value []byte, operator filters
 // The boolean return argument is a way to stop iteration (e.g. when a limit is
 // reached) without producing an error. In normal operation always return true,
 // if false is returned once, the loop is broken.
-type ReadFn func(k []byte, v *sroar.Bitmap) (bool, error)
+type ReadFn func(k []byte, v *sroar.Bitmap, release func()) (bool, error)
 
 // Read a row using the specified ReadFn. If RowReader was created with
 // keysOnly==true, the values argument in the readFn will always be nil on all
@@ -97,26 +98,27 @@ func (rr *RowReaderRoaringSet) Read(ctx context.Context, readFn ReadFn) error {
 func (rr *RowReaderRoaringSet) equal(ctx context.Context,
 	readFn ReadFn,
 ) error {
-	v, err := rr.equalHelper(ctx)
+	v, eqRelease, err := rr.equalHelper(ctx)
 	if err != nil {
 		return err
 	}
 
-	_, err = readFn(rr.value, v)
+	_, err = readFn(rr.value, v, eqRelease)
 	return err
 }
 
 func (rr *RowReaderRoaringSet) notEqual(ctx context.Context,
 	readFn ReadFn,
 ) error {
-	v, err := rr.equalHelper(ctx)
+	v, eqRelease, err := rr.equalHelper(ctx)
 	if err != nil {
 		return err
 	}
+	defer eqRelease()
 
-	inverted := rr.bitmapFactory.GetBitmap()
-	inverted.AndNot(v)
-	_, err = readFn(rr.value, inverted)
+	inverted, release := rr.bitmapFactory.GetBitmap()
+	inverted.AndNotConc(v, concurrency.SROAR_MERGE)
+	_, err = readFn(rr.value, inverted, release)
 	return err
 }
 
@@ -137,7 +139,7 @@ func (rr *RowReaderRoaringSet) greaterThan(ctx context.Context,
 			continue
 		}
 
-		if continueReading, err := readFn(k, v); err != nil {
+		if continueReading, err := readFn(k, v, noopRelease); err != nil {
 			return err
 		} else if !continueReading {
 			break
@@ -165,7 +167,7 @@ func (rr *RowReaderRoaringSet) lessThan(ctx context.Context,
 			continue
 		}
 
-		if continueReading, err := readFn(k, v); err != nil {
+		if continueReading, err := readFn(k, v, noopRelease); err != nil {
 			return err
 		} else if !continueReading {
 			break
@@ -220,7 +222,7 @@ func (rr *RowReaderRoaringSet) like(ctx context.Context,
 			continue
 		}
 
-		if continueReading, err := readFn(k, v); err != nil {
+		if continueReading, err := readFn(k, v, noopRelease); err != nil {
 			return err
 		} else if !continueReading {
 			break
@@ -231,9 +233,9 @@ func (rr *RowReaderRoaringSet) like(ctx context.Context,
 }
 
 // equalHelper exists, because the Equal and NotEqual operators share this functionality
-func (rr *RowReaderRoaringSet) equalHelper(ctx context.Context) (*sroar.Bitmap, error) {
+func (rr *RowReaderRoaringSet) equalHelper(ctx context.Context) (*sroar.Bitmap, func(), error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, noopRelease, err
 	}
 
 	return rr.getter(rr.value)

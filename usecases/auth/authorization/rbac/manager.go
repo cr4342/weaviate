@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -12,55 +12,132 @@
 package rbac
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 
-	"github.com/weaviate/weaviate/usecases/auth/authorization/rbac/rbacconf"
+	"github.com/weaviate/weaviate/usecases/auth/authentication"
 
 	"github.com/casbin/casbin/v2"
 	"github.com/sirupsen/logrus"
+
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/usecases/auth/authorization"
 	"github.com/weaviate/weaviate/usecases/auth/authorization/conv"
-	"github.com/weaviate/weaviate/usecases/auth/authorization/errors"
+	"github.com/weaviate/weaviate/usecases/auth/authorization/rbac/rbacconf"
+	"github.com/weaviate/weaviate/usecases/config"
 )
 
-type manager struct {
-	casbin *casbin.SyncedCachedEnforcer
-	logger logrus.FieldLogger
+const (
+	SnapshotVersionV0 = iota
+	SnapshotVersionLatest
+)
+
+type Manager struct {
+	casbin     *casbin.SyncedCachedEnforcer
+	logger     logrus.FieldLogger
+	authNconf  config.Authentication
+	rbacConf   rbacconf.Config
+	backupLock sync.RWMutex
 }
 
-func New(rbacStoragePath string, rbac rbacconf.Config, logger logrus.FieldLogger) (*manager, error) {
-	casbin, err := Init(rbac, rbacStoragePath)
+func New(rbacStoragePath string, rbacConf rbacconf.Config, authNconf config.Authentication, logger logrus.FieldLogger) (*Manager, error) {
+	csbin, err := Init(rbacConf, rbacStoragePath, authNconf)
 	if err != nil {
 		return nil, err
 	}
 
-	return &manager{casbin, logger}, nil
+	return &Manager{csbin, logger, authNconf, rbacConf, sync.RWMutex{}}, nil
 }
 
-func (m *manager) UpsertRolesPermissions(roles map[string][]authorization.Policy) error {
+// there is no different between UpdateRolesPermissions and CreateRolesPermissions, purely to satisfy an interface
+func (m *Manager) UpdateRolesPermissions(roles map[string][]authorization.Policy) error {
+	m.backupLock.RLock()
+	defer m.backupLock.RUnlock()
+
+	return m.upsertRolesPermissions(roles)
+}
+
+func (m *Manager) CreateRolesPermissions(roles map[string][]authorization.Policy) error {
+	m.backupLock.RLock()
+	defer m.backupLock.RUnlock()
+
+	return m.upsertRolesPermissions(roles)
+}
+
+func (m *Manager) GetUsersOrGroupsWithRoles(isGroup bool, authType authentication.AuthType) ([]string, error) {
+	roles, err := m.casbin.GetAllSubjects()
+	if err != nil {
+		return nil, err
+	}
+	usersOrGroups := map[string]struct{}{}
+	for _, role := range roles {
+		users, err := m.casbin.GetUsersForRole(role)
+		if err != nil {
+			return nil, err
+		}
+		for _, userOrGroup := range users {
+			name, _, err := conv.GetUserAndPrefix(userOrGroup)
+			if err != nil {
+				return nil, fmt.Errorf("GetUserAndPrefix: %w", err)
+			}
+			if isGroup {
+				// groups are only supported for OIDC
+				if authType == authentication.AuthTypeOIDC && strings.HasPrefix(userOrGroup, conv.OIDC_GROUP_NAME_PREFIX) {
+					usersOrGroups[name] = struct{}{}
+				}
+			} else {
+				// groups are only supported for OIDC
+				if authType == authentication.AuthTypeOIDC && strings.HasPrefix(userOrGroup, string(authentication.AuthTypeOIDC)) {
+					usersOrGroups[name] = struct{}{}
+				}
+
+				if authType == authentication.AuthTypeDb && strings.HasPrefix(userOrGroup, string(authentication.AuthTypeDb)) {
+					usersOrGroups[name] = struct{}{}
+				}
+
+			}
+		}
+	}
+
+	usersOrGroupsList := make([]string, 0, len(usersOrGroups))
+	for user := range usersOrGroups {
+		usersOrGroupsList = append(usersOrGroupsList, user)
+	}
+
+	return usersOrGroupsList, nil
+}
+
+func (m *Manager) upsertRolesPermissions(roles map[string][]authorization.Policy) error {
 	for roleName, policies := range roles {
 		// assign role to internal user to make sure to catch empty roles
 		// e.g. : g, user:wv_internal_empty, role:roleName
-		if _, err := m.casbin.AddRoleForUser(conv.PrefixUserName(conv.InternalPlaceHolder), conv.PrefixRoleName(roleName)); err != nil {
-			return err
+		if _, err := m.casbin.AddRoleForUser(conv.UserNameWithTypeFromId(conv.InternalPlaceHolder, authentication.AuthTypeDb), conv.PrefixRoleName(roleName)); err != nil {
+			return fmt.Errorf("AddRoleForUser: %w", err)
 		}
 		for _, policy := range policies {
 			if _, err := m.casbin.AddNamedPolicy("p", conv.PrefixRoleName(roleName), policy.Resource, policy.Verb, policy.Domain); err != nil {
-				return err
+				return fmt.Errorf("AddNamedPolicy: %w", err)
 			}
 		}
 	}
 	if err := m.casbin.SavePolicy(); err != nil {
-		return err
+		return fmt.Errorf("SavePolicy: %w", err)
 	}
-
-	return m.casbin.InvalidateCache()
+	if err := m.casbin.InvalidateCache(); err != nil {
+		return fmt.Errorf("InvalidateCache: %w", err)
+	}
+	return nil
 }
 
-func (m *manager) GetRoles(names ...string) (map[string][]authorization.Policy, error) {
+func (m *Manager) GetRoles(names ...string) (map[string][]authorization.Policy, error) {
+	m.backupLock.RLock()
+	defer m.backupLock.RUnlock()
+
 	var (
 		casbinStoragePolicies    [][][]string
 		casbinStoragePoliciesMap = make(map[string]struct{})
@@ -70,7 +147,7 @@ func (m *manager) GetRoles(names ...string) (map[string][]authorization.Policy, 
 		// get all roles
 		polices, err := m.casbin.GetNamedPolicy("p")
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("GetNamedPolicy: %w", err)
 		}
 		casbinStoragePolicies = append(casbinStoragePolicies, polices)
 
@@ -81,14 +158,14 @@ func (m *manager) GetRoles(names ...string) (map[string][]authorization.Policy, 
 
 		polices, err = m.casbin.GetNamedGroupingPolicy("g")
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("GetNamedGroupingPolicy: %w", err)
 		}
 		casbinStoragePolicies = collectStaleRoles(polices, casbinStoragePoliciesMap, casbinStoragePolicies)
 	} else {
 		for _, name := range names {
 			polices, err := m.casbin.GetFilteredNamedPolicy("p", 0, conv.PrefixRoleName(name))
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("GetFilteredNamedPolicy: %w", err)
 			}
 			casbinStoragePolicies = append(casbinStoragePolicies, polices)
 
@@ -99,158 +176,285 @@ func (m *manager) GetRoles(names ...string) (map[string][]authorization.Policy, 
 
 			polices, err = m.casbin.GetFilteredNamedGroupingPolicy("g", 1, conv.PrefixRoleName(name))
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("GetFilteredNamedGroupingPolicy: %w", err)
 			}
 			casbinStoragePolicies = collectStaleRoles(polices, casbinStoragePoliciesMap, casbinStoragePolicies)
 		}
 	}
-
-	return conv.CasbinPolicies(casbinStoragePolicies...)
+	policies, err := conv.CasbinPolicies(casbinStoragePolicies...)
+	if err != nil {
+		return nil, fmt.Errorf("CasbinPolicies: %w", err)
+	}
+	return policies, nil
 }
 
-func (m *manager) RemovePermissions(roleName string, permissions []*authorization.Policy) error {
+func (m *Manager) RemovePermissions(roleName string, permissions []*authorization.Policy) error {
+	m.backupLock.RLock()
+	defer m.backupLock.RUnlock()
+
 	for _, permission := range permissions {
 		ok, err := m.casbin.RemoveNamedPolicy("p", conv.PrefixRoleName(roleName), permission.Resource, permission.Verb, permission.Domain)
 		if err != nil {
-			return err
+			return fmt.Errorf("RemoveNamedPolicy: %w", err)
 		}
 		if !ok {
 			return nil // deletes are idempotent
 		}
 	}
 	if err := m.casbin.SavePolicy(); err != nil {
-		return err
+		return fmt.Errorf("SavePolicy: %w", err)
 	}
-	return m.casbin.InvalidateCache()
+	if err := m.casbin.InvalidateCache(); err != nil {
+		return fmt.Errorf("InvalidateCache: %w", err)
+	}
+	return nil
 }
 
-func (m *manager) HasPermission(roleName string, permission *authorization.Policy) (bool, error) {
-	return m.casbin.HasNamedPolicy("p", conv.PrefixRoleName(roleName), permission.Resource, permission.Verb, permission.Domain)
+func (m *Manager) HasPermission(roleName string, permission *authorization.Policy) (bool, error) {
+	m.backupLock.RLock()
+	defer m.backupLock.RUnlock()
+
+	policy, err := m.casbin.HasNamedPolicy("p", conv.PrefixRoleName(roleName), permission.Resource, permission.Verb, permission.Domain)
+	if err != nil {
+		return false, fmt.Errorf("HasNamedPolicy: %w", err)
+	}
+	return policy, nil
 }
 
-func (m *manager) DeleteRoles(roles ...string) error {
+func (m *Manager) DeleteRoles(roles ...string) error {
+	m.backupLock.RLock()
+	defer m.backupLock.RUnlock()
+
 	for _, roleName := range roles {
 		// remove role
 		roleRemoved, err := m.casbin.RemoveFilteredNamedPolicy("p", 0, conv.PrefixRoleName(roleName))
 		if err != nil {
-			return err
+			return fmt.Errorf("RemoveFilteredNamedPolicy: %w", err)
 		}
 		// remove role assignment
 		roleAssignmentsRemoved, err := m.casbin.RemoveFilteredGroupingPolicy(1, conv.PrefixRoleName(roleName))
 		if err != nil {
-			return err
+			return fmt.Errorf("RemoveFilteredGroupingPolicy: %w", err)
 		}
 
 		if !roleRemoved && !roleAssignmentsRemoved {
 			return nil // deletes are idempotent
 		}
 	}
-
 	if err := m.casbin.SavePolicy(); err != nil {
-		return err
+		return fmt.Errorf("SavePolicy: %w", err)
 	}
-
-	return m.casbin.InvalidateCache()
+	if err := m.casbin.InvalidateCache(); err != nil {
+		return fmt.Errorf("InvalidateCache: %w", err)
+	}
+	return nil
 }
 
-func (m *manager) AddRolesForUser(user string, roles []string) error {
+// AddRolesFroUser NOTE: user has to be prefixed by user:, group:, key: etc.
+// see func PrefixUserName(user) it will prefix username and nop-op if already prefixed
+func (m *Manager) AddRolesForUser(user string, roles []string) error {
+	m.backupLock.RLock()
+	defer m.backupLock.RUnlock()
+
+	if !conv.NameHasPrefix(user) {
+		return errors.New("user does not contain a prefix")
+	}
+
 	for _, role := range roles {
-		if _, err := m.casbin.AddRoleForUser(conv.PrefixUserName(user), conv.PrefixRoleName(role)); err != nil {
-			return err
+		if _, err := m.casbin.AddRoleForUser(user, conv.PrefixRoleName(role)); err != nil {
+			return fmt.Errorf("AddRoleForUser: %w", err)
 		}
 	}
-
 	if err := m.casbin.SavePolicy(); err != nil {
-		return err
+		return fmt.Errorf("SavePolicy: %w", err)
 	}
-
-	return m.casbin.InvalidateCache()
+	if err := m.casbin.InvalidateCache(); err != nil {
+		return fmt.Errorf("InvalidateCache: %w", err)
+	}
+	return nil
 }
 
-func (m *manager) GetRolesForUser(userName string) (map[string][]authorization.Policy, error) {
-	rolesNames, err := m.casbin.GetRolesForUser(conv.PrefixUserName(userName))
-	if err != nil {
-		return nil, err
+func (m *Manager) GetRolesForUserOrGroup(userName string, authType authentication.AuthType, isGroup bool) (map[string][]authorization.Policy, error) {
+	m.backupLock.RLock()
+	defer m.backupLock.RUnlock()
+
+	var rolesNames []string
+	var err error
+	if isGroup {
+		rolesNames, err = m.casbin.GetRolesForUser(conv.PrefixGroupName(userName))
+		if err != nil {
+			return nil, fmt.Errorf("GetRolesForUserOrGroup: %w", err)
+		}
+	} else {
+		rolesNames, err = m.casbin.GetRolesForUser(conv.UserNameWithTypeFromId(userName, authType))
+		if err != nil {
+			return nil, fmt.Errorf("GetRolesForUserOrGroup: %w", err)
+		}
 	}
 	if len(rolesNames) == 0 {
 		return map[string][]authorization.Policy{}, err
 	}
-
-	return m.GetRoles(rolesNames...)
+	roles, err := m.GetRoles(rolesNames...)
+	if err != nil {
+		return nil, fmt.Errorf("GetRoles: %w", err)
+	}
+	return roles, err
 }
 
-func (m *manager) GetUsersForRole(roleName string) ([]string, error) {
+func (m *Manager) GetUsersOrGroupForRole(roleName string, authType authentication.AuthType, isGroup bool) ([]string, error) {
+	m.backupLock.RLock()
+	defer m.backupLock.RUnlock()
+
 	pusers, err := m.casbin.GetUsersForRole(conv.PrefixRoleName(roleName))
+	if err != nil {
+		return nil, fmt.Errorf("GetUsersOrGroupForRole: %w", err)
+	}
+	users := make([]string, 0, len(pusers))
+	for idx := range pusers {
+		userOrGroup, prefix, err := conv.GetUserAndPrefix(pusers[idx])
+		if err != nil {
+			return nil, fmt.Errorf("GetUserAndPrefix: %w", err)
+		}
+		if userOrGroup == conv.InternalPlaceHolder {
+			continue
+		}
+		if isGroup {
+			if authType == authentication.AuthTypeOIDC && strings.HasPrefix(conv.OIDC_GROUP_NAME_PREFIX, prefix) {
+				users = append(users, userOrGroup)
+			}
+		} else {
+			if prefix == string(authType) {
+				users = append(users, userOrGroup)
+			}
+		}
+	}
+	return users, nil
+}
+
+func (m *Manager) RevokeRolesForUser(userName string, roles ...string) error {
+	m.backupLock.RLock()
+	defer m.backupLock.RUnlock()
+
+	if !conv.NameHasPrefix(userName) {
+		return errors.New("user does not contain a prefix")
+	}
+
+	for _, roleName := range roles {
+		if _, err := m.casbin.DeleteRoleForUser(userName, conv.PrefixRoleName(roleName)); err != nil {
+			return fmt.Errorf("DeleteRoleForUser: %w", err)
+		}
+	}
+	if err := m.casbin.SavePolicy(); err != nil {
+		return fmt.Errorf("SavePolicy: %w", err)
+	}
+	if err := m.casbin.InvalidateCache(); err != nil {
+		return fmt.Errorf("InvalidateCache: %w", err)
+	}
+	return nil
+}
+
+// Snapshot is the RBAC state to be used for RAFT snapshots
+type snapshot struct {
+	Policy         [][]string `json:"roles_policies"`
+	GroupingPolicy [][]string `json:"grouping_policies"`
+	Version        int        `json:"version"`
+}
+
+func (m *Manager) Snapshot() ([]byte, error) {
+	// snapshot isn't always initialized, e.g. when RBAC is disabled
+	if m == nil {
+		return []byte{}, nil
+	}
+	if m.casbin == nil {
+		return nil, nil
+	}
+
+	policy, err := m.casbin.GetPolicy()
+	if err != nil {
+		return nil, err
+	}
+	groupingPolicy, err := m.casbin.GetGroupingPolicy()
 	if err != nil {
 		return nil, err
 	}
 
-	users := make([]string, 0, len(pusers))
-	for idx := range pusers {
-		user := conv.TrimUserNamePrefix(pusers[idx])
-		if user == conv.InternalPlaceHolder {
-			continue
-		}
-		users = append(users, user)
+	// Use a buffer to stream the JSON encoding
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(snapshot{Policy: policy, GroupingPolicy: groupingPolicy, Version: SnapshotVersionLatest}); err != nil {
+		return nil, err
 	}
-	return users, err
+	return buf.Bytes(), nil
 }
 
-func (m *manager) RevokeRolesForUser(userName string, roles ...string) error {
-	for _, roleName := range roles {
-		if _, err := m.casbin.DeleteRoleForUser(conv.PrefixUserName(userName), conv.PrefixRoleName(roleName)); err != nil {
-			return err
-		}
+func (m *Manager) Restore(b []byte) error {
+	// don't overwrite with empty snapshot to avoid overwriting recovery from file
+	// with a non-existent RBAC snapshot when coming from old versions
+	if m == nil || len(b) == 0 {
+		return nil
 	}
-	if err := m.casbin.SavePolicy(); err != nil {
-		return err
-	}
-	return m.casbin.InvalidateCache()
-}
-
-// Authorize verify if the user has access to a resource to do specific action
-func (m *manager) Authorize(principal *models.Principal, verb string, resources ...string) error {
-	if m == nil {
-		return fmt.Errorf("rbac enforcer expected but not set up")
-	}
-	if principal == nil {
-		return errors.NewUnauthenticated()
+	if m.casbin == nil {
+		return nil
 	}
 
-	// TODO-RBAC: batch enforce
-	for _, resource := range resources {
-		allow, err := m.casbin.Enforce(conv.PrefixUserName(principal.Username), resource, verb)
-		if err != nil {
-			m.logger.WithFields(logrus.Fields{
-				"action":         "authorize",
-				"user":           principal.Username,
-				"component":      authorization.ComponentName,
-				"resource":       resource,
-				"request_action": verb,
-			}).WithError(err).Error("failed to enforce policy")
-			return err
+	snapshot := snapshot{}
+	if err := json.Unmarshal(b, &snapshot); err != nil {
+		return fmt.Errorf("restore snapshot: decode json: %w", err)
+	}
+
+	// we need to clear the policies before adding the new ones
+	m.casbin.ClearPolicy()
+
+	_, err := m.casbin.AddPolicies(snapshot.Policy)
+	if err != nil {
+		return fmt.Errorf("add policies: %w", err)
+	}
+
+	_, err = m.casbin.AddGroupingPolicies(snapshot.GroupingPolicy)
+	if err != nil {
+		return fmt.Errorf("add grouping policies: %w", err)
+	}
+
+	if snapshot.Version == SnapshotVersionV0 {
+		if err := upgradePoliciesFrom129(m.casbin, true); err != nil {
+			return fmt.Errorf("upgrade policies: %w", err)
 		}
 
-		perm, err := conv.PathToPermission(verb, resource)
-		if err != nil {
-			return err
+		if err := upgradeGroupingsFrom129(m.casbin, m.authNconf); err != nil {
+			return fmt.Errorf("upgrade groupings: %w", err)
 		}
+	}
 
-		m.logger.WithFields(logrus.Fields{
-			"action":         "authorize",
-			"component":      authorization.ComponentName,
-			"user":           principal.Username,
-			"resources":      prettyPermissionsResources(perm),
-			"request_action": prettyPermissionsActions(perm),
-			"results":        prettyStatus(allow),
-		}).Info()
+	// environment config needs to be applied again in case there were changes since the last snapshot
+	if err := applyPredefinedRoles(m.casbin, m.rbacConf, m.authNconf); err != nil {
+		return fmt.Errorf("apply env config: %w", err)
+	}
 
-		if !allow {
-			return errors.NewForbidden(principal, prettyPermissionsActions(perm), prettyPermissionsResources(perm))
-		}
+	// Load the policies to ensure they are in memory
+	if err := m.casbin.LoadPolicy(); err != nil {
+		return fmt.Errorf("load policies: %w", err)
 	}
 
 	return nil
+}
+
+// BatchEnforcers is not needed after some digging they just loop over requests,
+// w.r.t.
+// source code https://github.com/casbin/casbin/blob/master/enforcer.go#L872
+// issue https://github.com/casbin/casbin/issues/710
+func (m *Manager) checkPermissions(principal *models.Principal, resource, verb string) (bool, error) {
+	// first check group permissions
+	for _, group := range principal.Groups {
+		allowed, err := m.casbin.Enforce(conv.PrefixGroupName(group), resource, verb)
+		if err != nil {
+			return false, err
+		}
+		if allowed {
+			return true, nil
+		}
+	}
+
+	// If no group permissions, check user permissions
+	return m.casbin.Enforce(conv.UserNameWithTypeFromPrincipal(principal), resource, verb)
 }
 
 func prettyPermissionsActions(perm *models.Permission) string {
@@ -266,48 +470,109 @@ func prettyPermissionsResources(perm *models.Permission) string {
 		return ""
 	}
 
-	if perm.Backups != nil && perm.Backups.Collection != nil && *perm.Backups.Collection != "" {
-		res += fmt.Sprintf("Backups.Collection: %s,", *perm.Backups.Collection)
+	if perm.Backups != nil {
+		s := fmt.Sprintf("Domain: %s,", authorization.BackupsDomain)
+		if perm.Backups.Collection != nil && *perm.Backups.Collection != "" {
+			s += fmt.Sprintf("Collection: %s", *perm.Backups.Collection)
+		}
+		s = strings.TrimSuffix(s, ",")
+		res += fmt.Sprintf("[%s]", s)
 	}
 
 	if perm.Data != nil {
+		s := fmt.Sprintf("Domain: %s,", authorization.DataDomain)
 		if perm.Data.Collection != nil && *perm.Data.Collection != "" {
-			res += fmt.Sprintf(" Data.Collection: %s,", *perm.Data.Collection)
+			s += fmt.Sprintf(" Collection: %s,", *perm.Data.Collection)
 		}
 		if perm.Data.Tenant != nil && *perm.Data.Tenant != "" {
-			res += fmt.Sprintf(" Data.Tenant: %s,", *perm.Data.Tenant)
+			s += fmt.Sprintf(" Tenant: %s,", *perm.Data.Tenant)
 		}
 		if perm.Data.Object != nil && *perm.Data.Object != "" {
-			res += fmt.Sprintf(" Data.Object: %s,", *perm.Data.Object)
+			s += fmt.Sprintf(" Object: %s", *perm.Data.Object)
 		}
+		s = strings.TrimSuffix(s, ",")
+		res += fmt.Sprintf("[%s]", s)
 	}
 
 	if perm.Nodes != nil {
+		s := fmt.Sprintf("Domain: %s,", authorization.NodesDomain)
+
 		if perm.Nodes.Verbosity != nil && *perm.Nodes.Verbosity != "" {
-			res += fmt.Sprintf(" Nodes.Verbosity: %s,", *perm.Nodes.Verbosity)
+			s += fmt.Sprintf(" Verbosity: %s,", *perm.Nodes.Verbosity)
 		}
 		if perm.Nodes.Collection != nil && *perm.Nodes.Collection != "" {
-			res += fmt.Sprintf(" Nodes.Collection: %s,", *perm.Nodes.Collection)
+			s += fmt.Sprintf(" Collection: %s", *perm.Nodes.Collection)
 		}
+		s = strings.TrimSuffix(s, ",")
+		res += fmt.Sprintf("[%s]", s)
 	}
 
-	if perm.Roles != nil && perm.Roles.Role != nil && *perm.Roles.Role != "" {
-		res += fmt.Sprintf(" Roles.Role: %s,", *perm.Roles.Role)
+	if perm.Roles != nil {
+		s := fmt.Sprintf("Domain: %s,", authorization.RolesDomain)
+		if perm.Roles.Role != nil && *perm.Roles.Role != "" {
+			s += fmt.Sprintf(" Role: %s,", *perm.Roles.Role)
+		}
+		s = strings.TrimSuffix(s, ",")
+		res += fmt.Sprintf("[%s]", s)
 	}
 
 	if perm.Collections != nil {
+		s := fmt.Sprintf("Domain: %s,", authorization.CollectionsDomain)
+
 		if perm.Collections.Collection != nil && *perm.Collections.Collection != "" {
-			res += fmt.Sprintf(" Schema.Collection: %s,", *perm.Collections.Collection)
+			s += fmt.Sprintf(" Collection: %s,", *perm.Collections.Collection)
 		}
-		if perm.Collections.Tenant != nil && *perm.Collections.Tenant != "" {
-			res += fmt.Sprintf(" Schema.Tenant: %s,", *perm.Collections.Tenant)
-		}
+		s = strings.TrimSuffix(s, ",")
+		res += fmt.Sprintf("[%s]", s)
 	}
 
-	if many := strings.Count(res, ","); many == 1 {
-		res = strings.ReplaceAll(res, ",", "")
-		res = strings.TrimSpace(res)
+	if perm.Tenants != nil {
+		s := fmt.Sprintf("Domain: %s,", authorization.TenantsDomain)
+
+		if perm.Tenants.Tenant != nil && *perm.Tenants.Tenant != "" {
+			s += fmt.Sprintf(" Collection: %s,", *perm.Tenants.Collection)
+			s += fmt.Sprintf(" Tenant: %s", *perm.Tenants.Tenant)
+		}
+		s = strings.TrimSuffix(s, ",")
+		res += fmt.Sprintf("[%s]", s)
 	}
+
+	if perm.Users != nil {
+		s := fmt.Sprintf("Domain: %s,", authorization.UsersDomain)
+
+		if perm.Users.Users != nil {
+			s += fmt.Sprintf(" User: %s,", *perm.Users.Users)
+		}
+		s = strings.TrimSuffix(s, ",")
+		res += fmt.Sprintf("[%s]", s)
+	}
+
+	if perm.Replicate != nil {
+		s := fmt.Sprintf("Domain: %s,", authorization.ReplicateDomain)
+
+		if perm.Replicate.Collection != nil && *perm.Replicate.Collection != "" {
+			s += fmt.Sprintf(" Collection: %s,", *perm.Replicate.Collection)
+		}
+		if perm.Replicate.Shard != nil && *perm.Replicate.Shard != "" {
+			s += fmt.Sprintf(" Shard: %s,", *perm.Replicate.Shard)
+		}
+		s = strings.TrimSuffix(s, ",")
+		res += fmt.Sprintf("[%s]", s)
+	}
+
+	if perm.Aliases != nil {
+		s := fmt.Sprintf("Domain: %s,", authorization.AliasesDomain)
+
+		if perm.Aliases.Collection != nil && *perm.Aliases.Collection != "" {
+			s += fmt.Sprintf(" Collection: %s,", *perm.Aliases.Collection)
+		}
+		if perm.Aliases.Alias != nil && *perm.Aliases.Alias != "" {
+			s += fmt.Sprintf(" Alias: %s,", *perm.Aliases.Alias)
+		}
+		s = strings.TrimSuffix(s, ",")
+		res += fmt.Sprintf("[%s]", s)
+	}
+
 	return res
 }
 

@@ -4,14 +4,16 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
 
 package compressionhelpers
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+)
 
 type quantizerDistancer[T byte | uint64] interface {
 	Distance(x []T) (float32, error)
@@ -21,12 +23,14 @@ type quantizerDistancer[T byte | uint64] interface {
 type quantizer[T byte | uint64] interface {
 	DistanceBetweenCompressedVectors(x, y []T) (float32, error)
 	Encode(vec []float32) []T
+	Decode(compressed []T) []float32
 	NewQuantizerDistancer(a []float32) quantizerDistancer[T]
 	NewCompressedQuantizerDistancer(a []T) quantizerDistancer[T]
 	ReturnQuantizerDistancer(distancer quantizerDistancer[T])
 	CompressedBytes(compressed []T) []byte
 	FromCompressedBytes(compressed []byte) []T
 	PersistCompression(logger CommitLogger)
+	Stats() CompressionStats
 
 	// FromCompressedBytesWithSubsliceBuffer is like FromCompressedBytes, but
 	// instead of allocating a new slice you can pass in a buffer to use. It will
@@ -90,6 +94,10 @@ func (bq *BinaryQuantizer) FromCompressedBytesWithSubsliceBuffer(compressed []by
 	*buffer = (*buffer)[:len(*buffer)-l]
 
 	for i := range slice {
+		if len(compressed[i*8:]) < 8 {
+			break
+		}
+
 		slice[i] = binary.LittleEndian.Uint64(compressed[i*8:])
 	}
 	return slice

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -20,8 +20,10 @@ const DefaultDeletionInterval = 3 * time.Second
 
 type MultiCache[T any] interface {
 	PreloadMulti(docID uint64, ids []uint64, vecs [][]T)
+	PreloadPassage(id uint64, docID uint64, relativeID uint64, vec []T)
+	GetDoc(ctx context.Context, docID uint64) ([][]float32, error)
 	GetKeys(id uint64) (uint64, uint64)
-	GrowMultiCache(id uint64)
+	SetKeys(id uint64, docID uint64, relativeID uint64)
 }
 
 type Cache[T any] interface {

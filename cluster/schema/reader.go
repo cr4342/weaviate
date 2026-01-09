@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -13,12 +13,14 @@ package schema
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/cenkalti/backoff/v4"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/weaviate/weaviate/cluster/types"
 	"github.com/weaviate/weaviate/cluster/utils"
 	"github.com/weaviate/weaviate/entities/models"
+	"github.com/weaviate/weaviate/entities/versioned"
 	"github.com/weaviate/weaviate/usecases/monitoring"
 	"github.com/weaviate/weaviate/usecases/sharding"
 )
@@ -30,6 +32,23 @@ import (
 type SchemaReader struct {
 	schema                *schema
 	versionedSchemaReader VersionedSchemaReader
+}
+
+func NewSchemaReader(sc *schema, vsr VersionedSchemaReader) SchemaReader {
+	return SchemaReader{
+		schema:                sc,
+		versionedSchemaReader: vsr,
+	}
+}
+
+func NewSchemaReaderWithoutVersion(sc *schema) SchemaReader {
+	return SchemaReader{
+		schema: sc,
+		versionedSchemaReader: VersionedSchemaReader{
+			schema:        sc,
+			WaitForUpdate: func(context.Context, uint64) error { return nil },
+		},
+	}
 }
 
 func (rs SchemaReader) States() map[string]types.ClassState {
@@ -50,7 +69,8 @@ func (rs SchemaReader) ClassInfo(class string) (ci ClassInfo) {
 // ClassEqual returns the name of an existing class with a similar name, and "" otherwise
 // strings.EqualFold is used to compare classes
 func (rs SchemaReader) ClassEqual(name string) string {
-	return rs.schema.ClassEqual(name)
+	x, _ := rs.schema.ClassEqual(name)
+	return x
 }
 
 func (rs SchemaReader) MultiTenancy(class string) models.MultiTenancyConfig {
@@ -60,14 +80,82 @@ func (rs SchemaReader) MultiTenancy(class string) models.MultiTenancyConfig {
 	return res
 }
 
+// checkShardingState validates that the given sharding.State is fully
+// initialized and safe to use. It returns an error if the state is nil
+// or missing required fields.
+//
+// For non-partitioned states, both Physical and Virtual shards must be
+// present. For partitioned states, Physical must be non-nil.
+//
+// This check is typically called before executing read operations via
+// SchemaReader to avoid panics on partially initialized state.
+func checkShardingState(s *sharding.State) error {
+	if s == nil {
+		return fmt.Errorf("invalid sharding state: state is nil")
+	}
+
+	if s.PartitioningEnabled {
+		// If we are multi-tenant, and there is no physical map (e.g. no tenants at all in the collection)
+		// then just return early without error
+		return nil
+	}
+
+	// Non-partitioned mode: both Physical and Virtual must be (non-nil and) non-empty;
+	if len(s.Physical) == 0 {
+		return fmt.Errorf("invalid sharding state: physical shards unavailable")
+	}
+	if len(s.Virtual) == 0 {
+		return fmt.Errorf("invalid sharding state: virtual shards unavailable")
+	}
+
+	return nil
+}
+
 // Read performs a read operation `reader` on the specified class and sharding state
-func (rs SchemaReader) Read(class string, reader func(*models.Class, *sharding.State) error) error {
+func (rs SchemaReader) Read(class string, retryIfClassNotFound bool, reader func(*models.Class, *sharding.State) error) error {
 	t := prometheus.NewTimer(monitoring.GetMetrics().SchemaReadsLocal.WithLabelValues("Read"))
 	defer t.ObserveDuration()
 
 	return rs.retry(func(s *schema) error {
-		return s.Read(class, reader)
+		return s.Read(class, retryIfClassNotFound, func(class *models.Class, state *sharding.State) error {
+			if err := checkShardingState(state); err != nil {
+				return err
+			}
+			return reader(class, state)
+		})
 	})
+}
+
+// ReadSchema performs a read operation `reader` on the specified class and sharding state
+func (rs SchemaReader) ReadSchema(reader func(models.Class, uint64)) error {
+	t := prometheus.NewTimer(monitoring.GetMetrics().SchemaReadsLocal.WithLabelValues("ReadSchema"))
+	defer t.ObserveDuration()
+
+	return rs.retry(func(s *schema) error {
+		s.ReadSchema(func(class models.Class, version uint64) {
+			reader(class, version)
+		})
+		return nil
+	})
+}
+
+func (rs SchemaReader) Shards(class string) ([]string, error) {
+	var shards []string
+	err := rs.Read(class, true, func(class *models.Class, state *sharding.State) error {
+		shards = state.AllPhysicalShards()
+		return nil
+	})
+
+	return shards, err
+}
+
+func (rs SchemaReader) LocalShards(class string) ([]string, error) {
+	var shards []string
+	err := rs.Read(class, true, func(class *models.Class, state *sharding.State) error {
+		shards = state.AllLocalPhysicalShards()
+		return nil
+	})
+	return shards, err
 }
 
 // ReadOnlyClass returns a shallow copy of a class.
@@ -80,6 +168,20 @@ func (rs SchemaReader) ReadOnlyClass(class string) (cls *models.Class) {
 	return res
 }
 
+func (rs SchemaReader) GetAliasesForClass(class string) []*models.Alias {
+	return rs.schema.GetAliasesForClass(class)
+}
+
+// ReadOnlyVersionedClass returns a shallow copy of a class along with its version.
+// The copy is read-only and should not be modified.
+func (rs SchemaReader) ReadOnlyVersionedClass(className string) versioned.Class {
+	class, version := rs.schema.ReadOnlyClass(className)
+	return versioned.Class{
+		Class:   class,
+		Version: version,
+	}
+}
+
 func (rs SchemaReader) metaClass(class string) (meta *metaClass) {
 	rs.retry(func(s *schema) error {
 		if meta = s.metaClass(class); meta == nil {
@@ -87,7 +189,7 @@ func (rs SchemaReader) metaClass(class string) (meta *metaClass) {
 		}
 		return nil
 	})
-	return
+	return meta
 }
 
 // ReadOnlySchema returns a read only schema
@@ -102,8 +204,17 @@ func (rs SchemaReader) metaClass(class string) (meta *metaClass) {
 func (rs SchemaReader) ReadOnlySchema() models.Schema {
 	t := prometheus.NewTimer(monitoring.GetMetrics().SchemaReadsLocal.WithLabelValues("ReadOnlySchema"))
 	defer t.ObserveDuration()
-
 	return rs.schema.ReadOnlySchema()
+}
+
+func (rs SchemaReader) ResolveAlias(alias string) string {
+	t := prometheus.NewTimer(monitoring.GetMetrics().SchemaReadsLocal.WithLabelValues("ResolveAlias"))
+	defer t.ObserveDuration()
+	return rs.schema.ResolveAlias(alias)
+}
+
+func (rs SchemaReader) Aliases() map[string]string {
+	return rs.schema.getAliases("", "")
 }
 
 // ShardOwner returns the node owner of the specified shard
@@ -139,14 +250,6 @@ func (rs SchemaReader) TenantsShards(class string, tenants ...string) (map[strin
 	defer t.ObserveDuration()
 
 	return rs.TenantsShardsWithVersion(context.TODO(), 0, class, tenants...)
-}
-
-func (rs SchemaReader) CopyShardingState(class string) (ss *sharding.State) {
-	t := prometheus.NewTimer(monitoring.GetMetrics().SchemaReadsLocal.WithLabelValues("CopyShardingState"))
-	defer t.ObserveDuration()
-
-	res, _ := rs.CopyShardingStateWithVersion(context.TODO(), class, 0)
-	return res
 }
 
 func (rs SchemaReader) GetShardsStatus(class, tenant string) (models.ShardStatusList, error) {

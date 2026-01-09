@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,20 +14,19 @@ package objects
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"strings"
 	"time"
-
-	"github.com/weaviate/weaviate/entities/dto"
 
 	"github.com/go-openapi/strfmt"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/mock"
-	"github.com/tailor-inc/graphql"
-	"github.com/tailor-inc/graphql/language/ast"
+	"github.com/tailor-platform/graphql"
+	"github.com/tailor-platform/graphql/language/ast"
+
 	"github.com/weaviate/weaviate/adapters/handlers/graphql/descriptions"
 	"github.com/weaviate/weaviate/entities/additional"
+	"github.com/weaviate/weaviate/entities/dto"
 	"github.com/weaviate/weaviate/entities/filters"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/modulecapabilities"
@@ -51,6 +50,14 @@ type fakeSchemaManager struct {
 	GetSchemaResponse schema.Schema
 	GetschemaErr      error
 	tenantsEnabled    bool
+	resolveAliasTo    string
+	// test controls
+	AddTenantsSchemaVersion uint64
+	AutoSchemaVersion       uint64
+	// observed
+	WaitedSchemaVersion    uint64
+	MaxWaitedSchemaVersion uint64
+	WaitedVersions         []uint64
 }
 
 func (f *fakeSchemaManager) UpdatePropertyAddDataType(ctx context.Context, principal *models.Principal,
@@ -72,7 +79,7 @@ func (f *fakeSchemaManager) GetSchema(principal *models.Principal) (schema.Schem
 	return f.GetSchemaResponse, f.GetschemaErr
 }
 
-func (f *fakeSchemaManager) GetConsistentSchema(principal *models.Principal, consistency bool) (schema.Schema, error) {
+func (f *fakeSchemaManager) GetConsistentSchema(ctx context.Context, principal *models.Principal, consistency bool) (schema.Schema, error) {
 	return f.GetSchema(principal)
 }
 
@@ -115,6 +122,19 @@ func (f *fakeSchemaManager) GetCachedClass(ctx context.Context,
 	return res, nil
 }
 
+func (f *fakeSchemaManager) GetCachedClassNoAuth(ctx context.Context, names ...string,
+) (map[string]versioned.Class, error) {
+	res := map[string]versioned.Class{}
+	for _, name := range names {
+		cls, err := f.GetClass(ctx, nil, name)
+		if err != nil {
+			return res, err
+		}
+		res[name] = versioned.Class{Class: cls}
+	}
+	return f.GetCachedClass(ctx, nil, names...)
+}
+
 func (f *fakeSchemaManager) ReadOnlyClass(name string) *models.Class {
 	c, err := f.GetClass(context.TODO(), nil, name)
 	if err != nil {
@@ -139,7 +159,7 @@ func (f *fakeSchemaManager) AddClass(ctx context.Context, principal *models.Prin
 		classes = []*models.Class{class}
 	}
 	f.GetSchemaResponse.Objects.Classes = classes
-	return class, 0, nil
+	return class, f.AutoSchemaVersion, nil
 }
 
 func (f *fakeSchemaManager) AddClassProperty(ctx context.Context, principal *models.Principal,
@@ -168,21 +188,22 @@ func (f *fakeSchemaManager) AddClassProperty(ctx context.Context, principal *mod
 		}
 	}
 
-	return class, 0, nil
+	return class, f.AutoSchemaVersion, nil
 }
 
 func (f *fakeSchemaManager) AddTenants(ctx context.Context,
 	principal *models.Principal, class string, tenants []*models.Tenant,
 ) (uint64, error) {
 	f.tenantsEnabled = true
-	return 0, nil
-}
-
-func (f *fakeSchemaManager) MultiTenancy(class string) models.MultiTenancyConfig {
-	return models.MultiTenancyConfig{Enabled: f.tenantsEnabled}
+	return f.AddTenantsSchemaVersion, nil
 }
 
 func (f *fakeSchemaManager) WaitForUpdate(ctx context.Context, schemaVersion uint64) error {
+	f.WaitedSchemaVersion = schemaVersion
+	if schemaVersion > f.MaxWaitedSchemaVersion {
+		f.MaxWaitedSchemaVersion = schemaVersion
+	}
+	f.WaitedVersions = append(f.WaitedVersions, schemaVersion)
 	return nil
 }
 
@@ -190,20 +211,13 @@ func (f *fakeSchemaManager) StorageCandidates() []string {
 	return []string{}
 }
 
-type fakeLocks struct {
-	Err error
-}
-
-func (f *fakeLocks) LockConnector() (func() error, error) {
-	return func() error { return nil }, f.Err
-}
-
-func (f *fakeLocks) LockSchema() (func() error, error) {
-	return func() error { return nil }, f.Err
+func (f *fakeSchemaManager) ResolveAlias(alias string) string {
+	return f.resolveAliasTo
 }
 
 type fakeVectorRepo struct {
 	mock.Mock
+	CapturedSchemaVersion uint64
 }
 
 func (f *fakeVectorRepo) Exists(ctx context.Context, class string, id strfmt.UUID, repl *additional.ReplicationProperties, tenant string) (bool, error) {
@@ -242,13 +256,15 @@ func (f *fakeVectorRepo) ObjectSearch(ctx context.Context, offset, limit int, fi
 
 func (f *fakeVectorRepo) Query(ctx context.Context, q *QueryInput) (search.Results, *Error) {
 	args := f.Called(q)
-	res, err := args.Get(0).([]search.Result), args.Error(1).(*Error)
-	return res, err
+	var customEr *Error
+	errors.As(args.Error(1), &customEr)
+	return args.Get(0).([]search.Result), customEr
 }
 
 func (f *fakeVectorRepo) PutObject(ctx context.Context, concept *models.Object, vector []float32,
-	vectors models.Vectors, repl *additional.ReplicationProperties, schemaVersion uint64,
+	vectors map[string][]float32, multiVectors map[string][][]float32, repl *additional.ReplicationProperties, schemaVersion uint64,
 ) error {
+	f.CapturedSchemaVersion = schemaVersion
 	args := f.Called(concept, vector)
 	return args.Error(0)
 }
@@ -523,10 +539,6 @@ func (m *nearCustomTextModule) Name() string {
 }
 
 func (m *nearCustomTextModule) Init(params moduletools.ModuleInitParams) error {
-	return nil
-}
-
-func (m *nearCustomTextModule) RootHandler() http.Handler {
 	return nil
 }
 

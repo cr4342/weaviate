@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -21,6 +21,7 @@ import (
 
 	"github.com/go-openapi/strfmt"
 	"github.com/pkg/errors"
+	"github.com/weaviate/weaviate/cluster/router/types"
 	"github.com/weaviate/weaviate/entities/additional"
 	"github.com/weaviate/weaviate/entities/aggregation"
 	enterrors "github.com/weaviate/weaviate/entities/errors"
@@ -30,8 +31,8 @@ import (
 	"github.com/weaviate/weaviate/entities/search"
 	"github.com/weaviate/weaviate/entities/searchparams"
 	"github.com/weaviate/weaviate/entities/storobj"
+	"github.com/weaviate/weaviate/usecases/file"
 	"github.com/weaviate/weaviate/usecases/objects"
-	"github.com/weaviate/weaviate/usecases/replica"
 	"github.com/weaviate/weaviate/usecases/replica/hashtree"
 )
 
@@ -57,12 +58,14 @@ type RemoteIndexIncomingRepo interface {
 		id strfmt.UUID) (bool, error)
 	IncomingDeleteObject(ctx context.Context, shardName string,
 		id strfmt.UUID, deletionTime time.Time, schemaVersion uint64) error
+	IncomingDeleteObjectsExpired(eg *enterrors.ErrorGroupWrapper, deleteOnProperty string,
+		ttlThreshold, deletionTime time.Time, schemaVersion uint64) error
 	IncomingMergeObject(ctx context.Context, shardName string,
 		mergeDoc objects.MergeDocument, schemaVersion uint64) error
 	IncomingMultiGetObjects(ctx context.Context, shardName string,
 		ids []strfmt.UUID) ([]*storobj.Object, error)
 	IncomingSearch(ctx context.Context, shardName string,
-		vectors [][]float32, targetVectors []string, distance float32, limit int,
+		vectors []models.Vector, targetVectors []string, distance float32, limit int,
 		filters *filters.LocalFilter, keywordRanking *searchparams.KeywordRanking,
 		sort []filters.Sort, cursor *filters.Cursor, groupBy *searchparams.GroupBy,
 		additional additional.Properties, targetCombination *dto.TargetCombination, properties []string,
@@ -78,11 +81,11 @@ type RemoteIndexIncomingRepo interface {
 	IncomingGetShardStatus(ctx context.Context, shardName string) (string, error)
 	IncomingUpdateShardStatus(ctx context.Context, shardName, targetStatus string, schemaVersion uint64) error
 	IncomingOverwriteObjects(ctx context.Context, shard string,
-		vobjects []*objects.VObject) ([]replica.RepairResponse, error)
+		vobjects []*objects.VObject) ([]types.RepairResponse, error)
 	IncomingDigestObjects(ctx context.Context, shardName string,
-		ids []strfmt.UUID) (result []replica.RepairResponse, err error)
-	IncomingDigestObjectsInTokenRange(ctx context.Context, shardName string,
-		initialToken, finalToken uint64, limit int) (result []replica.RepairResponse, lastTokenRead uint64, err error)
+		ids []strfmt.UUID) (result []types.RepairResponse, err error)
+	IncomingDigestObjectsInRange(ctx context.Context, shardName string,
+		initialUUID, finalUUID strfmt.UUID, limit int) (result []types.RepairResponse, err error)
 	IncomingHashTreeLevel(ctx context.Context, shardName string,
 		level int, discriminant *hashtree.Bitset) (digests []hashtree.Digest, err error)
 
@@ -91,6 +94,20 @@ type RemoteIndexIncomingRepo interface {
 		filePath string) (io.WriteCloser, error)
 	IncomingCreateShard(ctx context.Context, className string, shardName string) error
 	IncomingReinitShard(ctx context.Context, shardName string) error
+	// IncomingPauseFileActivity See adapters/clients.RemoteIndex.IncomingPauseFileActivity
+	IncomingPauseFileActivity(ctx context.Context, shardName string) error
+	// IncomingResumeFileActivity See adapters/clients.RemoteIndex.IncomingResumeFileActivity
+	IncomingResumeFileActivity(ctx context.Context, shardName string) error
+	// IncomingListFiles See adapters/clients.RemoteIndex.IncomingListFiles
+	IncomingListFiles(ctx context.Context, shardName string) ([]string, error)
+	// IncomingGetFileMetadata See adapters/clients.RemoteIndex.GetFileMetadata
+	IncomingGetFileMetadata(ctx context.Context, shardName, relativeFilePath string) (file.FileMetadata, error)
+	// IncomingGetFile See adapters/clients.RemoteIndex.GetFile
+	IncomingGetFile(ctx context.Context, shardName, relativeFilePath string) (io.ReadCloser, error)
+	// IncomingAddAsyncReplicationTargetNode See adapters/clients.RemoteIndex.AddAsyncReplicationTargetNode
+	IncomingAddAsyncReplicationTargetNode(ctx context.Context, shardName string, targetNodeOverride additional.AsyncReplicationTargetNodeOverride) error
+	// IncomingRemoveAsyncReplicationTargetNode See adapters/clients.RemoteIndex.RemoveAsyncReplicationTargetNode
+	IncomingRemoveAsyncReplicationTargetNode(ctx context.Context, shardName string, targetNodeOverride additional.AsyncReplicationTargetNodeOverride) error
 }
 
 type RemoteIndexIncoming struct {
@@ -110,7 +127,7 @@ func NewRemoteIndexIncoming(repo RemoteIncomingRepo, schema RemoteIncomingSchema
 func (rii *RemoteIndexIncoming) PutObject(ctx context.Context, indexName,
 	shardName string, obj *storobj.Object, schemaVersion uint64,
 ) error {
-	index, err := rii.indexForIncomingWrite(ctx, indexName, schemaVersion)
+	index, err := rii.IndexForIncomingWrite(ctx, indexName, schemaVersion)
 	if err != nil {
 		return err
 	}
@@ -121,7 +138,7 @@ func (rii *RemoteIndexIncoming) PutObject(ctx context.Context, indexName,
 func (rii *RemoteIndexIncoming) BatchPutObjects(ctx context.Context, indexName,
 	shardName string, objs []*storobj.Object, schemaVersion uint64,
 ) []error {
-	index, err := rii.indexForIncomingWrite(ctx, indexName, schemaVersion)
+	index, err := rii.IndexForIncomingWrite(ctx, indexName, schemaVersion)
 	if err != nil {
 		return duplicateErr(err, len(objs))
 	}
@@ -132,7 +149,7 @@ func (rii *RemoteIndexIncoming) BatchPutObjects(ctx context.Context, indexName,
 func (rii *RemoteIndexIncoming) BatchAddReferences(ctx context.Context, indexName,
 	shardName string, refs objects.BatchReferences, schemaVersion uint64,
 ) []error {
-	index, err := rii.indexForIncomingWrite(ctx, indexName, schemaVersion)
+	index, err := rii.IndexForIncomingWrite(ctx, indexName, schemaVersion)
 	if err != nil {
 		return duplicateErr(err, len(refs))
 	}
@@ -166,7 +183,7 @@ func (rii *RemoteIndexIncoming) Exists(ctx context.Context, indexName,
 func (rii *RemoteIndexIncoming) DeleteObject(ctx context.Context, indexName,
 	shardName string, id strfmt.UUID, deletionTime time.Time, schemaVersion uint64,
 ) error {
-	index, err := rii.indexForIncomingWrite(ctx, indexName, schemaVersion)
+	index, err := rii.IndexForIncomingWrite(ctx, indexName, schemaVersion)
 	if err != nil {
 		return err
 	}
@@ -177,7 +194,7 @@ func (rii *RemoteIndexIncoming) DeleteObject(ctx context.Context, indexName,
 func (rii *RemoteIndexIncoming) MergeObject(ctx context.Context, indexName,
 	shardName string, mergeDoc objects.MergeDocument, schemaVersion uint64,
 ) error {
-	index, err := rii.indexForIncomingWrite(ctx, indexName, schemaVersion)
+	index, err := rii.IndexForIncomingWrite(ctx, indexName, schemaVersion)
 	if err != nil {
 		return err
 	}
@@ -197,7 +214,7 @@ func (rii *RemoteIndexIncoming) MultiGetObjects(ctx context.Context, indexName,
 }
 
 func (rii *RemoteIndexIncoming) Search(ctx context.Context, indexName, shardName string,
-	vectors [][]float32, targetVectors []string, distance float32, limit int, filters *filters.LocalFilter,
+	vectors []models.Vector, targetVectors []string, distance float32, limit int, filters *filters.LocalFilter,
 	keywordRanking *searchparams.KeywordRanking, sort []filters.Sort, cursor *filters.Cursor,
 	groupBy *searchparams.GroupBy, additional additional.Properties, targetCombination *dto.TargetCombination,
 	properties []string,
@@ -236,7 +253,7 @@ func (rii *RemoteIndexIncoming) FindUUIDs(ctx context.Context, indexName, shardN
 func (rii *RemoteIndexIncoming) DeleteObjectBatch(ctx context.Context, indexName, shardName string,
 	uuids []strfmt.UUID, deletionTime time.Time, dryRun bool, schemaVersion uint64,
 ) objects.BatchSimpleObjects {
-	index, err := rii.indexForIncomingWrite(ctx, indexName, schemaVersion)
+	index, err := rii.IndexForIncomingWrite(ctx, indexName, schemaVersion)
 	if err != nil {
 		return objects.BatchSimpleObjects{objects.BatchSimpleObject{Err: err}}
 	}
@@ -269,7 +286,7 @@ func (rii *RemoteIndexIncoming) GetShardStatus(ctx context.Context,
 func (rii *RemoteIndexIncoming) UpdateShardStatus(ctx context.Context,
 	indexName, shardName, targetStatus string, schemaVersion uint64,
 ) error {
-	index, err := rii.indexForIncomingWrite(ctx, indexName, schemaVersion)
+	index, err := rii.IndexForIncomingWrite(ctx, indexName, schemaVersion)
 	if err != nil {
 		return err
 	}
@@ -310,9 +327,69 @@ func (rii *RemoteIndexIncoming) ReInitShard(ctx context.Context,
 	return index.IncomingReinitShard(ctx, shardName)
 }
 
+// PauseFileActivity see adapters/clients.RemoteIndex.PauseFileActivity
+func (rii *RemoteIndexIncoming) PauseFileActivity(ctx context.Context,
+	indexName, shardName string, schemaVersion uint64,
+) error {
+	index, err := rii.IndexForIncomingWrite(ctx, indexName, schemaVersion)
+	if err != nil {
+		return fmt.Errorf("local index %q not found: %w", indexName, err)
+	}
+
+	return index.IncomingPauseFileActivity(ctx, shardName)
+}
+
+// ResumeFileActivity see adapters/clients.RemoteIndex.ResumeFileActivity
+func (rii *RemoteIndexIncoming) ResumeFileActivity(ctx context.Context,
+	indexName, shardName string,
+) error {
+	index := rii.repo.GetIndexForIncomingSharding(schema.ClassName(indexName))
+	if index == nil {
+		return errors.Errorf("local index %q not found", indexName)
+	}
+
+	return index.IncomingResumeFileActivity(ctx, shardName)
+}
+
+// ListFiles see adapters/clients.RemoteIndex.ListFiles
+func (rii *RemoteIndexIncoming) ListFiles(ctx context.Context,
+	indexName, shardName string,
+) ([]string, error) {
+	index := rii.repo.GetIndexForIncomingSharding(schema.ClassName(indexName))
+	if index == nil {
+		return nil, errors.Errorf("local index %q not found", indexName)
+	}
+
+	return index.IncomingListFiles(ctx, shardName)
+}
+
+// GetFileMetadata see adapters/clients.RemoteIndex.GetFileMetadata
+func (rii *RemoteIndexIncoming) GetFileMetadata(ctx context.Context,
+	indexName, shardName, relativeFilePath string,
+) (file.FileMetadata, error) {
+	index := rii.repo.GetIndexForIncomingSharding(schema.ClassName(indexName))
+	if index == nil {
+		return file.FileMetadata{}, errors.Errorf("local index %q not found", indexName)
+	}
+
+	return index.IncomingGetFileMetadata(ctx, shardName, relativeFilePath)
+}
+
+// GetFile see adapters/clients.RemoteIndex.GetFile
+func (rii *RemoteIndexIncoming) GetFile(ctx context.Context,
+	indexName, shardName, relativeFilePath string,
+) (io.ReadCloser, error) {
+	index := rii.repo.GetIndexForIncomingSharding(schema.ClassName(indexName))
+	if index == nil {
+		return nil, errors.Errorf("local index %q not found", indexName)
+	}
+
+	return index.IncomingGetFile(ctx, shardName, relativeFilePath)
+}
+
 func (rii *RemoteIndexIncoming) OverwriteObjects(ctx context.Context,
 	indexName, shardName string, vobjects []*objects.VObject,
-) ([]replica.RepairResponse, error) {
+) ([]types.RepairResponse, error) {
 	index := rii.repo.GetIndexForIncomingSharding(schema.ClassName(indexName))
 	if index == nil {
 		return nil, fmt.Errorf("local index %q not found", indexName)
@@ -323,7 +400,7 @@ func (rii *RemoteIndexIncoming) OverwriteObjects(ctx context.Context,
 
 func (rii *RemoteIndexIncoming) DigestObjects(ctx context.Context,
 	indexName, shardName string, ids []strfmt.UUID,
-) ([]replica.RepairResponse, error) {
+) ([]types.RepairResponse, error) {
 	index := rii.repo.GetIndexForIncomingSharding(schema.ClassName(indexName))
 	if index == nil {
 		return nil, enterrors.NewErrUnprocessable(fmt.Errorf("local index %q not found", indexName))
@@ -332,7 +409,7 @@ func (rii *RemoteIndexIncoming) DigestObjects(ctx context.Context,
 	return index.IncomingDigestObjects(ctx, shardName, ids)
 }
 
-func (rii *RemoteIndexIncoming) indexForIncomingWrite(ctx context.Context, indexName string,
+func (rii *RemoteIndexIncoming) IndexForIncomingWrite(ctx context.Context, indexName string,
 	schemaVersion uint64,
 ) (RemoteIndexIncomingRepo, error) {
 	// wait for schema and store to reach version >= schemaVersion
@@ -347,15 +424,15 @@ func (rii *RemoteIndexIncoming) indexForIncomingWrite(ctx context.Context, index
 	return index, nil
 }
 
-func (rii *RemoteIndexIncoming) DigestObjectsInTokenRange(ctx context.Context,
-	indexName, shardName string, initialToken, finalToken uint64, limit int,
-) ([]replica.RepairResponse, uint64, error) {
+func (rii *RemoteIndexIncoming) DigestObjectsInRange(ctx context.Context,
+	indexName, shardName string, initialUUID, finalUUID strfmt.UUID, limit int,
+) ([]types.RepairResponse, error) {
 	index := rii.repo.GetIndexForIncomingSharding(schema.ClassName(indexName))
 	if index == nil {
-		return nil, 0, fmt.Errorf("local index %q not found", indexName)
+		return nil, fmt.Errorf("local index %q not found", indexName)
 	}
 
-	return index.IncomingDigestObjectsInTokenRange(ctx, shardName, initialToken, finalToken, limit)
+	return index.IncomingDigestObjectsInRange(ctx, shardName, initialUUID, finalUUID, limit)
 }
 
 func (rii *RemoteIndexIncoming) HashTreeLevel(ctx context.Context,
@@ -367,4 +444,31 @@ func (rii *RemoteIndexIncoming) HashTreeLevel(ctx context.Context,
 	}
 
 	return index.IncomingHashTreeLevel(ctx, shardName, level, discriminant)
+}
+
+func (rii *RemoteIndexIncoming) AddAsyncReplicationTargetNode(
+	ctx context.Context,
+	indexName, shardName string,
+	targetNodeOverride additional.AsyncReplicationTargetNodeOverride,
+	schemaVersion uint64,
+) error {
+	index, err := rii.IndexForIncomingWrite(ctx, indexName, schemaVersion)
+	if err != nil {
+		return fmt.Errorf("local index %q not found: %w", indexName, err)
+	}
+
+	return index.IncomingAddAsyncReplicationTargetNode(ctx, shardName, targetNodeOverride)
+}
+
+func (rii *RemoteIndexIncoming) RemoveAsyncReplicationTargetNode(
+	ctx context.Context,
+	indexName, shardName string,
+	targetNodeOverride additional.AsyncReplicationTargetNodeOverride,
+) error {
+	index := rii.repo.GetIndexForIncomingSharding(schema.ClassName(indexName))
+	if index == nil {
+		return fmt.Errorf("local index %q not found", indexName)
+	}
+
+	return index.IncomingRemoveAsyncReplicationTargetNode(ctx, shardName, targetNodeOverride)
 }

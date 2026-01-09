@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -20,22 +20,26 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
-	"github.com/weaviate/weaviate/entities/dto"
+	"github.com/weaviate/weaviate/cluster/router/types"
+	"github.com/weaviate/weaviate/entities/models"
 
 	"github.com/go-openapi/strfmt"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
-	reposdb "github.com/weaviate/weaviate/adapters/repos/db"
+
 	"github.com/weaviate/weaviate/entities/additional"
 	"github.com/weaviate/weaviate/entities/aggregation"
+	"github.com/weaviate/weaviate/entities/dto"
 	enterrors "github.com/weaviate/weaviate/entities/errors"
 	"github.com/weaviate/weaviate/entities/filters"
 	entschema "github.com/weaviate/weaviate/entities/schema"
 	"github.com/weaviate/weaviate/entities/search"
 	"github.com/weaviate/weaviate/entities/searchparams"
 	"github.com/weaviate/weaviate/entities/storobj"
+	"github.com/weaviate/weaviate/usecases/file"
 	"github.com/weaviate/weaviate/usecases/objects"
 	"github.com/weaviate/weaviate/usecases/replica"
 	"github.com/weaviate/weaviate/usecases/replica/hashtree"
@@ -47,14 +51,14 @@ type indices struct {
 	auth   auth
 	// maintenanceModeEnabled is an experimental feature to allow the system to be
 	// put into a maintenance mode where all indices requests just return a 418
-	maintenanceModeEnabled          func() bool
-	regexpObjects                   *regexp.Regexp
-	regexpObjectsOverwrite          *regexp.Regexp
-	regexObjectsDigest              *regexp.Regexp
-	regexObjectsDigestsInTokenRange *regexp.Regexp
-	regexObjectsHashTreeLevel       *regexp.Regexp
-	regexpObjectsSearch             *regexp.Regexp
-	regexpObjectsFind               *regexp.Regexp
+	maintenanceModeEnabled     func() bool
+	regexpObjects              *regexp.Regexp
+	regexpObjectsOverwrite     *regexp.Regexp
+	regexObjectsDigest         *regexp.Regexp
+	regexObjectsDigestsInRange *regexp.Regexp
+	regexObjectsHashTreeLevel  *regexp.Regexp
+	regexpObjectsSearch        *regexp.Regexp
+	regexpObjectsFind          *regexp.Regexp
 
 	regexpObjectsAggregations *regexp.Regexp
 	regexpObject              *regexp.Regexp
@@ -62,8 +66,15 @@ type indices struct {
 	regexpShardsQueueSize     *regexp.Regexp
 	regexpShardsStatus        *regexp.Regexp
 	regexpShardFiles          *regexp.Regexp
+	regexpShardFileMetadata   *regexp.Regexp
 	regexpShard               *regexp.Regexp
 	regexpShardReinit         *regexp.Regexp
+
+	regexpPauseFileActivity  *regexp.Regexp
+	regexpResumeFileActivity *regexp.Regexp
+	regexpListFiles          *regexp.Regexp
+
+	regexpAsyncReplicationTargetNode *regexp.Regexp
 
 	logger logrus.FieldLogger
 }
@@ -80,8 +91,8 @@ const (
 		`\/shards\/(` + sh + `)\/objects:overwrite`
 	urlPatternObjectsDigest = `\/indices\/(` + cl + `)` +
 		`\/shards\/(` + sh + `)\/objects:digest`
-	urlPatternObjectsDigestsInTokenRange = `\/indices\/(` + cl + `)` +
-		`\/shards\/(` + sh + `)\/objects:digestsInTokenRange`
+	urlPatternObjectsDigestsInRange = `\/indices\/(` + cl + `)` +
+		`\/shards\/(` + sh + `)\/objects:digestsInRange`
 	urlPatternHashTreeLevel = `\/indices\/(` + cl + `)` +
 		`\/shards\/(` + sh + `)\/objects\/hashtree\/(` + l + `)`
 	urlPatternObjectsSearch = `\/indices\/(` + cl + `)` +
@@ -100,10 +111,20 @@ const (
 		`\/shards\/(` + sh + `)\/status`
 	urlPatternShardFiles = `\/indices\/(` + cl + `)` +
 		`\/shards\/(` + sh + `)\/files/(.*)`
+	urlPatternShardFileMetadata = `\/indices\/(` + cl + `)` +
+		`\/shards\/(` + sh + `)\/files:metadata/(.*)`
 	urlPatternShard = `\/indices\/(` + cl + `)` +
 		`\/shards\/(` + sh + `)$`
 	urlPatternShardReinit = `\/indices\/(` + cl + `)` +
 		`\/shards\/(` + sh + `):reinit`
+	urlPatternPauseFileActivity = `\/indices\/(` + cl + `)` +
+		`\/shards\/(` + sh + `)\/background:pause`
+	urlPatternResumeFileActivity = `\/indices\/(` + cl + `)` +
+		`\/shards\/(` + sh + `)\/background:resume`
+	urlPatternListFiles = `\/indices\/(` + cl + `)` +
+		`\/shards\/(` + sh + `)\/background:list`
+	urlPatternAsyncReplicationTargetNode = `\/indices\/(` + cl + `)` +
+		`\/shards\/(` + sh + `)\/async-replication-target-node`
 )
 
 type shards interface {
@@ -125,7 +146,7 @@ type shards interface {
 	MultiGetObjects(ctx context.Context, indexName, shardName string,
 		id []strfmt.UUID) ([]*storobj.Object, error)
 	Search(ctx context.Context, indexName, shardName string,
-		vectors [][]float32, targetVectors []string, distance float32, limit int,
+		vectors []models.Vector, targetVectors []string, distance float32, limit int,
 		filters *filters.LocalFilter, keywordRanking *searchparams.KeywordRanking,
 		sort []filters.Sort, cursor *filters.Cursor, groupBy *searchparams.GroupBy,
 		additional additional.Properties, targetCombination *dto.TargetCombination, properties []string,
@@ -143,11 +164,11 @@ type shards interface {
 
 	// Replication-specific
 	OverwriteObjects(ctx context.Context, indexName, shardName string,
-		vobjects []*objects.VObject) ([]replica.RepairResponse, error)
+		vobjects []*objects.VObject) ([]types.RepairResponse, error)
 	DigestObjects(ctx context.Context, indexName, shardName string,
-		ids []strfmt.UUID) (result []replica.RepairResponse, err error)
-	DigestObjectsInTokenRange(ctx context.Context, indexName, shardName string,
-		initialToken, finalToken uint64, limit int) (result []replica.RepairResponse, lastTokenRead uint64, err error)
+		ids []strfmt.UUID) (result []types.RepairResponse, err error)
+	DigestObjectsInRange(ctx context.Context, indexName, shardName string,
+		initialUUID, finalUUID strfmt.UUID, limit int) (result []types.RepairResponse, err error)
 	HashTreeLevel(ctx context.Context, indexName, shardName string,
 		level int, discriminant *hashtree.Bitset) (digests []hashtree.Digest, err error)
 
@@ -156,6 +177,24 @@ type shards interface {
 		filePath string) (io.WriteCloser, error)
 	CreateShard(ctx context.Context, indexName, shardName string) error
 	ReInitShard(ctx context.Context, indexName, shardName string) error
+	// PauseFileActivity See adapters/clients.RemoteIndex.PauseFileActivity
+	PauseFileActivity(ctx context.Context, indexName, shardName string, schemaVersion uint64) error
+	// ResumeFileActivity See adapters/clients.RemoteIndex.ResumeFileActivity
+	ResumeFileActivity(ctx context.Context, indexName, shardName string) error
+	// ListFiles See adapters/clients.RemoteIndex.ListFiles
+	ListFiles(ctx context.Context, indexName, shardName string) ([]string, error)
+	// GetFileMetadata See adapters/clients.RemoteIndex.GetFileMetadata
+	GetFileMetadata(ctx context.Context, indexName, shardName,
+		relativeFilePath string) (file.FileMetadata, error)
+	// GetFile See adapters/clients.RemoteIndex.GetFile
+	GetFile(ctx context.Context, indexName, shardName,
+		relativeFilePath string) (io.ReadCloser, error)
+	// AddAsyncReplicationTargetNode See adapters/clients.RemoteIndex.AddAsyncReplicationTargetNode
+	AddAsyncReplicationTargetNode(ctx context.Context, indexName, shardName string,
+		targetNodeOverride additional.AsyncReplicationTargetNodeOverride, schemaVersion uint64) error
+	// RemoveAsyncReplicationTargetNode See adapters/clients.RemoteIndex.RemoveAsyncReplicationTargetNode
+	RemoveAsyncReplicationTargetNode(ctx context.Context, indexName, shardName string,
+		targetNodeOverride additional.AsyncReplicationTargetNodeOverride) error
 }
 
 type db interface {
@@ -164,27 +203,32 @@ type db interface {
 
 func NewIndices(shards shards, db db, auth auth, maintenanceModeEnabled func() bool, logger logrus.FieldLogger) *indices {
 	return &indices{
-		regexpObjects:                   regexp.MustCompile(urlPatternObjects),
-		regexpObjectsOverwrite:          regexp.MustCompile(urlPatternObjectsOverwrite),
-		regexObjectsDigest:              regexp.MustCompile(urlPatternObjectsDigest),
-		regexObjectsDigestsInTokenRange: regexp.MustCompile(urlPatternObjectsDigestsInTokenRange),
-		regexObjectsHashTreeLevel:       regexp.MustCompile(urlPatternHashTreeLevel),
-		regexpObjectsSearch:             regexp.MustCompile(urlPatternObjectsSearch),
-		regexpObjectsFind:               regexp.MustCompile(urlPatternObjectsFind),
+		regexpObjects:              regexp.MustCompile(urlPatternObjects),
+		regexpObjectsOverwrite:     regexp.MustCompile(urlPatternObjectsOverwrite),
+		regexObjectsDigest:         regexp.MustCompile(urlPatternObjectsDigest),
+		regexObjectsDigestsInRange: regexp.MustCompile(urlPatternObjectsDigestsInRange),
+		regexObjectsHashTreeLevel:  regexp.MustCompile(urlPatternHashTreeLevel),
+		regexpObjectsSearch:        regexp.MustCompile(urlPatternObjectsSearch),
+		regexpObjectsFind:          regexp.MustCompile(urlPatternObjectsFind),
 
-		regexpObjectsAggregations: regexp.MustCompile(urlPatternObjectsAggregations),
-		regexpObject:              regexp.MustCompile(urlPatternObject),
-		regexpReferences:          regexp.MustCompile(urlPatternReferences),
-		regexpShardsQueueSize:     regexp.MustCompile(urlPatternShardsQueueSize),
-		regexpShardsStatus:        regexp.MustCompile(urlPatternShardsStatus),
-		regexpShardFiles:          regexp.MustCompile(urlPatternShardFiles),
-		regexpShard:               regexp.MustCompile(urlPatternShard),
-		regexpShardReinit:         regexp.MustCompile(urlPatternShardReinit),
-		shards:                    shards,
-		db:                        db,
-		auth:                      auth,
-		maintenanceModeEnabled:    maintenanceModeEnabled,
-		logger:                    logger,
+		regexpObjectsAggregations:        regexp.MustCompile(urlPatternObjectsAggregations),
+		regexpObject:                     regexp.MustCompile(urlPatternObject),
+		regexpReferences:                 regexp.MustCompile(urlPatternReferences),
+		regexpShardsQueueSize:            regexp.MustCompile(urlPatternShardsQueueSize),
+		regexpShardsStatus:               regexp.MustCompile(urlPatternShardsStatus),
+		regexpShardFiles:                 regexp.MustCompile(urlPatternShardFiles),
+		regexpShardFileMetadata:          regexp.MustCompile(urlPatternShardFileMetadata),
+		regexpShard:                      regexp.MustCompile(urlPatternShard),
+		regexpShardReinit:                regexp.MustCompile(urlPatternShardReinit),
+		regexpPauseFileActivity:          regexp.MustCompile(urlPatternPauseFileActivity),
+		regexpResumeFileActivity:         regexp.MustCompile(urlPatternResumeFileActivity),
+		regexpListFiles:                  regexp.MustCompile(urlPatternListFiles),
+		regexpAsyncReplicationTargetNode: regexp.MustCompile(urlPatternAsyncReplicationTargetNode),
+		shards:                           shards,
+		db:                               db,
+		auth:                             auth,
+		maintenanceModeEnabled:           maintenanceModeEnabled,
+		logger:                           logger,
 	}
 }
 
@@ -240,12 +284,12 @@ func (i *indices) indicesHandler() http.HandlerFunc {
 			}
 
 			i.getObjectsDigest().ServeHTTP(w, r)
-		case i.regexObjectsDigestsInTokenRange.MatchString(path):
+		case i.regexObjectsDigestsInRange.MatchString(path):
 			if r.Method != http.MethodPost {
 				http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
 			}
 
-			i.getObjectsDigestsInTokenRange().ServeHTTP(w, r)
+			i.getObjectsDigestsInRange().ServeHTTP(w, r)
 		case i.regexObjectsHashTreeLevel.MatchString(path):
 			if r.Method != http.MethodPost {
 				http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
@@ -317,6 +361,18 @@ func (i *indices) indicesHandler() http.HandlerFunc {
 				i.postShardFile().ServeHTTP(w, r)
 				return
 			}
+			if r.Method == http.MethodGet {
+				i.getShardFile().ServeHTTP(w, r)
+				return
+			}
+			http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
+			return
+
+		case i.regexpShardFileMetadata.MatchString(path):
+			if r.Method == http.MethodGet {
+				i.getShardFileMetadata().ServeHTTP(w, r)
+				return
+			}
 			http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
 			return
 
@@ -334,7 +390,38 @@ func (i *indices) indicesHandler() http.HandlerFunc {
 			}
 			http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
 			return
-
+		case i.regexpPauseFileActivity.MatchString(path):
+			if r.Method == http.MethodPost {
+				i.postPauseFileActivity().ServeHTTP(w, r)
+				return
+			}
+			http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
+			return
+		case i.regexpResumeFileActivity.MatchString(path):
+			if r.Method == http.MethodPost {
+				i.postResumeFileActivity().ServeHTTP(w, r)
+				return
+			}
+			http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
+			return
+		case i.regexpListFiles.MatchString(path):
+			if r.Method == http.MethodPost {
+				i.postListFiles().ServeHTTP(w, r)
+				return
+			}
+			http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
+			return
+		case i.regexpAsyncReplicationTargetNode.MatchString(path):
+			if r.Method == http.MethodPost {
+				i.postAddAsyncReplicationTargetNode().ServeHTTP(w, r)
+				return
+			}
+			if r.Method == http.MethodDelete {
+				i.deleteAsyncReplicationTargetNode().ServeHTTP(w, r)
+				return
+			}
+			http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
+			return
 		default:
 			http.NotFound(w, r)
 			return
@@ -381,7 +468,7 @@ func (i *indices) postObjectSingle(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	obj, err := IndicesPayloads.SingleObject.Unmarshal(bodyBytes)
+	obj, err := IndicesPayloads.SingleObject.Unmarshal(bodyBytes, MethodPut)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -410,7 +497,7 @@ func (i *indices) postObjectBatch(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	objs, err := IndicesPayloads.ObjectList.Unmarshal(bodyBytes)
+	objs, err := IndicesPayloads.ObjectList.Unmarshal(bodyBytes, MethodPut)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -423,10 +510,6 @@ func (i *indices) postObjectBatch(w http.ResponseWriter, r *http.Request,
 	}
 
 	errs := i.shards.BatchPutObjects(r.Context(), index, shard, objs, schemaVersion)
-	if len(errs) > 0 && errors.Is(errs[0], reposdb.ErrShardNotFound) {
-		http.Error(w, errs[0].Error(), http.StatusInternalServerError)
-		return
-	}
 	errsJSON, err := IndicesPayloads.ErrorList.Marshal(errs)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -520,7 +603,7 @@ func (i *indices) getObject() http.Handler {
 			return
 		}
 
-		objBytes, err := IndicesPayloads.SingleObject.Marshal(obj)
+		objBytes, err := IndicesPayloads.SingleObject.Marshal(obj, MethodGet)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -679,7 +762,7 @@ func (i *indices) getObjectsMulti() http.Handler {
 			return
 		}
 
-		objsBytes, err := IndicesPayloads.ObjectList.Marshal(objs)
+		objsBytes, err := IndicesPayloads.ObjectList.Marshal(objs, MethodGet)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -1015,9 +1098,9 @@ func (i *indices) getObjectsDigest() http.Handler {
 	})
 }
 
-func (i *indices) getObjectsDigestsInTokenRange() http.Handler {
+func (i *indices) getObjectsDigestsInRange() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		args := i.regexObjectsDigestsInTokenRange.FindStringSubmatch(r.URL.Path)
+		args := i.regexObjectsDigestsInRange.FindStringSubmatch(r.URL.Path)
 		if len(args) != 3 {
 			http.Error(w, "invalid URI", http.StatusBadRequest)
 			return
@@ -1032,24 +1115,23 @@ func (i *indices) getObjectsDigestsInTokenRange() http.Handler {
 			return
 		}
 
-		var tokenRangeReq replica.DigestObjectsInTokenRangeReq
-		if err := json.Unmarshal(reqPayload, &tokenRangeReq); err != nil {
+		var rangeReq replica.DigestObjectsInRangeReq
+		if err := json.Unmarshal(reqPayload, &rangeReq); err != nil {
 			http.Error(w, "unmarshal digest objects in token range params from json: "+err.Error(),
 				http.StatusBadRequest)
 			return
 		}
 
-		digests, lastTokenRead, err := i.shards.DigestObjectsInTokenRange(r.Context(),
-			index, shard, tokenRangeReq.InitialToken, tokenRangeReq.FinalToken, tokenRangeReq.Limit)
+		digests, err := i.shards.DigestObjectsInRange(r.Context(),
+			index, shard, rangeReq.InitialUUID, rangeReq.FinalUUID, rangeReq.Limit)
 		if err != nil {
 			http.Error(w, "digest objects in range: "+err.Error(),
 				http.StatusInternalServerError)
 			return
 		}
 
-		resBytes, err := json.Marshal(replica.DigestObjectsInTokenRangeResp{
-			Digests:       digests,
-			LastTokenRead: lastTokenRead,
+		resBytes, err := json.Marshal(replica.DigestObjectsInRangeResp{
+			Digests: digests,
 		})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -1311,7 +1393,12 @@ func (i *indices) postShardFile() http.Handler {
 			return
 		}
 
-		fmt.Printf("%s/%s/%s n=%d\n", index, shard, filename, n)
+		i.logger.WithFields(logrus.Fields{
+			"index":    index,
+			"shard":    shard,
+			"fileName": filename,
+			"n":        n,
+		}).Debug()
 
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -1320,7 +1407,6 @@ func (i *indices) postShardFile() http.Handler {
 func (i *indices) postShard() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		args := i.regexpShard.FindStringSubmatch(r.URL.Path)
-		fmt.Println(args)
 		if len(args) != 3 {
 			http.Error(w, "invalid URI", http.StatusBadRequest)
 			return
@@ -1341,7 +1427,6 @@ func (i *indices) postShard() http.Handler {
 func (i *indices) putShardReinit() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		args := i.regexpShardReinit.FindStringSubmatch(r.URL.Path)
-
 		if len(args) != 3 {
 			http.Error(w, "invalid URI", http.StatusBadRequest)
 			return
@@ -1351,6 +1436,240 @@ func (i *indices) putShardReinit() http.Handler {
 
 		err := i.shards.ReInitShard(r.Context(), index, shard)
 		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		w.WriteHeader(http.StatusNoContent)
+	})
+}
+
+func (i *indices) getShardFileMetadata() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		args := i.regexpShardFileMetadata.FindStringSubmatch(r.URL.Path)
+		if len(args) != 4 {
+			http.Error(w, "invalid URI", http.StatusBadRequest)
+			return
+		}
+
+		indexName, shardName, relativeFilePath := args[1], args[2], args[3]
+
+		ct, ok := IndicesPayloads.ShardFiles.CheckContentTypeHeaderReq(r)
+		if !ok {
+			http.Error(w, errors.Errorf("unexpected content type: %s", ct).Error(),
+				http.StatusUnsupportedMediaType)
+			return
+		}
+
+		md, err := i.shards.GetFileMetadata(r.Context(), indexName, shardName, relativeFilePath)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		resBytes, err := json.Marshal(md)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		w.Write(resBytes)
+		w.WriteHeader(http.StatusOK)
+	})
+}
+
+func (i *indices) getShardFile() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		args := i.regexpShardFiles.FindStringSubmatch(r.URL.Path)
+		if len(args) != 4 {
+			http.Error(w, "invalid URI", http.StatusBadRequest)
+			return
+		}
+
+		indexName, shardName, relativeFilePath := args[1], args[2], args[3]
+
+		ct, ok := IndicesPayloads.ShardFiles.CheckContentTypeHeaderReq(r)
+		if !ok {
+			http.Error(w, errors.Errorf("unexpected content type: %s", ct).Error(),
+				http.StatusUnsupportedMediaType)
+			return
+		}
+
+		reader, err := i.shards.GetFile(r.Context(), indexName, shardName, relativeFilePath)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		defer reader.Close()
+
+		n, err := io.Copy(w, reader)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		i.logger.WithFields(logrus.Fields{
+			"action":        "replica_movement",
+			"index":         indexName,
+			"shard":         shardName,
+			"fileName":      relativeFilePath,
+			"fileSizeBytes": n,
+		}).Debug("Copied replica file")
+
+		w.WriteHeader(http.StatusOK)
+	})
+}
+
+func (i *indices) postPauseFileActivity() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		args := i.regexpPauseFileActivity.FindStringSubmatch(r.URL.Path)
+		if len(args) != 3 {
+			http.Error(w, "invalid URI", http.StatusBadRequest)
+			return
+		}
+
+		indexName, shardName := args[1], args[2]
+
+		schemaVersion, err := extractSchemaVersionFromUrlQuery(r.URL.Query())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		err = i.shards.PauseFileActivity(r.Context(), indexName, shardName, schemaVersion)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		i.logger.WithFields(logrus.Fields{
+			"action": "replica_movement",
+			"index":  indexName,
+			"shard":  shardName,
+		}).Debug("Paused replica file activity")
+
+		w.WriteHeader(http.StatusOK)
+	})
+}
+
+func (i *indices) postResumeFileActivity() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		args := i.regexpPauseFileActivity.FindStringSubmatch(r.URL.Path)
+		if len(args) != 3 {
+			http.Error(w, "invalid URI", http.StatusBadRequest)
+			return
+		}
+
+		indexName, shardName := args[1], args[2]
+
+		err := i.shards.ResumeFileActivity(r.Context(), indexName, shardName)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		i.logger.WithFields(logrus.Fields{
+			"action": "replica_movement",
+			"index":  indexName,
+			"shard":  shardName,
+		}).Debug("Resumed replica file activity")
+
+		w.WriteHeader(http.StatusOK)
+	})
+}
+
+func (i *indices) postListFiles() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		args := i.regexpListFiles.FindStringSubmatch(r.URL.Path)
+		if len(args) != 3 {
+			http.Error(w, "invalid URI", http.StatusBadRequest)
+			return
+		}
+
+		indexName, shardName := args[1], args[2]
+
+		relativeFilePaths, err := i.shards.ListFiles(r.Context(), indexName, shardName)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		resBytes, err := json.Marshal(relativeFilePaths)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		i.logger.WithFields(logrus.Fields{
+			"action":   "replica_movement",
+			"index":    indexName,
+			"shard":    shardName,
+			"numFiles": len(relativeFilePaths),
+		}).Debug("Listed replica files")
+
+		w.Write(resBytes)
+		w.WriteHeader(http.StatusOK)
+	})
+}
+
+func (i *indices) postAddAsyncReplicationTargetNode() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		args := i.regexpAsyncReplicationTargetNode.FindStringSubmatch(r.URL.Path)
+		if len(args) != 3 {
+			http.Error(w, "invalid URI", http.StatusBadRequest)
+			return
+		}
+
+		indexName, shardName := args[1], args[2]
+		schemaVersion, err := extractSchemaVersionFromUrlQuery(r.URL.Query())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		var targetNodeOverride additional.AsyncReplicationTargetNodeOverride
+		if err := json.NewDecoder(r.Body).Decode(&targetNodeOverride); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		err = i.shards.AddAsyncReplicationTargetNode(r.Context(), indexName, shardName, targetNodeOverride, schemaVersion)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+
+		w.WriteHeader(http.StatusOK)
+	})
+}
+
+func (i *indices) deleteAsyncReplicationTargetNode() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		args := i.regexpAsyncReplicationTargetNode.FindStringSubmatch(r.URL.Path)
+		if len(args) != 3 {
+			http.Error(w, "invalid URI", http.StatusBadRequest)
+			return
+		}
+
+		indexName, shardName := args[1], args[2]
+
+		var targetNodeOverride additional.AsyncReplicationTargetNodeOverride
+		if err := json.NewDecoder(r.Body).Decode(&targetNodeOverride); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		err := i.shards.RemoveAsyncReplicationTargetNode(r.Context(), indexName, shardName, targetNodeOverride)
+		if err != nil {
+			// There's no easy to have a re-usable error type via all our interfaces to reach the shard/index
+			if strings.Contains(err.Error(), "shard not found") {
+				http.Error(w, err.Error(), http.StatusNotFound)
+				return
+			}
+			if strings.Contains(err.Error(), fmt.Sprintf("local index %q not found", indexName)) {
+				http.Error(w, err.Error(), http.StatusNotFound)
+				return
+			}
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}

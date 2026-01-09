@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"time"
 
 	"github.com/weaviate/weaviate/entities/models"
 
@@ -30,41 +31,54 @@ import (
 )
 
 var (
-	// errConflictFindDeleted object exists on one replica but is deleted on the other.
+	// ErrConflictFindDeleted object exists on one replica but is deleted on the other.
 	//
 	// It depends on the order of operations
 	// Created -> Deleted    => It is safe in this case to propagate deletion to all replicas
 	// Created -> Deleted -> Created => propagating deletion will result in data lost
-	errConflictExistOrDeleted = errors.New("conflict: object has been deleted on another replica")
 
-	// errConflictObjectChanged object changed since last time and cannot be repaired
-	errConflictObjectChanged = errors.New("source object changed during repair")
+	ErrConflictExistOrDeleted = errors.New("conflict: object has been deleted on another replica")
+
+	// ErrConflictObjectChanged object changed since last time and cannot be repaired
+	ErrConflictObjectChanged = errors.New("source object changed during repair")
 )
 
 // repairer tries to detect inconsistencies and repair objects when reading them from replicas
 type repairer struct {
-	class            string
-	deletionStrategy string
-	client           finderClient // needed to commit and abort operation
-	logger           logrus.FieldLogger
+	class               string
+	getDeletionStrategy func() string
+	client              FinderClient // needed to commit and abort operation
+	metrics             *Metrics
+	logger              logrus.FieldLogger
 }
 
 // repairOne repairs a single object (used by Finder::GetOne)
 func (r *repairer) repairOne(ctx context.Context,
 	shard string,
 	id strfmt.UUID,
-	votes []objTuple, st rState,
+	votes []ObjTuple,
 	contentIdx int,
 ) (_ *storobj.Object, err error) {
+	r.metrics.IncReadRepairCount()
+
+	defer func(start time.Time) {
+		if err != nil {
+			r.metrics.IncReadRepairFailure()
+		}
+		r.metrics.ObserveReadRepairDuration(time.Since(start))
+	}(time.Now())
+
 	var (
-		deleted      bool
-		deletionTime int64
-		lastUTime    int64
-		winnerIdx    int
-		cl           = r.client
+		deleted          bool
+		deletionTime     int64
+		lastUTime        int64
+		winnerIdx        int
+		cl               = r.client
+		deletionStrategy = r.getDeletionStrategy()
 	)
+
 	for i, x := range votes {
-		if x.o.Deleted {
+		if x.O.Deleted {
 			deleted = true
 
 			if x.UTime > deletionTime {
@@ -77,10 +91,10 @@ func (r *repairer) repairOne(ctx context.Context,
 		}
 	}
 
-	if deleted && r.deletionStrategy == models.ReplicationConfigDeletionStrategyDeleteOnConflict {
+	if deleted && deletionStrategy == models.ReplicationConfigDeletionStrategyDeleteOnConflict {
 		gr := enterrors.NewErrorGroupWrapper(r.logger)
 		for _, vote := range votes {
-			if vote.o.Deleted && vote.UTime == deletionTime {
+			if vote.O.Deleted && vote.UTime == deletionTime {
 				continue
 			}
 
@@ -93,12 +107,12 @@ func (r *repairer) repairOne(ctx context.Context,
 					LastUpdateTimeUnixMilli: deletionTime,
 					StaleUpdateTime:         vote.UTime,
 				}}
-				resp, err := cl.Overwrite(ctx, vote.sender, r.class, shard, ups)
+				resp, err := cl.Overwrite(ctx, vote.Sender, r.class, shard, ups)
 				if err != nil {
-					return fmt.Errorf("node %q could not repair deleted object: %w", vote.sender, err)
+					return fmt.Errorf("node %q could not repair deleted object: %w", vote.Sender, err)
 				}
 				if len(resp) > 0 && resp[0].Err != "" {
-					return fmt.Errorf("overwrite deleted object %w %s: %s", errConflictObjectChanged, vote.sender, resp[0].Err)
+					return fmt.Errorf("overwrite deleted object %w %s: %s", ErrConflictObjectChanged, vote.Sender, resp[0].Err)
 				}
 				return nil
 			})
@@ -107,22 +121,22 @@ func (r *repairer) repairOne(ctx context.Context,
 		return nil, gr.Wait()
 	}
 
-	if deleted && r.deletionStrategy != models.ReplicationConfigDeletionStrategyTimeBasedResolution {
-		return nil, errConflictExistOrDeleted
+	if deleted && deletionStrategy != models.ReplicationConfigDeletionStrategyTimeBasedResolution {
+		return nil, ErrConflictExistOrDeleted
 	}
 
 	// fetch most recent object
-	updates := votes[contentIdx].o
+	updates := votes[contentIdx].O
 	winner := votes[winnerIdx]
 
 	if updates.UpdateTime() != lastUTime {
-		updates, err = cl.FullRead(ctx, winner.sender, r.class, shard, id,
+		updates, err = cl.FullRead(ctx, winner.Sender, r.class, shard, id,
 			search.SelectProperties{}, additional.Properties{}, 9)
 		if err != nil {
-			return nil, fmt.Errorf("get most recent object from %s: %w", winner.sender, err)
+			return nil, fmt.Errorf("get most recent object from %s: %w", winner.Sender, err)
 		}
 		if updates.UpdateTime() != lastUTime {
-			return nil, fmt.Errorf("fetch new state from %s: %w, %v", winner.sender, errConflictObjectChanged, err)
+			return nil, fmt.Errorf("fetch new state from %s: %w, %w", winner.Sender, ErrConflictObjectChanged, err)
 		}
 	}
 
@@ -137,15 +151,22 @@ func (r *repairer) repairOne(ctx context.Context,
 		gr.Go(func() error {
 			var latestObject *models.Object
 			var vector []float32
-			var vectors models.Vectors
+			var vectors map[string][]float32
+			var multiVectors map[string][][]float32
 
 			if !updates.Deleted {
 				latestObject = &updates.Object.Object
 				vector = updates.Object.Vector
 				if updates.Object.Vectors != nil {
-					vectors = make(models.Vectors, len(updates.Object.Vectors))
-					for i, v := range updates.Object.Vectors {
-						vectors[i] = v
+					vectors = make(map[string][]float32, len(updates.Object.Vectors))
+					for targetVector, v := range updates.Object.Vectors {
+						vectors[targetVector] = v
+					}
+				}
+				if updates.Object.MultiVectors != nil {
+					multiVectors = make(map[string][][]float32, len(updates.Object.MultiVectors))
+					for targetVector, v := range updates.Object.MultiVectors {
+						multiVectors[targetVector] = v
 					}
 				}
 			}
@@ -157,14 +178,15 @@ func (r *repairer) repairOne(ctx context.Context,
 				LatestObject:            latestObject,
 				Vector:                  vector,
 				Vectors:                 vectors,
+				MultiVectors:            multiVectors,
 				StaleUpdateTime:         vote.UTime,
 			}}
-			resp, err := cl.Overwrite(ctx, vote.sender, r.class, shard, ups)
+			resp, err := cl.Overwrite(ctx, vote.Sender, r.class, shard, ups)
 			if err != nil {
-				return fmt.Errorf("node %q could not repair object: %w", vote.sender, err)
+				return fmt.Errorf("node %q could not repair object: %w", vote.Sender, err)
 			}
 			if len(resp) > 0 && resp[0].Err != "" {
-				return fmt.Errorf("overwrite %w %s: %s", errConflictObjectChanged, vote.sender, resp[0].Err)
+				return fmt.Errorf("overwrite %w %s: %s", ErrConflictObjectChanged, vote.Sender, resp[0].Err)
 			}
 			return nil
 		})
@@ -185,18 +207,28 @@ type iTuple struct {
 func (r *repairer) repairExist(ctx context.Context,
 	shard string,
 	id strfmt.UUID,
-	votes []boolTuple,
-	st rState,
+	votes []BoolTuple,
 ) (_ bool, err error) {
+	r.metrics.IncReadRepairCount()
+
+	defer func(start time.Time) {
+		if err != nil {
+			r.metrics.IncReadRepairFailure()
+		}
+		r.metrics.ObserveReadRepairDuration(time.Since(start))
+	}(time.Now())
+
 	var (
-		deleted      bool
-		deletionTime int64
-		lastUTime    int64
-		winnerIdx    int
-		cl           = r.client
+		deleted          bool
+		deletionTime     int64
+		lastUTime        int64
+		winnerIdx        int
+		cl               = r.client
+		deletionStrategy = r.getDeletionStrategy()
 	)
+
 	for i, x := range votes {
-		if x.o.Deleted {
+		if x.O.Deleted {
 			deleted = true
 
 			if x.UTime > deletionTime {
@@ -209,11 +241,11 @@ func (r *repairer) repairExist(ctx context.Context,
 		}
 	}
 
-	if deleted && r.deletionStrategy == models.ReplicationConfigDeletionStrategyDeleteOnConflict {
+	if deleted && deletionStrategy == models.ReplicationConfigDeletionStrategyDeleteOnConflict {
 		gr := enterrors.NewErrorGroupWrapper(r.logger)
 
 		for _, vote := range votes {
-			if vote.o.Deleted && vote.UTime == deletionTime {
+			if vote.O.Deleted && vote.UTime == deletionTime {
 				continue
 			}
 
@@ -226,12 +258,12 @@ func (r *repairer) repairExist(ctx context.Context,
 					LastUpdateTimeUnixMilli: deletionTime,
 					StaleUpdateTime:         vote.UTime,
 				}}
-				resp, err := cl.Overwrite(ctx, vote.sender, r.class, shard, ups)
+				resp, err := cl.Overwrite(ctx, vote.Sender, r.class, shard, ups)
 				if err != nil {
-					return fmt.Errorf("node %q could not repair deleted object: %w", vote.sender, err)
+					return fmt.Errorf("node %q could not repair deleted object: %w", vote.Sender, err)
 				}
 				if len(resp) > 0 && resp[0].Err != "" {
-					return fmt.Errorf("overwrite deleted object %w %s: %s", errConflictObjectChanged, vote.sender, resp[0].Err)
+					return fmt.Errorf("overwrite deleted object %w %s: %s", ErrConflictObjectChanged, vote.Sender, resp[0].Err)
 				}
 				return nil
 			})
@@ -240,18 +272,18 @@ func (r *repairer) repairExist(ctx context.Context,
 		return false, gr.Wait()
 	}
 
-	if deleted && r.deletionStrategy != models.ReplicationConfigDeletionStrategyTimeBasedResolution {
-		return false, errConflictExistOrDeleted
+	if deleted && deletionStrategy != models.ReplicationConfigDeletionStrategyTimeBasedResolution {
+		return false, ErrConflictExistOrDeleted
 	}
 
 	// fetch most recent object
 	winner := votes[winnerIdx]
-	resp, err := cl.FullRead(ctx, winner.sender, r.class, shard, id, search.SelectProperties{}, additional.Properties{}, 9)
+	resp, err := cl.FullRead(ctx, winner.Sender, r.class, shard, id, search.SelectProperties{}, additional.Properties{}, 9)
 	if err != nil {
-		return false, fmt.Errorf("get most recent object from %s: %w", winner.sender, err)
+		return false, fmt.Errorf("get most recent object from %s: %w", winner.Sender, err)
 	}
 	if resp.UpdateTime() != lastUTime {
-		return false, fmt.Errorf("fetch new state from %s: %w, %v", winner.sender, errConflictObjectChanged, err)
+		return false, fmt.Errorf("fetch new state from %s: %w, %w", winner.Sender, ErrConflictObjectChanged, err)
 	}
 
 	gr, ctx := enterrors.NewErrorGroupWithContextWrapper(r.logger, ctx)
@@ -266,15 +298,22 @@ func (r *repairer) repairExist(ctx context.Context,
 		gr.Go(func() error {
 			var latestObject *models.Object
 			var vector []float32
-			var vectors models.Vectors
+			var vectors map[string][]float32
+			var multiVectors map[string][][]float32
 
 			if !resp.Deleted {
 				latestObject = &resp.Object.Object
 				vector = resp.Object.Vector
 				if resp.Object.Vectors != nil {
-					vectors = make(models.Vectors, len(resp.Object.Vectors))
-					for i, v := range resp.Object.Vectors {
-						vectors[i] = v
+					vectors = make(map[string][]float32, len(resp.Object.Vectors))
+					for targetVector, v := range resp.Object.Vectors {
+						vectors[targetVector] = v
+					}
+				}
+				if resp.Object.MultiVectors != nil {
+					multiVectors = make(map[string][][]float32, len(resp.Object.MultiVectors))
+					for targetVector, v := range resp.Object.MultiVectors {
+						multiVectors[targetVector] = v
 					}
 				}
 			}
@@ -286,15 +325,16 @@ func (r *repairer) repairExist(ctx context.Context,
 				LatestObject:            latestObject,
 				Vector:                  vector,
 				Vectors:                 vectors,
+				MultiVectors:            multiVectors,
 				StaleUpdateTime:         vote.UTime,
 			}}
 
-			resp, err := cl.Overwrite(ctx, vote.sender, r.class, shard, ups)
+			resp, err := cl.Overwrite(ctx, vote.Sender, r.class, shard, ups)
 			if err != nil {
-				return fmt.Errorf("node %q could not repair object: %w", vote.sender, err)
+				return fmt.Errorf("node %q could not repair object: %w", vote.Sender, err)
 			}
 			if len(resp) > 0 && resp[0].Err != "" {
-				return fmt.Errorf("overwrite %w %s: %s", errConflictObjectChanged, vote.sender, resp[0].Err)
+				return fmt.Errorf("overwrite %w %s: %s", ErrConflictObjectChanged, vote.Sender, resp[0].Err)
 			}
 
 			return nil
@@ -308,10 +348,18 @@ func (r *repairer) repairExist(ctx context.Context,
 func (r *repairer) repairBatchPart(ctx context.Context,
 	shard string,
 	ids []strfmt.UUID,
-	votes []vote,
-	st rState,
+	votes []Vote,
 	contentIdx int,
-) ([]*storobj.Object, error) {
+) (_ []*storobj.Object, err error) {
+	r.metrics.IncReadRepairCount()
+
+	defer func(start time.Time) {
+		if err != nil {
+			r.metrics.IncReadRepairFailure()
+		}
+		r.metrics.ObserveReadRepairDuration(time.Since(start))
+	}(time.Now())
+
 	var (
 		result            = make([]*storobj.Object, len(ids)) // final result
 		lastTimes         = make([]iTuple, len(ids))          // most recent times
@@ -321,7 +369,8 @@ func (r *repairer) repairBatchPart(ctx context.Context,
 		nVotes            = len(votes)
 		// The input objects cannot be used for repair because
 		// their attributes might have been filtered out
-		reFetchSet = make(map[int]struct{})
+		reFetchSet       = make(map[int]struct{})
+		deletionStrategy = r.getDeletionStrategy()
 	)
 
 	// find most recent objects
@@ -423,13 +472,13 @@ func (r *repairer) repairBatchPart(ctx context.Context,
 				continue
 			}
 
-			if x.Deleted && r.deletionStrategy == models.ReplicationConfigDeletionStrategyDeleteOnConflict {
+			if x.Deleted && deletionStrategy == models.ReplicationConfigDeletionStrategyDeleteOnConflict {
 				alreadyDeleted := false
 
 				if rid == contentIdx {
-					alreadyDeleted = vote.batchReply.FullData[j].Deleted
+					alreadyDeleted = vote.BatchReply.FullData[j].Deleted
 				} else {
-					alreadyDeleted = vote.batchReply.DigestData[j].Deleted
+					alreadyDeleted = vote.BatchReply.DigestData[j].Deleted
 				}
 
 				if alreadyDeleted && lastDeletionTimes[j] == vote.UpdateTimeAt(j) {
@@ -448,7 +497,7 @@ func (r *repairer) repairBatchPart(ctx context.Context,
 				continue
 			}
 
-			if x.Deleted && r.deletionStrategy != models.ReplicationConfigDeletionStrategyTimeBasedResolution {
+			if x.Deleted && deletionStrategy != models.ReplicationConfigDeletionStrategyTimeBasedResolution {
 				// note: conflict is not resolved
 				continue
 			}
@@ -458,7 +507,8 @@ func (r *repairer) repairBatchPart(ctx context.Context,
 			if x.T != cTime && vote.Count[j] == nVotes {
 				var latestObject *models.Object
 				var vector []float32
-				var vectors models.Vectors
+				var vectors map[string][]float32
+				var multiVectors map[string][][]float32
 
 				deleted := x.Deleted && lastDeletionTimes[j] == x.T
 
@@ -466,9 +516,15 @@ func (r *repairer) repairBatchPart(ctx context.Context,
 					latestObject = &result[j].Object
 					vector = result[j].Vector
 					if result[j].Vectors != nil {
-						vectors = make(models.Vectors, len(result[j].Vectors))
-						for i, v := range result[j].Vectors {
-							vectors[i] = v
+						vectors = make(map[string][]float32, len(result[j].Vectors))
+						for targetVector, v := range result[j].Vectors {
+							vectors[targetVector] = v
+						}
+					}
+					if result[j].MultiVectors != nil {
+						multiVectors = make(map[string][][]float32, len(result[j].MultiVectors))
+						for targetVector, v := range result[j].MultiVectors {
+							multiVectors[targetVector] = v
 						}
 					}
 				}
@@ -480,6 +536,7 @@ func (r *repairer) repairBatchPart(ctx context.Context,
 					LatestObject:            latestObject,
 					Vector:                  vector,
 					Vectors:                 vectors,
+					MultiVectors:            multiVectors,
 					StaleUpdateTime:         cTime,
 				}
 				query = append(query, &obj)

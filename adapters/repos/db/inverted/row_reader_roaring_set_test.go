@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -15,8 +15,6 @@ import (
 	"bytes"
 	"context"
 	"testing"
-
-	"github.com/sirupsen/logrus"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/weaviate/sroar"
@@ -61,10 +59,11 @@ func TestRowReaderRoaringSet(t *testing.T) {
 			operator: filters.OperatorNotEqual,
 			expected: []kvData{
 				{"ccc", func() []uint64 {
-					bm := sroar.NewBitmap()
-					bm.SetMany([]uint64{111, 222, 333})
-					return roaringset.NewInvertedBitmap(
-						bm, maxDocID+roaringset.DefaultBufferIncrement, logrus.New()).ToArray()
+					bm := sroar.Prefill(maxDocID)
+					for _, x := range []uint64{111, 222, 333} {
+						bm.Remove(x)
+					}
+					return bm.ToArray()
 				}()},
 			},
 		},
@@ -186,13 +185,14 @@ func TestRowReaderRoaringSet(t *testing.T) {
 		type readResult struct {
 			k []byte
 			v *sroar.Bitmap
+			r func()
 		}
 
 		t.Run(tc.name, func(t *testing.T) {
 			result := []readResult{}
 			rowReader := createRowReaderRoaringSet([]byte(tc.value), tc.operator, data)
-			rowReader.Read(ctx, func(k []byte, v *sroar.Bitmap) (bool, error) {
-				result = append(result, readResult{k, v})
+			rowReader.Read(ctx, func(k []byte, v *sroar.Bitmap, release func()) (bool, error) {
+				result = append(result, readResult{k, v, release})
 				return true, nil
 			})
 
@@ -203,6 +203,7 @@ func TestRowReaderRoaringSet(t *testing.T) {
 				for _, expectedV := range expectedKV.v {
 					assert.True(t, result[i].v.Contains(expectedV))
 				}
+				result[i].r()
 			}
 		})
 
@@ -215,8 +216,8 @@ func TestRowReaderRoaringSet(t *testing.T) {
 
 			result := []readResult{}
 			rowReader := createRowReaderRoaringSet([]byte(tc.value), tc.operator, data)
-			rowReader.Read(ctx, func(k []byte, v *sroar.Bitmap) (bool, error) {
-				result = append(result, readResult{k, v})
+			rowReader.Read(ctx, func(k []byte, v *sroar.Bitmap, release func()) (bool, error) {
+				result = append(result, readResult{k, v, release})
 				if len(result) >= limit {
 					return false, nil
 				}
@@ -230,6 +231,7 @@ func TestRowReaderRoaringSet(t *testing.T) {
 				for _, expectedV := range expectedKV.v {
 					assert.True(t, result[i].v.Contains(expectedV))
 				}
+				result[i].r()
 			}
 		})
 	}
@@ -286,15 +288,14 @@ func createRowReaderRoaringSet(value []byte, operator filters.Operator, data []k
 		value:     value,
 		operator:  operator,
 		newCursor: func() lsmkv.CursorRoaringSet { return &dummyCursorRoaringSet{data: data} },
-		getter: func(key []byte) (*sroar.Bitmap, error) {
+		getter: func(key []byte) (*sroar.Bitmap, func(), error) {
 			for i := 0; i < len(data); i++ {
 				if bytes.Equal([]byte(data[i].k), key) {
-					return roaringset.NewBitmap(data[i].v...), nil
+					return roaringset.NewBitmap(data[i].v...), noopRelease, nil
 				}
 			}
-			return nil, entlsmkv.NotFound
+			return nil, noopRelease, entlsmkv.NotFound
 		},
-		bitmapFactory: roaringset.NewBitmapFactory(
-			func() uint64 { return maxDocID }, logrus.New()),
+		bitmapFactory: roaringset.NewBitmapFactory(roaringset.NewBitmapBufPoolNoop(), func() uint64 { return maxDocID }),
 	}
 }

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -17,32 +17,50 @@ import (
 	"context"
 	"testing"
 
-	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
-	"github.com/weaviate/weaviate/entities/storobj"
-
 	"github.com/go-openapi/strfmt"
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus/hooks/test"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+
+	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
+	replicationTypes "github.com/weaviate/weaviate/cluster/replication/types"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema"
+	"github.com/weaviate/weaviate/entities/storobj"
 	flatent "github.com/weaviate/weaviate/entities/vectorindex/flat"
-
 	"github.com/weaviate/weaviate/entities/vectorindex/hnsw"
+	"github.com/weaviate/weaviate/usecases/cluster"
 	"github.com/weaviate/weaviate/usecases/memwatch"
+	schemaUC "github.com/weaviate/weaviate/usecases/schema"
+	"github.com/weaviate/weaviate/usecases/sharding"
 )
 
 func TestVectorDistanceQuery(t *testing.T) {
 	logger, _ := test.NewNullLogger()
 	dirName := t.TempDir()
-
-	repo, err := New(logger, Config{
+	shardState := singleShardState()
+	mockSchemaReader := schemaUC.NewMockSchemaReader(t)
+	mockSchemaReader.EXPECT().Shards(mock.Anything).Return(shardState.AllPhysicalShards(), nil).Maybe()
+	mockSchemaReader.EXPECT().Read(mock.Anything, mock.Anything, mock.Anything).RunAndReturn(func(className string, retryIfClassNotFound bool, readFunc func(*models.Class, *sharding.State) error) error {
+		class := &models.Class{Class: className}
+		return readFunc(class, shardState)
+	}).Maybe()
+	mockSchemaReader.EXPECT().ShardReplicas(mock.Anything, mock.Anything).Return([]string{"node1"}, nil).Maybe()
+	mockReplicationFSMReader := replicationTypes.NewMockReplicationFSMReader(t)
+	mockReplicationFSMReader.EXPECT().FilterOneShardReplicasRead(mock.Anything, mock.Anything, mock.Anything).Return([]string{"node1"}).Maybe()
+	mockReplicationFSMReader.EXPECT().FilterOneShardReplicasWrite(mock.Anything, mock.Anything, mock.Anything).Return([]string{"node1"}, nil).Maybe()
+	mockNodeSelector := cluster.NewMockNodeSelector(t)
+	mockNodeSelector.EXPECT().LocalName().Return("node1").Maybe()
+	mockNodeSelector.EXPECT().NodeHostname(mock.Anything).Return("node1", true).Maybe()
+	repo, err := New(logger, "node1", Config{
 		MemtablesFlushDirtyAfter:  60,
 		RootPath:                  dirName,
 		QueryMaximumResults:       10,
 		MaxImportGoroutinesFactor: 1,
 		DisableLazyLoadShards:     true, // need access to the shard directly to convert UUIDs to docIds
-	}, &fakeRemoteClient{}, &fakeNodeResolver{}, &fakeRemoteNodeClient{}, &fakeReplicationClient{}, nil, memwatch.NewDummyMonitor())
+	}, &FakeRemoteClient{}, mockNodeSelector, &FakeRemoteNodeClient{}, &FakeReplicationClient{}, nil, memwatch.NewDummyMonitor(),
+		mockNodeSelector, mockSchemaReader, mockReplicationFSMReader)
 	require.Nil(t, err)
 
 	class := &models.Class{
@@ -58,13 +76,13 @@ func TestVectorDistanceQuery(t *testing.T) {
 	}
 	schemaGetter := &fakeSchemaGetter{
 		schema:     schema.Schema{Objects: &models.Schema{Classes: []*models.Class{class}}},
-		shardState: singleShardState(),
+		shardState: shardState,
 	}
 	repo.SetSchemaGetter(schemaGetter)
-	migrator := NewMigrator(repo, logger)
+	migrator := NewMigrator(repo, logger, "node1")
 
 	require.Nil(t,
-		migrator.AddClass(context.Background(), class, schemaGetter.shardState))
+		migrator.AddClass(context.Background(), class))
 	// update schema getter so it's in sync with class
 	schemaGetter.schema = schema.Schema{
 		Objects: &models.Schema{
@@ -97,7 +115,8 @@ func TestVectorDistanceQuery(t *testing.T) {
 			context.Background(),
 			&models.Object{ID: ids[0], Class: class.Class},
 			nil,
-			map[string]models.Vector{"custom1": vectors[0], "custom2": vectors[1], "custom3": vectors[2]},
+			map[string][]float32{"custom1": vectors[0], "custom2": vectors[1], "custom3": vectors[2]},
+			nil,
 			nil,
 			0),
 		)
@@ -109,7 +128,7 @@ func TestVectorDistanceQuery(t *testing.T) {
 		_, err = shards[0].VectorDistanceForQuery(
 			context.Background(),
 			docId,
-			[][]float32{vectors[1], vectors[2], vectors[3]},
+			[]models.Vector{vectors[1], vectors[2], vectors[3]},
 			[]string{"custom1", "custom2"},
 		)
 		require.NotNil(t, err)
@@ -117,7 +136,7 @@ func TestVectorDistanceQuery(t *testing.T) {
 		_, err = shards[0].VectorDistanceForQuery(
 			context.Background(),
 			docId,
-			[][]float32{},
+			[]models.Vector{},
 			[]string{},
 		)
 		require.NotNil(t, err)
@@ -125,14 +144,14 @@ func TestVectorDistanceQuery(t *testing.T) {
 		_, err = shards[0].VectorDistanceForQuery(
 			context.Background(),
 			docId,
-			[][]float32{vectors[1], vectors[2]},
+			[]models.Vector{vectors[1], vectors[2]},
 			[]string{"custom1", "doesNotExist"})
 		require.NotNil(t, err)
 
 		_, err = shards[0].VectorDistanceForQuery(
 			context.Background(),
 			docId,
-			[][]float32{vectors[1], {1, 0}},
+			[]models.Vector{vectors[1], []float32{1, 0}},
 			[]string{"custom1", "custom2"})
 		require.NotNil(t, err)
 	})
@@ -142,7 +161,8 @@ func TestVectorDistanceQuery(t *testing.T) {
 			context.Background(),
 			&models.Object{ID: ids[1], Class: class.Class},
 			nil,
-			map[string]models.Vector{"custom1": vectors[0], "custom2": vectors[1], "custom3": vectors[2]},
+			map[string][]float32{"custom1": vectors[0], "custom2": vectors[1], "custom3": vectors[2]},
+			nil,
 			nil,
 			0),
 		)
@@ -152,7 +172,7 @@ func TestVectorDistanceQuery(t *testing.T) {
 		distances, err := shards[0].VectorDistanceForQuery(
 			context.Background(),
 			docId,
-			[][]float32{vectors[1], vectors[2], vectors[3]},
+			[]models.Vector{vectors[1], vectors[2], vectors[3]},
 			[]string{"custom1", "custom2", "custom3"})
 		require.Nil(t, err)
 		require.Len(t, distances, 3)
@@ -166,7 +186,8 @@ func TestVectorDistanceQuery(t *testing.T) {
 			context.Background(),
 			&models.Object{ID: ids[2], Class: class.Class},
 			nil,
-			map[string]models.Vector{"custom1": vectors[0], "custom2": vectors[1]},
+			map[string][]float32{"custom1": vectors[0], "custom2": vectors[1]},
+			nil,
 			nil,
 			0),
 		)
@@ -178,7 +199,7 @@ func TestVectorDistanceQuery(t *testing.T) {
 		distances, err := shards[0].VectorDistanceForQuery(
 			context.Background(),
 			docId,
-			[][]float32{vectors[1], vectors[2]},
+			[]models.Vector{vectors[1], vectors[2]},
 
 			[]string{"custom1", "custom2"})
 		require.Nil(t, err)
@@ -190,7 +211,7 @@ func TestVectorDistanceQuery(t *testing.T) {
 		_, err = shards[0].VectorDistanceForQuery(
 			context.Background(),
 			docId,
-			[][]float32{vectors[1], vectors[2]},
+			[]models.Vector{vectors[1], vectors[2]},
 			[]string{"custom1", "custom3"})
 		require.NotNil(t, err)
 	})

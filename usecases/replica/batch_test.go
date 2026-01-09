@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -18,6 +18,7 @@ import (
 
 	"github.com/go-openapi/strfmt"
 	"github.com/stretchr/testify/assert"
+
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/storobj"
 )
@@ -33,9 +34,9 @@ func TestBatchInput(t *testing.T) {
 		ids[i] = uuid
 		data[i] = objectEx(uuid, 1, "S1", "N1")
 	}
-	parts := cluster(createBatch(data))
+	parts := clusterObjectByShard(createBatch(data))
 	assert.Len(t, parts, 1)
-	assert.Equal(t, parts[0], shardPart{
+	assert.Equal(t, parts[0], ShardPart{
 		Shard: "S1",
 		Node:  "N1",
 		Data:  data,
@@ -52,7 +53,7 @@ func TestBatchInput(t *testing.T) {
 	data[5].BelongsToShard = "S2"
 	data[5].BelongsToNode = "N2"
 
-	parts = cluster(createBatch(data))
+	parts = clusterObjectByShard(createBatch(data))
 	sort.Slice(parts, func(i, j int) bool { return len(parts[i].Index) < len(parts[j].Index) })
 	assert.Len(t, parts, 2)
 	assert.ElementsMatch(t, parts[0].ObjectIDs(), []strfmt.UUID{ids[0], ids[2], ids[3], ids[5]})
@@ -62,33 +63,6 @@ func TestBatchInput(t *testing.T) {
 	assert.ElementsMatch(t, parts[1].ObjectIDs(), []strfmt.UUID{ids[1], ids[4], ids[6], ids[7], ids[8]})
 	assert.Equal(t, parts[1].Shard, "S1")
 	assert.Equal(t, parts[1].Node, "N1")
-}
-
-func genInputs(node, shard string, updateTime int64, ids []strfmt.UUID) ([]*storobj.Object, []RepairResponse) {
-	xs := make([]*storobj.Object, len(ids))
-	digestR := make([]RepairResponse, len(ids))
-	for i, id := range ids {
-		xs[i] = &storobj.Object{
-			Object: models.Object{
-				ID:                 id,
-				LastUpdateTimeUnix: updateTime,
-			},
-			BelongsToShard: shard,
-			BelongsToNode:  node,
-		}
-		digestR[i] = RepairResponse{ID: ids[i].String(), UpdateTime: updateTime}
-	}
-	return xs, digestR
-}
-
-func setObjectsConsistency(xs []*storobj.Object, isConsistent bool) []*storobj.Object {
-	want := make([]*storobj.Object, len(xs))
-	for i, x := range xs {
-		cp := *x
-		cp.IsConsistent = isConsistent
-		want[i] = &cp
-	}
-	return want
 }
 
 func objectEx(id strfmt.UUID, lastTime int64, shard, node string) *storobj.Object {

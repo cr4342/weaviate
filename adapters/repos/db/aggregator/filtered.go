@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -16,6 +16,7 @@ import (
 	"fmt"
 
 	"github.com/weaviate/weaviate/entities/additional"
+	"github.com/weaviate/weaviate/entities/dto"
 
 	"github.com/pkg/errors"
 	"github.com/weaviate/weaviate/adapters/repos/db/docid"
@@ -58,7 +59,7 @@ func (fa *filteredAggregator) hybrid(ctx context.Context) (*aggregation.Result, 
 		}
 
 		if fa.params.ObjectLimit == nil {
-			limit := hybrid.DefaultLimit
+			limit := int(fa.defaultLimit)
 			fa.params.ObjectLimit = &limit
 		}
 
@@ -70,10 +71,13 @@ func (fa *filteredAggregator) hybrid(ctx context.Context) (*aggregation.Result, 
 		return sparse, scores, nil
 	}
 
-	denseSearch := func(vec []float32) ([]*storobj.Object, []float32, error) {
+	denseSearch := func(vec models.Vector) ([]*storobj.Object, []float32, error) {
 		allowList, err := fa.buildAllowList(ctx)
 		if err != nil {
 			return nil, nil, err
+		}
+		if allowList != nil {
+			defer allowList.Close()
 		}
 
 		res, dists, err := fa.objectVectorSearch(ctx, vec, allowList)
@@ -107,8 +111,16 @@ func (fa *filteredAggregator) filtered(ctx context.Context) (*aggregation.Result
 	if err != nil {
 		return nil, err
 	}
+	if allowList != nil {
+		defer allowList.Close()
+	}
 
-	if len(fa.params.SearchVector) > 0 {
+	isVectorEmpty, err := dto.IsVectorEmpty(fa.params.SearchVector)
+	if err != nil {
+		return nil, fmt.Errorf("aggregate filtered: %w", err)
+	}
+
+	if !isVectorEmpty {
 		foundIDs, _, err = fa.vectorSearch(ctx, allowList, fa.params.SearchVector)
 		if err != nil {
 			return nil, err
@@ -130,7 +142,7 @@ func (fa *filteredAggregator) bm25Objects(ctx context.Context, kw *searchparams.
 	kw.ChooseSearchableProperties(class)
 
 	objs, scores, err := inverted.NewBM25Searcher(cfg.BM25, fa.store, fa.getSchema.ReadOnlyClass,
-		propertyspecific.Indices{}, fa.classSearcher,
+		propertyspecific.Indices{}, fa.classSearcher, fa.stopwords,
 		fa.GetPropertyLengthTracker(), fa.logger, fa.shardVersion,
 	).BM25F(ctx, nil, fa.params.ClassName, *fa.params.ObjectLimit, *kw, additional.Properties{})
 	if err != nil {
@@ -147,18 +159,18 @@ func (fa *filteredAggregator) properties(ctx context.Context,
 		return nil, errors.Wrap(err, "prepare aggregators for props")
 	}
 
-	scan := func(properties *models.PropertySchema, docID uint64) (bool, error) {
+	scan := func(properties *models.PropertySchema, docID uint64) error {
 		if err := fa.AnalyzeObject(ctx, properties, propAggs); err != nil {
-			return false, errors.Wrapf(err, "analyze object %d", docID)
+			return errors.Wrapf(err, "analyze object %d", docID)
 		}
-		return true, nil
+		return nil
 	}
 	propertyNames := make([]string, 0, len(propAggs))
 	for k := range propAggs {
 		propertyNames = append(propertyNames, k)
 	}
 
-	err = docid.ScanObjectsLSM(fa.store, ids, scan, propertyNames)
+	err = docid.ScanObjectsLSM(fa.store, ids, scan, propertyNames, fa.logger)
 	if err != nil {
 		return nil, errors.Wrap(err, "properties view tx")
 	}
@@ -184,7 +196,7 @@ func (fa *filteredAggregator) AnalyzeObject(ctx context.Context,
 		}
 
 		if err := fa.addPropValue(prop, value); err != nil {
-			return fmt.Errorf("failed to add prop value: %s", err)
+			return fmt.Errorf("failed to add prop value: %w", err)
 		}
 	}
 

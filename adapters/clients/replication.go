@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -26,6 +26,7 @@ import (
 	"github.com/go-openapi/strfmt"
 	"github.com/pkg/errors"
 	"github.com/weaviate/weaviate/adapters/handlers/rest/clusterapi"
+	"github.com/weaviate/weaviate/cluster/router/types"
 	"github.com/weaviate/weaviate/entities/additional"
 	"github.com/weaviate/weaviate/entities/filters"
 	"github.com/weaviate/weaviate/entities/search"
@@ -50,8 +51,8 @@ func NewReplicationClient(httpClient *http.Client) replica.Client {
 func (c *replicationClient) FetchObject(ctx context.Context, host, index,
 	shard string, id strfmt.UUID, selectProps search.SelectProperties,
 	additional additional.Properties, numRetries int,
-) (objects.Replica, error) {
-	resp := objects.Replica{}
+) (replica.Replica, error) {
+	resp := replica.Replica{}
 	req, err := newHttpReplicaRequest(ctx, http.MethodGet, host, index, shard, "", id.String(), nil, 0)
 	if err != nil {
 		return resp, fmt.Errorf("create http request: %w", err)
@@ -62,8 +63,8 @@ func (c *replicationClient) FetchObject(ctx context.Context, host, index,
 
 func (c *replicationClient) DigestObjects(ctx context.Context,
 	host, index, shard string, ids []strfmt.UUID, numRetries int,
-) (result []replica.RepairResponse, err error) {
-	var resp []replica.RepairResponse
+) (result []types.RepairResponse, err error) {
+	var resp []types.RepairResponse
 	body, err := json.Marshal(ids)
 	if err != nil {
 		return nil, fmt.Errorf("marshal digest objects input: %w", err)
@@ -78,28 +79,28 @@ func (c *replicationClient) DigestObjects(ctx context.Context,
 	return resp, err
 }
 
-func (c *replicationClient) DigestObjectsInTokenRange(ctx context.Context,
-	host, index, shard string, initialToken, finalToken uint64, limit int,
-) (result []replica.RepairResponse, lastTokenRead uint64, err error) {
-	body, err := json.Marshal(replica.DigestObjectsInTokenRangeReq{
-		InitialToken: initialToken,
-		FinalToken:   finalToken,
-		Limit:        limit,
+func (c *replicationClient) DigestObjectsInRange(ctx context.Context,
+	host, index, shard string, initialUUID, finalUUID strfmt.UUID, limit int,
+) (result []types.RepairResponse, err error) {
+	body, err := json.Marshal(replica.DigestObjectsInRangeReq{
+		InitialUUID: initialUUID,
+		FinalUUID:   finalUUID,
+		Limit:       limit,
 	})
 	if err != nil {
-		return nil, 0, fmt.Errorf("marshal digest objects in range input: %w", err)
+		return nil, fmt.Errorf("marshal digest objects in range input: %w", err)
 	}
 
 	req, err := newHttpReplicaRequest(
 		ctx, http.MethodPost, host, index, shard,
-		"", "digestsInTokenRange", bytes.NewReader(body), 0)
+		"", "digestsInRange", bytes.NewReader(body), 0)
 	if err != nil {
-		return nil, 0, fmt.Errorf("create http request: %w", err)
+		return nil, fmt.Errorf("create http request: %w", err)
 	}
 
-	var resp replica.DigestObjectsInTokenRangeResp
+	var resp replica.DigestObjectsInRangeResp
 	err = c.do(c.timeoutUnit*20, req, body, &resp, 9)
-	return resp.Digests, resp.LastTokenRead, err
+	return resp.Digests, err
 }
 
 func (c *replicationClient) HashTreeLevel(ctx context.Context,
@@ -122,8 +123,8 @@ func (c *replicationClient) HashTreeLevel(ctx context.Context,
 
 func (c *replicationClient) OverwriteObjects(ctx context.Context,
 	host, index, shard string, vobjects []*objects.VObject,
-) ([]replica.RepairResponse, error) {
-	var resp []replica.RepairResponse
+) ([]types.RepairResponse, error) {
+	var resp []types.RepairResponse
 	body, err := clusterapi.IndicesPayloads.VersionedObjectList.Marshal(vobjects)
 	if err != nil {
 		return nil, fmt.Errorf("encode request: %w", err)
@@ -134,14 +135,16 @@ func (c *replicationClient) OverwriteObjects(ctx context.Context,
 	if err != nil {
 		return resp, fmt.Errorf("create http request: %w", err)
 	}
-	err = c.do(c.timeoutUnit*90, req, body, &resp, 9)
+
+	err = c.doRetry(req, body, &resp, 3)
+
 	return resp, err
 }
 
 func (c *replicationClient) FetchObjects(ctx context.Context, host,
 	index, shard string, ids []strfmt.UUID,
-) ([]objects.Replica, error) {
-	resp := make(objects.Replicas, len(ids))
+) ([]replica.Replica, error) {
+	resp := make(replica.Replicas, len(ids))
 	idsBytes, err := json.Marshal(ids)
 	if err != nil {
 		return nil, fmt.Errorf("marshal ids: %w", err)
@@ -163,7 +166,7 @@ func (c *replicationClient) PutObject(ctx context.Context, host, index,
 	shard, requestID string, obj *storobj.Object, schemaVersion uint64,
 ) (replica.SimpleResponse, error) {
 	var resp replica.SimpleResponse
-	body, err := clusterapi.IndicesPayloads.SingleObject.Marshal(obj)
+	body, err := clusterapi.IndicesPayloads.SingleObject.Marshal(obj, clusterapi.MethodPut)
 	if err != nil {
 		return resp, fmt.Errorf("encode request: %w", err)
 	}
@@ -196,7 +199,7 @@ func (c *replicationClient) PutObjects(ctx context.Context, host, index,
 	shard, requestID string, objects []*storobj.Object, schemaVersion uint64,
 ) (replica.SimpleResponse, error) {
 	var resp replica.SimpleResponse
-	body, err := clusterapi.IndicesPayloads.ObjectList.Marshal(objects)
+	body, err := clusterapi.IndicesPayloads.ObjectList.Marshal(objects, clusterapi.MethodPut)
 	if err != nil {
 		return resp, fmt.Errorf("encode request: %w", err)
 	}
@@ -316,7 +319,7 @@ func (c *replicationClient) FindUUIDs(ctx context.Context, hostName, indexName,
 
 // Commit asks a host to commit and stores the response in the value pointed to by resp
 func (c *replicationClient) Commit(ctx context.Context, host, index, shard string, requestID string, resp interface{}) error {
-	req, err := newHttpReplicaCMD(host, "commit", index, shard, requestID, nil)
+	req, err := newHttpReplicaCMD(ctx, host, "commit", index, shard, requestID, nil)
 	if err != nil {
 		return fmt.Errorf("create http request: %w", err)
 	}
@@ -327,7 +330,7 @@ func (c *replicationClient) Commit(ctx context.Context, host, index, shard strin
 func (c *replicationClient) Abort(ctx context.Context, host, index, shard, requestID string) (
 	resp replica.SimpleResponse, err error,
 ) {
-	req, err := newHttpReplicaCMD(host, "abort", index, shard, requestID, nil)
+	req, err := newHttpReplicaCMD(ctx, host, "abort", index, shard, requestID, nil)
 	if err != nil {
 		return resp, fmt.Errorf("create http request: %w", err)
 	}
@@ -357,7 +360,7 @@ func newHttpReplicaRequest(ctx context.Context, method, host, index, shard, requ
 	return http.NewRequestWithContext(ctx, method, u.String(), body)
 }
 
-func newHttpReplicaCMD(host, cmd, index, shard, requestId string, body io.Reader) (*http.Request, error) {
+func newHttpReplicaCMD(ctx context.Context, host, cmd, index, shard, requestId string, body io.Reader) (*http.Request, error) {
 	path := fmt.Sprintf("/replicas/indices/%s/shards/%s:%s", index, shard, cmd)
 	q := url.Values{replica.RequestKey: []string{requestId}}.Encode()
 	url := url.URL{Scheme: "http", Host: host, Path: path, RawQuery: q}
@@ -367,7 +370,11 @@ func newHttpReplicaCMD(host, cmd, index, shard, requestId string, body io.Reader
 func (c *replicationClient) do(timeout time.Duration, req *http.Request, body []byte, resp interface{}, numRetries int) (err error) {
 	ctx, cancel := context.WithTimeout(req.Context(), timeout)
 	defer cancel()
-	req = req.WithContext(ctx)
+
+	return c.doRetry(req.WithContext(ctx), body, resp, numRetries)
+}
+
+func (c *replicationClient) doRetry(req *http.Request, body []byte, resp interface{}, numRetries int) (err error) {
 	try := func(ctx context.Context) (bool, error) {
 		if body != nil {
 			req.Body = io.NopCloser(bytes.NewReader(body))
@@ -387,7 +394,7 @@ func (c *replicationClient) do(timeout time.Duration, req *http.Request, body []
 		}
 		return false, nil
 	}
-	return c.retry(ctx, numRetries, try)
+	return c.retry(req.Context(), numRetries, try)
 }
 
 func (c *replicationClient) doCustomUnmarshal(timeout time.Duration,

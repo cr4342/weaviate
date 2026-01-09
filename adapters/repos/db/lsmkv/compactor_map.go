@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -12,13 +12,20 @@
 package lsmkv
 
 import (
-	"bufio"
 	"bytes"
+	"fmt"
 	"io"
 	"sort"
 
+	"github.com/weaviate/weaviate/usecases/memwatch"
+
+	"github.com/weaviate/weaviate/adapters/repos/db/compactor"
+
 	"github.com/pkg/errors"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/weaviate/weaviate/adapters/repos/db/lsmkv/segmentindex"
+	"github.com/weaviate/weaviate/entities/diskio"
+	"github.com/weaviate/weaviate/usecases/monitoring"
 )
 
 type compactorMap struct {
@@ -36,29 +43,50 @@ type compactorMap struct {
 	cleanupTombstones bool
 
 	w    io.WriteSeeker
-	bufw *bufio.Writer
+	bufw compactor.Writer
+	mw   *compactor.MemoryWriter
 
 	scratchSpacePath string
 
 	// for backward-compatibility with states where the disk state for maps was
 	// not guaranteed to be sorted yet
 	requiresSorting bool
+
+	allocChecker memwatch.AllocChecker
+
+	enableChecksumValidation bool
+	maxNewFileSize           int64
 }
 
 func newCompactorMapCollection(w io.WriteSeeker,
 	c1, c2 *segmentCursorCollectionReusable, level, secondaryIndexCount uint16,
 	scratchSpacePath string, requiresSorting bool, cleanupTombstones bool,
+	enableChecksumValidation bool, maxNewFileSize int64, allocChecker memwatch.AllocChecker,
 ) *compactorMap {
+	observeWrite := monitoring.GetMetrics().FileIOWrites.With(prometheus.Labels{
+		"operation": "compaction",
+		"strategy":  StrategyMapCollection,
+	})
+	writeCB := func(written int64) {
+		observeWrite.Observe(float64(written))
+	}
+	meteredW := diskio.NewMeteredWriter(w, writeCB)
+	writer, mw := compactor.NewWriter(meteredW, maxNewFileSize)
+
 	return &compactorMap{
-		c1:                  c1,
-		c2:                  c2,
-		w:                   w,
-		bufw:                bufio.NewWriterSize(w, 256*1024),
-		currentLevel:        level,
-		cleanupTombstones:   cleanupTombstones,
-		secondaryIndexCount: secondaryIndexCount,
-		scratchSpacePath:    scratchSpacePath,
-		requiresSorting:     requiresSorting,
+		c1:                       c1,
+		c2:                       c2,
+		w:                        meteredW,
+		bufw:                     writer,
+		mw:                       mw,
+		currentLevel:             level,
+		cleanupTombstones:        cleanupTombstones,
+		secondaryIndexCount:      secondaryIndexCount,
+		scratchSpacePath:         scratchSpacePath,
+		requiresSorting:          requiresSorting,
+		enableChecksumValidation: enableChecksumValidation,
+		maxNewFileSize:           maxNewFileSize,
+		allocChecker:             allocChecker,
 	}
 }
 
@@ -67,18 +95,25 @@ func (c *compactorMap) do() error {
 		return errors.Wrap(err, "init")
 	}
 
-	kis, err := c.writeKeys()
+	segmentFile := segmentindex.NewSegmentFile(
+		segmentindex.WithBufferedWriter(c.bufw),
+		segmentindex.WithChecksumsDisabled(!c.enableChecksumValidation),
+	)
+
+	kis, err := c.writeKeys(segmentFile)
 	if err != nil {
 		return errors.Wrap(err, "write keys")
 	}
 
-	if err := c.writeIndices(kis); err != nil {
+	if err := c.writeIndexes(segmentFile, kis); err != nil {
 		return errors.Wrap(err, "write index")
 	}
 
 	// flush buffered, so we can safely seek on underlying writer
-	if err := c.bufw.Flush(); err != nil {
-		return errors.Wrap(err, "flush buffered")
+	if c.mw == nil {
+		if err := c.bufw.Flush(); err != nil {
+			return fmt.Errorf("flush buffered: %w", err)
+		}
 	}
 
 	var dataEnd uint64 = segmentindex.HeaderSize
@@ -86,9 +121,14 @@ func (c *compactorMap) do() error {
 		dataEnd = uint64(kis[len(kis)-1].ValueEnd)
 	}
 
-	if err := c.writeHeader(c.currentLevel, 0, c.secondaryIndexCount,
-		dataEnd); err != nil {
+	version := segmentindex.ChooseHeaderVersion(c.enableChecksumValidation)
+	if err := compactor.WriteHeader(c.mw, c.w, c.bufw, segmentFile, c.currentLevel, version,
+		c.secondaryIndexCount, dataEnd, segmentindex.StrategyMapCollection); err != nil {
 		return errors.Wrap(err, "write header")
+	}
+
+	if _, err := segmentFile.WriteChecksum(); err != nil {
+		return fmt.Errorf("write compactorMap segment checksum: %w", err)
 	}
 
 	return nil
@@ -106,7 +146,7 @@ func (c *compactorMap) init() error {
 	return nil
 }
 
-func (c *compactorMap) writeKeys() ([]segmentindex.Key, error) {
+func (c *compactorMap) writeKeys(f *segmentindex.SegmentFile) ([]segmentindex.Key, error) {
 	key1, value1, _ := c.c1.first()
 	key2, value2, _ := c.c2.first()
 
@@ -162,7 +202,7 @@ func (c *compactorMap) writeKeys() ([]segmentindex.Key, error) {
 			}
 
 			if values, skip := c.cleanupValues(mergedEncoded); !skip {
-				ki, err := c.writeIndividualNode(offset, key2, values)
+				ki, err := c.writeIndividualNode(f, offset, key2, values)
 				if err != nil {
 					return nil, errors.Wrap(err, "write individual node (equal keys)")
 				}
@@ -179,7 +219,7 @@ func (c *compactorMap) writeKeys() ([]segmentindex.Key, error) {
 		if (key1 != nil && bytes.Compare(key1, key2) == -1) || key2 == nil {
 			// key 1 is smaller
 			if values, skip := c.cleanupValues(value1); !skip {
-				ki, err := c.writeIndividualNode(offset, key1, values)
+				ki, err := c.writeIndividualNode(f, offset, key1, values)
 				if err != nil {
 					return nil, errors.Wrap(err, "write individual node (key1 smaller)")
 				}
@@ -191,7 +231,7 @@ func (c *compactorMap) writeKeys() ([]segmentindex.Key, error) {
 		} else {
 			// key 2 is smaller
 			if values, skip := c.cleanupValues(value2); !skip {
-				ki, err := c.writeIndividualNode(offset, key2, values)
+				ki, err := c.writeIndividualNode(f, offset, key2, values)
 				if err != nil {
 					return nil, errors.Wrap(err, "write individual node (key2 smaller)")
 				}
@@ -206,8 +246,8 @@ func (c *compactorMap) writeKeys() ([]segmentindex.Key, error) {
 	return kis, nil
 }
 
-func (c *compactorMap) writeIndividualNode(offset int, key []byte,
-	values []value,
+func (c *compactorMap) writeIndividualNode(f *segmentindex.SegmentFile,
+	offset int, key []byte, values []value,
 ) (segmentindex.Key, error) {
 	// NOTE: There are no guarantees in the cursor logic that any memory is valid
 	// for more than a single iteration. Every time you call next() to advance
@@ -226,43 +266,24 @@ func (c *compactorMap) writeIndividualNode(offset int, key []byte,
 		values:     values,
 		primaryKey: keyCopy,
 		offset:     offset,
-	}.KeyIndexAndWriteTo(c.bufw)
+	}.KeyIndexAndWriteTo(f.BodyWriter())
 }
 
-func (c *compactorMap) writeIndices(keys []segmentindex.Key) error {
-	indices := segmentindex.Indexes{
+func (c *compactorMap) writeIndexes(f *segmentindex.SegmentFile,
+	keys []segmentindex.Key,
+) error {
+	indexes := &segmentindex.Indexes{
 		Keys:                keys,
 		SecondaryIndexCount: c.secondaryIndexCount,
 		ScratchSpacePath:    c.scratchSpacePath,
+		ObserveWrite: monitoring.GetMetrics().FileIOWrites.With(prometheus.Labels{
+			"strategy":  StrategyMapCollection,
+			"operation": "writeIndices",
+		}),
+		AllocChecker: c.allocChecker,
 	}
-
-	_, err := indices.WriteTo(c.bufw)
+	_, err := f.WriteIndexes(indexes, c.maxNewFileSize)
 	return err
-}
-
-// writeHeader assumes that everything has been written to the underlying
-// writer and it is now safe to seek to the beginning and override the initial
-// header
-func (c *compactorMap) writeHeader(level, version, secondaryIndices uint16,
-	startOfIndex uint64,
-) error {
-	if _, err := c.w.Seek(0, io.SeekStart); err != nil {
-		return errors.Wrap(err, "seek to beginning to write header")
-	}
-
-	h := &segmentindex.Header{
-		Level:            level,
-		Version:          version,
-		SecondaryIndices: secondaryIndices,
-		Strategy:         segmentindex.StrategyMapCollection,
-		IndexStart:       startOfIndex,
-	}
-
-	if _, err := h.WriteTo(c.w); err != nil {
-		return err
-	}
-
-	return nil
 }
 
 // Removes values with tombstone set from input slice. Output slice may be smaller than input one.

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -51,7 +51,7 @@ func (o *GetUsersForRoleURL) SetBasePath(bp string) {
 func (o *GetUsersForRoleURL) Build() (*url.URL, error) {
 	var _result url.URL
 
-	var _path = "/authz/roles/{id}/users"
+	var _path = "/authz/roles/{id}/user-assignments"
 
 	id := o.ID
 	if id != "" {

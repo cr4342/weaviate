@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -38,20 +38,20 @@ type cursorStateCollection struct {
 	err   error
 }
 
-// SetCursor holds a RLock for the flushing state. It needs to be closed using the
-// .Close() methods or otherwise the lock will never be released
+// SetCursor behaves like [Cursor], but for the RoaringSet strategy. It
+// needs to be closed using .Close() to free references to the underlying
+// segments.
 func (b *Bucket) SetCursor() *CursorSet {
+	MustBeExpectedStrategy(b.strategy, StrategySetCollection)
 	b.flushLock.RLock()
-
-	if b.strategy != StrategySetCollection {
-		panic("SetCursor() called on strategy other than 'set'")
-	}
+	defer b.flushLock.RUnlock()
 
 	innerCursors, unlockSegmentGroup := b.disk.newCollectionCursors()
 
-	// we have a flush-RLock, so we have the guarantee that the flushing state
-	// will not change for the lifetime of the cursor, thus there can only be two
-	// states: either a flushing memtable currently exists - or it doesn't
+	// we hold a flush-lock during initialzation, but we release it before
+	// returning to the caller. However, `*memtable.newCollectionCursor` creates
+	// a deep copy of the entire content, so this cursor will remain valid even
+	// after we release the lock
 	if b.flushing != nil {
 		innerCursors = append(innerCursors, b.flushing.newCollectionCursor())
 	}
@@ -61,7 +61,6 @@ func (b *Bucket) SetCursor() *CursorSet {
 	return &CursorSet{
 		unlock: func() {
 			unlockSegmentGroup()
-			b.flushLock.RUnlock()
 		},
 		// cursor are in order from oldest to newest, with the memtable cursor
 		// being at the very top
@@ -144,21 +143,37 @@ func (c *CursorSet) firstAll() {
 }
 
 func (c *CursorSet) serveCurrentStateAndAdvance() ([]byte, [][]byte) {
-	id, err := c.cursorWithLowestKey()
-	if err != nil {
-		if errors.Is(err, lsmkv.NotFound) {
-			return nil, nil
+	for {
+		id, err := c.cursorWithLowestKey()
+		if err != nil {
+			if errors.Is(err, lsmkv.NotFound) {
+				return nil, nil
+			}
 		}
-	}
 
-	// check if this is a duplicate key before checking for the remaining errors,
-	// as cases such as 'entities.Deleted' can be better handled inside
-	// mergeDuplicatesInCurrentStateAndAdvance where we can be sure to act on
-	// segments in the correct order
-	if ids, ok := c.haveDuplicatesInState(id); ok {
-		return c.mergeDuplicatesInCurrentStateAndAdvance(ids)
-	} else {
-		return c.mergeDuplicatesInCurrentStateAndAdvance([]int{id})
+		ids, _ := c.haveDuplicatesInState(id)
+
+		// take the key from any of the results, we have the guarantee that they're
+		// all the same
+		key := c.state[ids[0]].key
+
+		var raw []value
+		for _, id := range ids {
+			raw = append(raw, c.state[id].value...)
+			c.advanceInner(id)
+		}
+
+		values := newSetDecoder().Do(raw)
+		if len(values) == 0 {
+			// all values deleted, proceed
+			continue
+		}
+
+		// TODO remove keyOnly option, not used anyway
+		if !c.keyOnly {
+			return key, values
+		}
+		return key, nil
 	}
 }
 
@@ -203,33 +218,6 @@ func (c *CursorSet) haveDuplicatesInState(idWithLowestKey int) ([]int, bool) {
 	}
 
 	return idsFound, len(idsFound) > 1
-}
-
-// if there are no duplicates present it will still work as returning the
-// latest result is the same as returning the only result
-func (c *CursorSet) mergeDuplicatesInCurrentStateAndAdvance(ids []int) ([]byte, [][]byte) {
-	// take the key from any of the results, we have the guarantee that they're
-	// all the same
-	key := c.state[ids[0]].key
-
-	var raw []value
-	for _, id := range ids {
-		raw = append(raw, c.state[id].value...)
-		c.advanceInner(id)
-	}
-
-	values := newSetDecoder().Do(raw)
-	if len(values) == 0 {
-		// all values deleted, skip key
-		return c.Next()
-	}
-
-	// TODO remove keyOnly option, not used anyway
-	if !c.keyOnly {
-		return key, values
-	} else {
-		return key, nil
-	}
 }
 
 func (c *CursorSet) advanceInner(id int) {

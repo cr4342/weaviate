@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -16,6 +16,7 @@ import (
 	"fmt"
 
 	"github.com/pkg/errors"
+	schemaConfig "github.com/weaviate/weaviate/entities/schema/config"
 )
 
 // IMPORTANT:
@@ -24,45 +25,37 @@ import (
 // This function assumes the node is not receiving any traffic besides the
 // debug endpoints and that async indexing is enabled.
 func (s *Shard) DebugResetVectorIndex(ctx context.Context, targetVector string) error {
-	if !asyncEnabled() {
+	if !s.index.AsyncIndexingEnabled {
 		return fmt.Errorf("async indexing is not enabled")
 	}
 
-	var vidx VectorIndex
-	var q *VectorIndexQueue
-	if s.hasTargetVectors() {
-		vidx = s.vectorIndexes[targetVector]
-		q = s.queues[targetVector]
-	} else {
-		vidx = s.vectorIndex
-		q = s.queue
-	}
+	vidx, vok := s.GetVectorIndex(targetVector)
+	q, qok := s.GetVectorIndexQueue(targetVector)
 
-	if vidx == nil {
+	if !(vok && qok) {
 		return fmt.Errorf("vector index %q not found", targetVector)
 	}
 
 	q.Pause()
 	q.Wait()
 
-	err := vidx.Drop(ctx)
+	err := vidx.Drop(ctx, false)
 	if err != nil {
 		return errors.Wrap(err, "drop vector index")
 	}
 
-	if s.hasTargetVectors() {
-		s.vectorIndexes[targetVector], err = s.initVectorIndex(ctx, targetVector, s.index.vectorIndexUserConfigs[targetVector])
-		if err != nil {
-			return errors.Wrap(err, "init vector index")
-		}
-		vidx = s.vectorIndexes[targetVector]
+	var newConfig schemaConfig.VectorIndexConfig
+	if targetVector == "" {
+		newConfig = s.index.vectorIndexUserConfig
 	} else {
-		s.vectorIndex, err = s.initVectorIndex(ctx, targetVector, s.index.vectorIndexUserConfig)
-		if err != nil {
-			return errors.Wrap(err, "init vector index")
-		}
-		vidx = s.vectorIndex
+		newConfig = s.index.vectorIndexUserConfigs[targetVector]
 	}
+
+	vidx, err = s.initVectorIndex(ctx, targetVector, newConfig, false)
+	if err != nil {
+		return errors.Wrap(err, "init vector index")
+	}
+	s.setVectorIndex(targetVector, vidx)
 
 	q.ResetWith(vidx)
 	q.Resume()

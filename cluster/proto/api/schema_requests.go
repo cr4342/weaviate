@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -40,6 +40,16 @@ type UpdateShardStatusRequest struct {
 	SchemaVersion        uint64
 }
 
+type AddReplicaToShard struct {
+	Class, Shard, TargetNode string
+	SchemaVersion            uint64
+}
+
+type DeleteReplicaFromShard struct {
+	Class, Shard, TargetNode string
+	SchemaVersion            uint64
+}
+
 type QueryReadOnlyClassesRequest struct {
 	Classes []string
 }
@@ -60,11 +70,15 @@ type TenantWithVersion struct {
 
 type QueryTenantsResponse struct {
 	ShardVersion uint64
-	Tenants      []*models.TenantResponse
+	Tenants      []*models.Tenant
 }
 
 type QuerySchemaResponse struct {
 	Schema models.Schema
+}
+
+type QueryCollectionsCountResponse struct {
+	Count int
 }
 
 type QueryShardOwnerRequest struct {
@@ -93,4 +107,29 @@ type QueryShardingStateRequest struct {
 type QueryShardingStateResponse struct {
 	State   *sharding.State
 	Version uint64
+}
+
+type QueryClassVersionsRequest struct {
+	Classes []string
+}
+
+type QueryClassVersionsResponse struct {
+	// Classes is a map of class name to the class version
+	Classes map[string]uint64
+}
+
+type QueryResolveAliasRequest struct {
+	Alias string
+}
+
+type QueryResolveAliasResponse struct {
+	Class string
+}
+
+type QueryGetAliasesRequest struct {
+	Alias, Class string
+}
+
+type QueryGetAliasesResponse struct {
+	Aliases map[string]string
 }

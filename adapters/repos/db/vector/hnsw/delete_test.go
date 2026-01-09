@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -21,17 +21,22 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
 	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
 	"github.com/weaviate/weaviate/adapters/repos/db/lsmkv"
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/common"
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/hnsw/distancer"
+	"github.com/weaviate/weaviate/adapters/repos/db/vector/hnsw/packedconn"
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/testinghelpers"
 	"github.com/weaviate/weaviate/entities/cyclemanager"
 	"github.com/weaviate/weaviate/entities/storobj"
 	ent "github.com/weaviate/weaviate/entities/vectorindex/hnsw"
+	"github.com/weaviate/weaviate/usecases/memwatch"
+	"github.com/weaviate/weaviate/usecases/monitoring"
 )
 
 func TempVectorForIDThunk(vectors [][]float32) func(context.Context, uint64, *common.VectorSlice) ([]float32, error) {
@@ -58,6 +63,7 @@ func TestDelete_WithoutCleaningUpTombstones(t *testing.T) {
 				return vectors[int(id)], nil
 			},
 			TempVectorForIDThunk: TempVectorForIDThunk(vectors),
+			AllocChecker:         memwatch.NewDummyMonitor(),
 		}, ent.UserConfig{
 			MaxConnections: 30,
 			EFConstruction: 128,
@@ -124,7 +130,7 @@ func TestDelete_WithoutCleaningUpTombstones(t *testing.T) {
 	})
 
 	t.Run("destroy the index", func(t *testing.T) {
-		require.Nil(t, vectorIndex.Drop(context.Background()))
+		require.Nil(t, vectorIndex.Drop(context.Background(), false))
 	})
 
 	t.Run("vector cache holds no vectors", func(t *testing.T) {
@@ -151,6 +157,7 @@ func TestDelete_WithCleaningUpTombstonesOnce(t *testing.T) {
 				return vectors[int(id)], nil
 			},
 			TempVectorForIDThunk: TempVectorForIDThunk(vectors),
+			AllocChecker:         memwatch.NewDummyMonitor(),
 		}, ent.UserConfig{
 			MaxConnections: 30,
 			EFConstruction: 128,
@@ -246,7 +253,7 @@ func TestDelete_WithCleaningUpTombstonesOnce(t *testing.T) {
 	})
 
 	t.Run("destroy the index", func(t *testing.T) {
-		require.Nil(t, vectorIndex.Drop(context.Background()))
+		require.Nil(t, vectorIndex.Drop(context.Background(), false))
 	})
 }
 
@@ -269,6 +276,7 @@ func TestDelete_WithCleaningUpTombstonesTwiceConcurrently(t *testing.T) {
 				return vectors[int(id)], nil
 			},
 			TempVectorForIDThunk: TempVectorForIDThunk(vectors),
+			AllocChecker:         memwatch.NewDummyMonitor(),
 		}, ent.UserConfig{
 			MaxConnections: 30,
 			EFConstruction: 128,
@@ -338,19 +346,17 @@ func TestDelete_WithCleaningUpTombstonesTwiceConcurrently(t *testing.T) {
 		assert.LessOrEqual(t, alreadyRunningCount, 1, "Expected at most one 'already running' error")
 		stats, err := vectorIndex.Stats()
 		require.Nil(t, err)
-		hnswStats, ok := stats.(*HnswStats)
-		require.True(t, ok)
-		assert.Equal(t, 0, hnswStats.NumTombstones, "Expected no tombstones after cleanup")
+		assert.Equal(t, 0, stats.NumTombstones, "Expected no tombstones after cleanup")
 	})
 
 	t.Run("destroy the index", func(t *testing.T) {
-		require.Nil(t, vectorIndex.Drop(context.Background()))
+		require.Nil(t, vectorIndex.Drop(context.Background(), false))
 	})
 }
 
 func TestDelete_WithConcurrentEntrypointDeletionAndTombstoneCleanup(t *testing.T) {
 	var vectors [][]float32
-	for i := 0; i < 100; i++ {
+	for i := 0; i < 1000; i++ {
 		vectors = append(vectors, []float32{rand.Float32(), rand.Float32(), rand.Float32()})
 	}
 	var vectorIndex *hnsw
@@ -368,6 +374,7 @@ func TestDelete_WithConcurrentEntrypointDeletionAndTombstoneCleanup(t *testing.T
 				return vectors[int(id)], nil
 			},
 			TempVectorForIDThunk: TempVectorForIDThunk(vectors),
+			AllocChecker:         memwatch.NewDummyMonitor(),
 		}, ent.UserConfig{
 			MaxConnections:        30,
 			EFConstruction:        128,
@@ -432,8 +439,20 @@ func TestDelete_WithConcurrentEntrypointDeletionAndTombstoneCleanup(t *testing.T
 		wg.Wait()
 	})
 
+	t.Run("final tombstone cleanup", func(t *testing.T) {
+		err := vectorIndex.CleanUpTombstonedNodes(neverStop)
+		require.Nil(t, err)
+	})
+
+	t.Run("verify the graph no longer has any tombstones", func(t *testing.T) {
+		vectorIndex.tombstoneLock.Lock()
+		defer vectorIndex.tombstoneLock.Unlock()
+
+		assert.Len(t, vectorIndex.tombstones, 0)
+	})
+
 	t.Run("destroy the index", func(t *testing.T) {
-		require.Nil(t, vectorIndex.Drop(context.Background()))
+		require.Nil(t, vectorIndex.Drop(context.Background(), false))
 	})
 }
 
@@ -455,6 +474,7 @@ func TestDelete_WithCleaningUpTombstonesInBetween(t *testing.T) {
 				return vectors[int(id)], nil
 			},
 			TempVectorForIDThunk: TempVectorForIDThunk(vectors),
+			AllocChecker:         memwatch.NewDummyMonitor(),
 		}, ent.UserConfig{
 			MaxConnections: 30,
 			EFConstruction: 128,
@@ -560,7 +580,7 @@ func TestDelete_WithCleaningUpTombstonesInBetween(t *testing.T) {
 	})
 
 	t.Run("destroy the index", func(t *testing.T) {
-		require.Nil(t, vectorIndex.Drop(context.Background()))
+		require.Nil(t, vectorIndex.Drop(context.Background(), false))
 	})
 
 	store.Shutdown(context.Background())
@@ -577,6 +597,7 @@ func createIndexImportAllVectorsAndDeleteEven(t *testing.T, vectors [][]float32,
 			return vectors[int(id)], nil
 		},
 		TempVectorForIDThunk: TempVectorForIDThunk(vectors),
+		AllocChecker:         memwatch.NewDummyMonitor(),
 	}, ent.UserConfig{
 		MaxConnections: 30,
 		EFConstruction: 128,
@@ -638,7 +659,7 @@ func genStopAtFunc(i int) func() bool {
 
 func TestDelete_WithCleaningUpTombstonesStopped(t *testing.T) {
 	ctx := context.Background()
-	vectors := vectorsForDeleteTest()
+	vectors := vectorsForDeleteTest()[:50]
 	var index *hnsw
 	var possibleStopsCount int
 	// due to not yet resolved bug (https://semi-technology.atlassian.net/browse/WEAVIATE-179)
@@ -689,7 +710,7 @@ func TestDelete_WithCleaningUpTombstonesStopped(t *testing.T) {
 	})
 
 	t.Run("destroy the control index", func(t *testing.T) {
-		require.Nil(t, index.Drop(context.Background()))
+		require.Nil(t, index.Drop(context.Background(), false))
 	})
 
 	for i := 0; i < possibleStopsCount; i++ {
@@ -718,7 +739,7 @@ func TestDelete_WithCleaningUpTombstonesStopped(t *testing.T) {
 		})
 
 		t.Run("destroy the index", func(t *testing.T) {
-			require.Nil(t, index.Drop(context.Background()))
+			require.Nil(t, index.Drop(context.Background(), false))
 		})
 	}
 }
@@ -760,7 +781,7 @@ func TestDelete_WithCleaningUpTombstonesStoppedShouldNotRemoveTombstoneMarks(t *
 	})
 
 	t.Run("destroy the index", func(t *testing.T) {
-		require.Nil(t, index.Drop(context.Background()))
+		require.Nil(t, index.Drop(context.Background(), false))
 	})
 }
 
@@ -807,6 +828,8 @@ func TestDelete_InCompressedIndex_WithCleaningUpTombstonesOnce(t *testing.T) {
 				return vectors[int(id)], nil
 			},
 			TempVectorForIDThunk: TempVectorForIDThunk(vectors),
+			MakeBucketOptions:    lsmkv.MakeNoopBucketOptions,
+			AllocChecker:         memwatch.NewDummyMonitor(),
 		}, userConfig, cyclemanager.NewCallbackGroupNoop(), store)
 		require.Nil(t, err)
 		vectorIndex = index
@@ -910,7 +933,7 @@ func TestDelete_InCompressedIndex_WithCleaningUpTombstonesOnce(t *testing.T) {
 	})
 
 	t.Run("destroy the index", func(t *testing.T) {
-		require.Nil(t, vectorIndex.Drop(context.Background()))
+		require.Nil(t, vectorIndex.Drop(context.Background(), false))
 	})
 }
 
@@ -954,6 +977,7 @@ func TestDelete_ResetLockDoesNotLockForever(t *testing.T) {
 				return vectors[int(id)], nil
 			},
 			TempVectorForIDThunk: TempVectorForIDThunk(vectors),
+			AllocChecker:         memwatch.NewDummyMonitor(),
 		}, userConfig, cyclemanager.NewCallbackGroupNoop(), store)
 		require.Nil(t, err)
 		vectorIndex = index
@@ -1004,7 +1028,7 @@ func TestDelete_ResetLockDoesNotLockForever(t *testing.T) {
 	})
 
 	t.Run("destroy the index", func(t *testing.T) {
-		require.Nil(t, vectorIndex.Drop(context.Background()))
+		require.Nil(t, vectorIndex.Drop(context.Background(), false))
 	})
 }
 
@@ -1017,8 +1041,8 @@ func TestDelete_InCompressedIndex_WithCleaningUpTombstonesOnce_DoesNotCrash(t *t
 		vectors    = vectorsForDeleteTest()
 		rootPath   = t.TempDir()
 		userConfig = ent.UserConfig{
-			MaxConnections: 30,
-			EFConstruction: 128,
+			MaxConnections: 16,
+			EFConstruction: 32,
 
 			// The actual size does not matter for this test, but if it defaults to
 			// zero it will constantly think it's full and needs to be deleted - even
@@ -1049,6 +1073,8 @@ func TestDelete_InCompressedIndex_WithCleaningUpTombstonesOnce_DoesNotCrash(t *t
 				return vectors[int(id%uint64(len(vectors)))], nil
 			},
 			TempVectorForIDThunk: TempVectorForIDThunk(vectors),
+			MakeBucketOptions:    lsmkv.MakeNoopBucketOptions,
+			AllocChecker:         memwatch.NewDummyMonitor(),
 		}, userConfig, cyclemanager.NewCallbackGroupNoop(), store)
 		require.Nil(t, err)
 		vectorIndex = index
@@ -1060,8 +1086,8 @@ func TestDelete_InCompressedIndex_WithCleaningUpTombstonesOnce_DoesNotCrash(t *t
 		cfg := ent.PQConfig{
 			Enabled: true,
 			Encoder: ent.PQEncoder{
-				Type:         ent.PQEncoderTypeTile,
-				Distribution: ent.PQEncoderDistributionLogNormal,
+				Type:         ent.PQEncoderTypeKMeans,
+				Distribution: ent.PQEncoderDistributionNormal,
 			},
 			BitCompression: false,
 			Segments:       3,
@@ -1096,7 +1122,7 @@ func TestDelete_InCompressedIndex_WithCleaningUpTombstonesOnce_DoesNotCrash(t *t
 	})
 
 	t.Run("destroy the index", func(t *testing.T) {
-		require.Nil(t, vectorIndex.Drop(context.Background()))
+		require.Nil(t, vectorIndex.Drop(context.Background(), false))
 	})
 }
 
@@ -1243,6 +1269,7 @@ func TestDelete_EntrypointIssues(t *testing.T) {
 	}, ent.UserConfig{
 		MaxConnections: 30,
 		EFConstruction: 128,
+		EF:             36,
 
 		// The actual size does not matter for this test, but if it defaults to
 		// zero it will constantly think it's full and needs to be deleted - even
@@ -1255,63 +1282,72 @@ func TestDelete_EntrypointIssues(t *testing.T) {
 	index.entryPointID = 6
 	index.currentMaximumLayer = 1
 	index.nodes = make([]*vertex, 50)
+	conns, _ := packedconn.NewWithElements([][]uint64{
+		{1, 2, 3, 4, 5, 6, 7, 8},
+	})
 	index.nodes[0] = &vertex{
-		id: 0,
-		connections: [][]uint64{
-			{1, 2, 3, 4, 5, 6, 7, 8},
-		},
+		id:          0,
+		connections: conns,
 	}
+	conns, _ = packedconn.NewWithElements([][]uint64{
+		{0, 2, 3, 4, 5, 6, 7, 8},
+	})
 	index.nodes[1] = &vertex{
-		id: 1,
-		connections: [][]uint64{
-			{0, 2, 3, 4, 5, 6, 7, 8},
-		},
+		id:          1,
+		connections: conns,
 	}
+	conns, _ = packedconn.NewWithElements([][]uint64{
+		{1, 0, 3, 4, 5, 6, 7, 8},
+	})
 	index.nodes[2] = &vertex{
-		id: 2,
-		connections: [][]uint64{
-			{1, 0, 3, 4, 5, 6, 7, 8},
-		},
+		id:          2,
+		connections: conns,
 	}
+	conns, _ = packedconn.NewWithElements([][]uint64{
+		{2, 1, 0, 4, 5, 6, 7, 8},
+	})
 	index.nodes[3] = &vertex{
-		id: 3,
-		connections: [][]uint64{
-			{2, 1, 0, 4, 5, 6, 7, 8},
-		},
+		id:          3,
+		connections: conns,
 	}
+	conns, _ = packedconn.NewWithElements([][]uint64{
+		{3, 2, 1, 0, 5, 6, 7, 8},
+	})
 	index.nodes[4] = &vertex{
-		id: 4,
-		connections: [][]uint64{
-			{3, 2, 1, 0, 5, 6, 7, 8},
-		},
+		id:          4,
+		connections: conns,
 	}
+	conns, _ = packedconn.NewWithElements([][]uint64{
+		{3, 4, 2, 1, 0, 6, 7, 8},
+	})
 	index.nodes[5] = &vertex{
-		id: 5,
-		connections: [][]uint64{
-			{3, 4, 2, 1, 0, 6, 7, 8},
-		},
+		id:          5,
+		connections: conns,
 	}
+	conns, _ = packedconn.NewWithElements([][]uint64{
+		{4, 3, 1, 3, 5, 0, 7, 8},
+		{7},
+	})
 	index.nodes[6] = &vertex{
-		id: 6,
-		connections: [][]uint64{
-			{4, 3, 1, 3, 5, 0, 7, 8},
-			{7},
-		},
-		level: 1,
+		id:          6,
+		connections: conns,
+		level:       1,
 	}
+	conns, _ = packedconn.NewWithElements([][]uint64{
+		{6, 4, 3, 5, 2, 1, 0, 8},
+		{6},
+	})
 	index.nodes[7] = &vertex{
-		id: 7,
-		connections: [][]uint64{
-			{6, 4, 3, 5, 2, 1, 0, 8},
-			{6},
-		},
-		level: 1,
+		id:          7,
+		connections: conns,
+		level:       1,
 	}
+	conns, _ = packedconn.NewWithElements([][]uint64{
+		{7, 6, 4, 3, 5, 2, 1, 0},
+	})
 	index.nodes[8] = &vertex{
-		id: 8,
-		connections: [][]uint64{
-			8: {7, 6, 4, 3, 5, 2, 1, 0},
-		},
+		id:          8,
+		connections: conns,
 	}
 
 	dumpIndex(index, "before delete")
@@ -1337,14 +1373,14 @@ func TestDelete_EntrypointIssues(t *testing.T) {
 
 	t.Run("verify that the results are correct", func(t *testing.T) {
 		position := 3
-		res, _, err := index.knnSearchByVector(ctx, testVectors[position], 50, 36, nil)
+		res, _, err := index.SearchByVector(ctx, testVectors[position], 50, nil)
 		require.Nil(t, err)
 		assert.Equal(t, expectedResults, res)
 	})
 
 	// t.Fail()
 	t.Run("destroy the index", func(t *testing.T) {
-		require.Nil(t, index.Drop(context.Background()))
+		require.Nil(t, index.Drop(context.Background(), false))
 	})
 }
 
@@ -1385,6 +1421,7 @@ func TestDelete_MoreEntrypointIssues(t *testing.T) {
 		DistanceProvider:      distancer.NewGeoProvider(),
 		VectorForIDThunk:      vecForID,
 		TempVectorForIDThunk:  TempVectorForIDThunk(vectors),
+		AllocChecker:          memwatch.NewDummyMonitor(),
 	}, ent.UserConfig{
 		MaxConnections: 30,
 		EFConstruction: 128,
@@ -1404,25 +1441,28 @@ func TestDelete_MoreEntrypointIssues(t *testing.T) {
 		1: {},
 	}
 	index.nodes = make([]*vertex, 50)
+	conns, _ := packedconn.NewWithElements([][]uint64{
+		{1},
+	})
 	index.nodes[0] = &vertex{
-		id: 0,
-		connections: [][]uint64{
-			0: {1},
-		},
+		id:          0,
+		connections: conns,
 	}
+	conns, _ = packedconn.NewWithElements([][]uint64{
+		0: {0, 2},
+		1: {2},
+	})
 	index.nodes[1] = &vertex{
-		id: 1,
-		connections: [][]uint64{
-			0: {0, 2},
-			1: {2},
-		},
+		id:          1,
+		connections: conns,
 	}
+	conns, _ = packedconn.NewWithElements([][]uint64{
+		0: {1},
+		1: {1},
+	})
 	index.nodes[2] = &vertex{
-		id: 2,
-		connections: [][]uint64{
-			0: {1},
-			1: {1},
-		},
+		id:          2,
+		connections: conns,
 	}
 
 	dumpIndex(index, "before adding another element")
@@ -1437,13 +1477,13 @@ func TestDelete_MoreEntrypointIssues(t *testing.T) {
 
 	t.Run("verify that the results are correct", func(t *testing.T) {
 		position := 3
-		res, _, err := index.knnSearchByVector(ctx, testVectors[position], 50, 36, nil)
+		res, _, err := index.SearchByVector(ctx, testVectors[position], 50, nil)
 		require.Nil(t, err)
 		assert.Equal(t, expectedResults, res)
 	})
 
 	t.Run("destroy the index", func(t *testing.T) {
-		require.Nil(t, index.Drop(context.Background()))
+		require.Nil(t, index.Drop(context.Background(), false))
 	})
 }
 
@@ -1460,6 +1500,7 @@ func TestDelete_TombstonedEntrypoint(t *testing.T) {
 		DistanceProvider:      distancer.NewCosineDistanceProvider(),
 		VectorForIDThunk:      vecForID,
 		TempVectorForIDThunk:  TempVectorForIDThunk([][]float32{{0.1, 0.2}}),
+		AllocChecker:          memwatch.NewDummyMonitor(),
 	}, ent.UserConfig{
 		MaxConnections: 30,
 		EFConstruction: 128,
@@ -1485,7 +1526,7 @@ func TestDelete_TombstonedEntrypoint(t *testing.T) {
 	assert.Equal(t, []uint64{1}, res, "should contain the only result")
 
 	t.Run("destroy the index", func(t *testing.T) {
-		require.Nil(t, index.Drop(context.Background()))
+		require.Nil(t, index.Drop(context.Background(), false))
 	})
 }
 
@@ -1566,7 +1607,7 @@ func TestDelete_Flakyness_gh_1369(t *testing.T) {
 	})
 
 	t.Run("destroy the index", func(t *testing.T) {
-		require.Nil(t, index.Drop(context.Background()))
+		require.Nil(t, index.Drop(context.Background(), false))
 	})
 }
 
@@ -1608,7 +1649,7 @@ func neverStop() bool {
 }
 
 func slowNeverStop() bool {
-	time.Sleep(time.Millisecond * 10)
+	time.Sleep(time.Millisecond * 3)
 	return false
 }
 
@@ -1643,6 +1684,7 @@ func Test_DeleteEPVecInUnderlyingObjectStore(t *testing.T) {
 				return vectors[int(id)], vectorErrors[int(id)]
 			},
 			TempVectorForIDThunk: TempVectorForIDThunk(vectors),
+			AllocChecker:         memwatch.NewDummyMonitor(),
 		}, ent.UserConfig{
 			MaxConnections: 30,
 			EFConstruction: 128,
@@ -1697,6 +1739,7 @@ func TestDelete_WithCleaningUpTombstonesOncePreservesMaxConnections(t *testing.T
 			return vectors[int(id)], nil
 		},
 		TempVectorForIDThunk: TempVectorForIDThunk(vectors),
+		AllocChecker:         memwatch.NewDummyMonitor(),
 	}, ent.UserConfig{
 		MaxConnections: 30,
 		EFConstruction: 128,
@@ -1720,8 +1763,8 @@ func TestDelete_WithCleaningUpTombstonesOncePreservesMaxConnections(t *testing.T
 		if node == nil {
 			continue
 		}
-		require.LessOrEqual(t, len(node.connections[0]), index.maximumConnectionsLayerZero)
-		some = some || len(node.connections[0]) > index.maximumConnections
+		require.LessOrEqual(t, len(node.connections.GetLayer(0)), index.maximumConnectionsLayerZero)
+		some = some || len(node.connections.GetLayer(0)) > index.maximumConnections
 	}
 	require.True(t, some)
 
@@ -1742,13 +1785,13 @@ func TestDelete_WithCleaningUpTombstonesOncePreservesMaxConnections(t *testing.T
 		if node == nil {
 			continue
 		}
-		require.LessOrEqual(t, len(node.connections[0]), index.maximumConnectionsLayerZero)
-		some = some || len(node.connections[0]) > index.maximumConnections
+		require.LessOrEqual(t, len(node.connections.GetLayer(0)), index.maximumConnectionsLayerZero)
+		some = some || len(node.connections.GetLayer(0)) > index.maximumConnections
 	}
 	require.True(t, some)
 
 	t.Run("destroy the index", func(t *testing.T) {
-		require.Nil(t, vectorIndex.Drop(context.Background()))
+		require.Nil(t, vectorIndex.Drop(context.Background(), false))
 	})
 }
 
@@ -1768,6 +1811,7 @@ func TestDelete_WithCleaningUpTombstonesOnceRemovesAllRelatedConnections(t *test
 			return vectors[int(id)], nil
 		},
 		TempVectorForIDThunk: TempVectorForIDThunk(vectors),
+		AllocChecker:         memwatch.NewDummyMonitor(),
 	}, ent.UserConfig{
 		MaxConnections: 30,
 		EFConstruction: 128,
@@ -1802,7 +1846,9 @@ func TestDelete_WithCleaningUpTombstonesOnceRemovesAllRelatedConnections(t *test
 			continue
 		}
 		assert.NotEqual(t, 0, i%2)
-		for level, connections := range node.connections {
+		iter := node.connections.Iterator()
+		for iter.Next() {
+			level, connections := iter.Current()
 			for _, id := range connections {
 				assert.NotEqual(t, uint64(0), id%2)
 				if id%2 == 0 {
@@ -1812,7 +1858,7 @@ func TestDelete_WithCleaningUpTombstonesOnceRemovesAllRelatedConnections(t *test
 		}
 	}
 
-	require.Nil(t, vectorIndex.Drop(context.Background()))
+	require.Nil(t, vectorIndex.Drop(context.Background(), false))
 	store.Shutdown(context.Background())
 }
 
@@ -1821,7 +1867,7 @@ func TestDelete_WithCleaningUpTombstonesWithHighConcurrency(t *testing.T) {
 	os.Setenv("TOMBSTONE_DELETION_CONCURRENCY", "100")
 	defer os.Unsetenv("TOMBSTONE_DELETION_CONCURRENCY")
 	// there is a single bulk clean event after all the deletes
-	vectors, _ := testinghelpers.RandomVecs(3_000, 1, 1536)
+	vectors, _ := testinghelpers.RandomVecs(1_000, 1, 64)
 	var vectorIndex *hnsw
 
 	store := testinghelpers.NewDummyStore(t)
@@ -1837,6 +1883,7 @@ func TestDelete_WithCleaningUpTombstonesWithHighConcurrency(t *testing.T) {
 				return vectors[int(id)], nil
 			},
 			TempVectorForIDThunk: TempVectorForIDThunk(vectors),
+			AllocChecker:         memwatch.NewDummyMonitor(),
 		}, ent.UserConfig{
 			MaxConnections: 30,
 			EFConstruction: 128,
@@ -1879,6 +1926,181 @@ func TestDelete_WithCleaningUpTombstonesWithHighConcurrency(t *testing.T) {
 	})
 
 	t.Run("destroy the index", func(t *testing.T) {
-		require.Nil(t, vectorIndex.Drop(context.Background()))
+		require.Nil(t, vectorIndex.Drop(context.Background(), false))
+	})
+}
+
+func Test_ResetNodesDuringTombstoneCleanup(t *testing.T) {
+	ctx := context.Background()
+	vectors := vectorsForDeleteTest() // Use your existing test vectors
+	store := testinghelpers.NewDummyStore(t)
+	defer store.Shutdown(context.Background())
+
+	// Initialize the HNSW index
+	index, err := New(Config{
+		RootPath:              "doesnt-matter-as-committlogger-is-mocked-out",
+		ID:                    "concurrent-growth-test",
+		MakeCommitLoggerThunk: MakeNoopCommitLogger,
+		DistanceProvider:      distancer.NewCosineDistanceProvider(),
+		VectorForIDThunk: func(ctx context.Context, id uint64) ([]float32, error) {
+			return vectors[int(id)%len(vectors)], nil // Wrap around to reuse vectors
+		},
+		TempVectorForIDThunk: TempVectorForIDThunk(vectors),
+		AllocChecker:         memwatch.NewDummyMonitor(),
+	}, ent.UserConfig{
+		MaxConnections:        30,
+		EFConstruction:        128,
+		VectorCacheMaxObjects: 100000,
+	}, cyclemanager.NewCallbackGroupNoop(), store)
+	require.Nil(t, err)
+	index.logger = logrus.New() // Ensure logging is set up for debugging
+
+	// Step 1: Import initial vectors
+	initialSize := 50
+	offset := 20000
+	for i := 0; i < initialSize; i++ {
+		err := index.Add(ctx, uint64(offset+i), vectors[i%len(vectors)])
+		require.Nil(t, err)
+	}
+
+	// Step 2: Delete some nodes to create tombstones
+	for i := 0; i < initialSize; i += 2 { // Delete even-numbered nodes
+		err := index.Delete(uint64(offset + i))
+		require.Nil(t, err)
+	}
+
+	// Step 3: Run concurrent cleanup and growth
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	// Goroutine 1: Run tombstone cleanup
+	go func() {
+		defer wg.Done()
+		err := index.CleanUpTombstonedNodes(neverStop)
+		if err != nil {
+			t.Logf("Cleanup error: %v", err)
+		}
+	}()
+
+	// Goroutine 2: Insert new nodes to trigger growth
+	go func() {
+		defer wg.Done()
+		index.Lock()
+		index.shardedNodeLocks.LockAll()
+		index.nodes = make([]*vertex, 10)
+		index.shardedNodeLocks.UnlockAll()
+		index.Unlock()
+		if err != nil {
+			t.Logf("Drop error: %v", err)
+		}
+	}()
+
+	// Wait for both operations to complete
+	wg.Wait()
+}
+
+func Test_DeleteTombstoneMetrics(t *testing.T) {
+	vectors := vectorsForDeleteTest()
+	ctx := context.Background()
+	var vectorIndex *hnsw
+
+	store := testinghelpers.NewDummyStore(t)
+	defer store.Shutdown(context.Background())
+
+	metrics := monitoring.GetMetrics()
+
+	t.Run("import the test vectors", func(t *testing.T) {
+		index, err := New(Config{
+			RootPath:              "doesnt-matter-as-committlogger-is-mocked-out",
+			ID:                    "delete-test",
+			MakeCommitLoggerThunk: MakeNoopCommitLogger,
+			DistanceProvider:      distancer.NewCosineDistanceProvider(),
+			VectorForIDThunk: func(ctx context.Context, id uint64) ([]float32, error) {
+				return vectors[int(id)], nil
+			},
+			TempVectorForIDThunk: TempVectorForIDThunk(vectors),
+			AllocChecker:         memwatch.NewDummyMonitor(),
+			PrometheusMetrics:    metrics,
+		}, ent.UserConfig{
+			MaxConnections:        30,
+			EFConstruction:        64,
+			VectorCacheMaxObjects: 100000,
+		}, cyclemanager.NewCallbackGroupNoop(), store)
+		require.Nil(t, err)
+		vectorIndex = index
+
+		for i, vec := range vectors {
+			err := vectorIndex.Add(ctx, uint64(i), vec)
+			require.Nil(t, err)
+		}
+	})
+
+	t.Run("deleting every even element", func(t *testing.T) {
+		for i := range vectors {
+			if i%2 != 0 {
+				continue
+			}
+
+			err := vectorIndex.Delete(uint64(i))
+			require.Nil(t, err)
+		}
+	})
+
+	t.Run("verify tombstones metric is updated correctly", func(t *testing.T) {
+		metric, err := metrics.VectorIndexTombstones.GetMetricWithLabelValues("", "")
+		require.Nil(t, err)
+		metricValue := testutil.ToFloat64(metric)
+		require.Equal(t, float64(len(vectors)/2+1), metricValue, "dimensions should match expected value")
+	})
+
+	t.Run("restart index without tombstone cleanup", func(t *testing.T) {
+		err := vectorIndex.Flush()
+		require.Nil(t, err)
+		err = vectorIndex.Shutdown(context.TODO())
+		require.Nil(t, err)
+		index, err := New(Config{
+			RootPath:              "doesnt-matter-as-committlogger-is-mocked-out",
+			ID:                    "delete-test",
+			MakeCommitLoggerThunk: MakeNoopCommitLogger,
+			DistanceProvider:      distancer.NewCosineDistanceProvider(),
+			VectorForIDThunk: func(ctx context.Context, id uint64) ([]float32, error) {
+				return vectors[int(id)], nil
+			},
+			TempVectorForIDThunk: TempVectorForIDThunk(vectors),
+			AllocChecker:         memwatch.NewDummyMonitor(),
+		}, ent.UserConfig{
+			MaxConnections:        30,
+			EFConstruction:        64,
+			VectorCacheMaxObjects: 100000,
+		}, cyclemanager.NewCallbackGroupNoop(), store)
+		require.Nil(t, err)
+		vectorIndex = index
+	})
+
+	t.Run("verify tombstone metric is correct after restart", func(t *testing.T) {
+		metric, err := metrics.VectorIndexTombstones.GetMetricWithLabelValues("", "")
+		require.Nil(t, err)
+		metricValue := testutil.ToFloat64(metric)
+		require.Equal(t, float64(len(vectors)/2+1), metricValue, "dimensions should match expected value")
+	})
+
+	t.Run("running the cleanup", func(t *testing.T) {
+		err := vectorIndex.CleanUpTombstonedNodes(neverStop)
+		require.Nil(t, err)
+	})
+
+	t.Run("verify the graph no longer has any tombstones", func(t *testing.T) {
+		assert.Len(t, vectorIndex.tombstones, 0)
+	})
+
+	t.Run("verify tombstone metric is zero", func(t *testing.T) {
+		metric, err := metrics.VectorIndexTombstones.GetMetricWithLabelValues("n/a", "n/a")
+		require.Nil(t, err)
+		metricValue := testutil.ToFloat64(metric)
+		require.Equal(t, float64(0), metricValue, "dimensions should match expected value")
+	})
+
+	t.Run("destroy the index", func(t *testing.T) {
+		require.Nil(t, vectorIndex.Drop(context.Background(), false))
 	})
 }

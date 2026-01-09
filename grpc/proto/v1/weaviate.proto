@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package weaviate.v1;
 
+import "v1/aggregate.proto";
 import "v1/batch.proto";
 import "v1/batch_delete.proto";
 import "v1/search_get.proto";
@@ -14,6 +15,9 @@ option java_outer_classname = "WeaviateProto";
 service Weaviate {
   rpc Search(SearchRequest) returns (SearchReply) {};
   rpc BatchObjects(BatchObjectsRequest) returns (BatchObjectsReply) {};
+  rpc BatchReferences(BatchReferencesRequest) returns (BatchReferencesReply) {};
   rpc BatchDelete(BatchDeleteRequest) returns (BatchDeleteReply) {};
   rpc TenantsGet(TenantsGetRequest) returns (TenantsGetReply) {};
+  rpc Aggregate(AggregateRequest) returns (AggregateReply) {};
+  rpc BatchStream(stream BatchStreamRequest) returns (stream BatchStreamReply) {};
 }

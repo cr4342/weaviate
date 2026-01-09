@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,7 +14,9 @@ package vectorizer
 import (
 	"context"
 
+	"github.com/weaviate/weaviate/entities/schema"
 	"github.com/weaviate/weaviate/modules/multi2vec-google/ent"
+	"github.com/weaviate/weaviate/usecases/config"
 )
 
 type builder struct {
@@ -23,18 +25,18 @@ type builder struct {
 
 func newConfigBuilder() *builder {
 	return &builder{
-		fakeClassConfig: &fakeClassConfig{config: map[string]interface{}{}},
+		fakeClassConfig: &fakeClassConfig{config: map[string]any{}},
 	}
 }
 
-func (b *builder) addSetting(name string, value interface{}) *builder {
+func (b *builder) addSetting(name string, value any) *builder {
 	b.fakeClassConfig.config[name] = value
 	return b
 }
 
-func (b *builder) addWeights(textWeights, imageWeights []interface{}) *builder {
+func (b *builder) addWeights(textWeights, imageWeights []any) *builder {
 	if textWeights != nil || imageWeights != nil {
-		weightSettings := map[string]interface{}{}
+		weightSettings := map[string]any{}
 		if textWeights != nil {
 			weightSettings["textFields"] = textWeights
 		}
@@ -51,18 +53,18 @@ func (b *builder) build() *fakeClassConfig {
 }
 
 type fakeClassConfig struct {
-	config map[string]interface{}
+	config map[string]any
 }
 
-func (c fakeClassConfig) Class() map[string]interface{} {
+func (c fakeClassConfig) Class() map[string]any {
 	return c.config
 }
 
-func (c fakeClassConfig) ClassByModuleName(moduleName string) map[string]interface{} {
+func (c fakeClassConfig) ClassByModuleName(moduleName string) map[string]any {
 	return c.config
 }
 
-func (c fakeClassConfig) Property(propName string) map[string]interface{} {
+func (c fakeClassConfig) Property(propName string) map[string]any {
 	return c.config
 }
 
@@ -72,6 +74,14 @@ func (f fakeClassConfig) Tenant() string {
 
 func (f fakeClassConfig) TargetVector() string {
 	return ""
+}
+
+func (f fakeClassConfig) PropertiesDataTypes() map[string]schema.DataType {
+	return nil
+}
+
+func (f fakeClassConfig) Config() *config.Config {
+	return nil
 }
 
 type fakeClient struct{}

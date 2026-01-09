@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -19,7 +19,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/weaviate/weaviate/entities/types"
 	"github.com/weaviate/weaviate/usecases/modulecomponents"
 	"github.com/weaviate/weaviate/usecases/monitoring"
 
@@ -27,8 +26,8 @@ import (
 	objectsvectorizer "github.com/weaviate/weaviate/usecases/modulecomponents/vectorizer"
 
 	"github.com/sirupsen/logrus"
+	"github.com/weaviate/weaviate/entities/dto"
 	enterrors "github.com/weaviate/weaviate/entities/errors"
-	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/moduletools"
 )
 
@@ -36,7 +35,7 @@ var _NUMCPU = runtime.GOMAXPROCS(0)
 
 const BatchChannelSize = 100
 
-type BatchJob[T types.Embedding] struct {
+type BatchJob[T dto.Embedding] struct {
 	texts      []string
 	tokens     []int
 	ctx        context.Context
@@ -66,14 +65,14 @@ func (b BatchJob[T]) copy() BatchJob[T] {
 	}
 }
 
-type BatchClient[T types.Embedding] interface {
+type BatchClient[T dto.Embedding] interface {
 	Vectorize(ctx context.Context, input []string,
 		config moduletools.ClassConfig) (*modulecomponents.VectorizationResult[T], *modulecomponents.RateLimits, int, error)
 	GetVectorizerRateLimit(ctx context.Context, config moduletools.ClassConfig) *modulecomponents.RateLimits
 	GetApiKeyHash(ctx context.Context, config moduletools.ClassConfig) [32]byte
 }
 
-func NewBatchVectorizer[T types.Embedding](client BatchClient[T], maxBatchTime time.Duration, settings Settings, logger logrus.FieldLogger, label string) *Batch[T] {
+func NewBatchVectorizer[T dto.Embedding](client BatchClient[T], maxBatchTime time.Duration, settings Settings, logger logrus.FieldLogger, label string) *Batch[T] {
 	batch := Batch[T]{
 		client:            client,
 		objectVectorizer:  objectsvectorizer.New(),
@@ -82,7 +81,7 @@ func NewBatchVectorizer[T types.Embedding](client BatchClient[T], maxBatchTime t
 		settings:          settings,
 		concurrentBatches: atomic.Int32{},
 		logger:            logger,
-		label:             label,
+		Label:             label,
 	}
 
 	batch.rateLimitChannel = make(chan rateLimitJob, BatchChannelSize)
@@ -108,7 +107,7 @@ type endOfBatchJob struct {
 	concurrentBatch   bool
 }
 
-type Batch[T types.Embedding] struct {
+type Batch[T dto.Embedding] struct {
 	client            BatchClient[T]
 	objectVectorizer  *objectsvectorizer.ObjectVectorizer
 	jobQueueCh        chan BatchJob[T]
@@ -118,7 +117,7 @@ type Batch[T types.Embedding] struct {
 	endOfBatchChannel chan endOfBatchJob
 	concurrentBatches atomic.Int32
 	logger            logrus.FieldLogger
-	label             string
+	Label             string
 }
 
 // batchWorker is a go routine that handles the communication with the vectorizer
@@ -138,7 +137,7 @@ func (b *Batch[T]) batchWorker() {
 	for job := range b.jobQueueCh {
 		// observe how long the batch was in the queue waiting for processing
 		durWaiting := time.Since(job.startTime).Seconds()
-		monitoring.GetMetrics().T2VBatchQueueDuration.WithLabelValues(b.label, "waiting_for_processing").
+		monitoring.GetMetrics().T2VBatchQueueDuration.WithLabelValues(b.Label, "waiting_for_processing").
 			Observe(durWaiting)
 
 		startProcessingTime := time.Now()
@@ -191,20 +190,20 @@ func (b *Batch[T]) batchWorker() {
 			expectedNumRequests := 1 + int(1.25*float32(len(job.texts)))/objectsPerBatch // round up to be on the safe side
 
 			stats := monitoring.GetMetrics().T2VRateLimitStats
-			stats.WithLabelValues(b.label, "token_limit").Set(float64(rateLimit.LimitTokens))
-			stats.WithLabelValues(b.label, "token_remaining").Set(float64(rateLimit.RemainingTokens))
-			stats.WithLabelValues(b.label, "token_reserved").Set(float64(rateLimit.ReservedTokens))
-			stats.WithLabelValues(b.label, "request_limit").Set(float64(rateLimit.LimitRequests))
-			stats.WithLabelValues(b.label, "request_remaining").Set(float64(rateLimit.RemainingRequests))
-			stats.WithLabelValues(b.label, "request_reserved").Set(float64(rateLimit.ReservedRequests))
-			stats.WithLabelValues(b.label, "estimated_requests_needed").Set(float64(expectedNumRequests))
-			stats.WithLabelValues(b.label, "tokens_needed").Set(float64(job.tokenSum))
-			stats.WithLabelValues(b.label, "concurrent_batches").Set(float64(b.concurrentBatches.Load()))
-			stats.WithLabelValues(b.label, "repeats_for_scheduling").Set(float64(repeats))
+			stats.WithLabelValues(b.Label, "token_limit").Set(float64(rateLimit.LimitTokens))
+			stats.WithLabelValues(b.Label, "token_remaining").Set(float64(rateLimit.RemainingTokens))
+			stats.WithLabelValues(b.Label, "token_reserved").Set(float64(rateLimit.ReservedTokens))
+			stats.WithLabelValues(b.Label, "request_limit").Set(float64(rateLimit.LimitRequests))
+			stats.WithLabelValues(b.Label, "request_remaining").Set(float64(rateLimit.RemainingRequests))
+			stats.WithLabelValues(b.Label, "request_reserved").Set(float64(rateLimit.ReservedRequests))
+			stats.WithLabelValues(b.Label, "estimated_requests_needed").Set(float64(expectedNumRequests))
+			stats.WithLabelValues(b.Label, "tokens_needed").Set(float64(job.tokenSum))
+			stats.WithLabelValues(b.Label, "concurrent_batches").Set(float64(b.concurrentBatches.Load()))
+			stats.WithLabelValues(b.Label, "repeats_for_scheduling").Set(float64(repeats))
 
-			if rateLimit.CanSendFullBatch(expectedNumRequests, job.tokenSum) {
+			if rateLimit.CanSendFullBatch(expectedNumRequests, job.tokenSum, repeats > 0, b.Label) {
 				b.concurrentBatches.Add(1)
-				monitoring.GetMetrics().T2VBatches.WithLabelValues(b.label).Inc()
+				monitoring.GetMetrics().T2VBatches.WithLabelValues(b.Label).Inc()
 				jobCopy := job.copy()
 				rateLimit.ReservedRequests += expectedNumRequests
 				rateLimit.ReservedTokens += job.tokenSum
@@ -215,17 +214,17 @@ func (b *Batch[T]) batchWorker() {
 				expectedNumRequests := expectedNumRequests
 				enterrors.GoWrapper(func() {
 					b.sendBatch(jobCopy, objCounter, dummyRateLimit(), timePerToken, expectedNumRequests, true)
-					monitoring.GetMetrics().T2VBatchQueueDuration.WithLabelValues(b.label, "processing_async").
+					monitoring.GetMetrics().T2VBatchQueueDuration.WithLabelValues(b.Label, "processing_async").
 						Observe(time.Since(startProcessingTime).Seconds())
 				}, b.logger)
 				break
 			} else if b.concurrentBatches.Load() < 1 {
 				b.concurrentBatches.Add(1)
 
-				monitoring.GetMetrics().T2VBatches.WithLabelValues(b.label).Inc()
+				monitoring.GetMetrics().T2VBatches.WithLabelValues(b.Label).Inc()
 				// block so no concurrent batch can be sent
 				b.sendBatch(job, objCounter, rateLimit, timePerToken, 0, false)
-				monitoring.GetMetrics().T2VBatchQueueDuration.WithLabelValues(b.label, "processing_sync").
+				monitoring.GetMetrics().T2VBatchQueueDuration.WithLabelValues(b.Label, "processing_sync").
 					Observe(time.Since(startProcessingTime).Seconds())
 				break
 			}
@@ -282,6 +281,7 @@ timeLoop:
 }
 
 func (b *Batch[T]) sendBatch(job BatchJob[T], objCounter int, rateLimit *modulecomponents.RateLimits, timePerToken float64, reservedReqs int, concurrentBatch bool) {
+	defer job.wg.Done()
 	maxTokensPerBatch := b.settings.MaxTokensPerBatch(job.cfg)
 	estimatedTokensInCurrentBatch := 0
 	numRequests := 0
@@ -295,7 +295,15 @@ func (b *Batch[T]) sendBatch(job BatchJob[T], objCounter int, rateLimit *modulec
 		if job.ctx.Err() != nil {
 			for j := objCounter; j < len(job.texts); j++ {
 				if !job.skipObject[j] {
-					job.errs[j] = fmt.Errorf("context deadline exceeded or cancelled")
+					switch job.ctx.Err() {
+					case context.Canceled:
+						job.errs[j] = fmt.Errorf("context cancelled")
+					case context.DeadlineExceeded:
+						job.errs[j] = fmt.Errorf("context deadline exceeded")
+					default:
+						// this should not happen but we need to handle it
+						job.errs[j] = fmt.Errorf("context error: %w", job.ctx.Err())
+					}
 				}
 			}
 			break
@@ -359,14 +367,19 @@ func (b *Batch[T]) sendBatch(job BatchJob[T], objCounter int, rateLimit *modulec
 		batchesPerMinute := 61.0 / batchTookInS
 		if batchesPerMinute > float64(rateLimit.LimitRequests) {
 			sleepFor := time.Duration((60.0-batchTookInS*float64(rateLimit.LimitRequests))/float64(rateLimit.LimitRequests)) * time.Second
-			time.Sleep(sleepFor)
+			// limit for how long we sleep to avoid deadlocks. This can happen if we get values from the vectorizer that
+			// should not happen such as the LimitRequests being 0
+			time.Sleep(min(b.maxBatchTime/2, sleepFor))
 
 			// adapt the batches per limit
 			batchesPerMinute = float64(rateLimit.LimitRequests)
 		}
 		if batchesPerMinute*float64(estimatedTokensInCurrentBatch) > float64(rateLimit.LimitTokens) {
 			sleepFor := batchTookInS * (batchesPerMinute*float64(estimatedTokensInCurrentBatch) - float64(rateLimit.LimitTokens)) / float64(rateLimit.LimitTokens)
-			time.Sleep(time.Duration(sleepFor * float64(time.Second)))
+			// limit for how long we sleep to avoid deadlocks. This can happen if we get values from the vectorizer that
+			// should not happen such as the LimitTokens being 0
+			sleepTime := min(b.maxBatchTime/2, time.Duration(sleepFor*float64(time.Second)))
+			time.Sleep(sleepTime)
 		}
 
 		// not all request limits are included in "RemainingRequests" and "ResetRequests". For example, in the OpenAI
@@ -400,7 +413,7 @@ func (b *Batch[T]) sendBatch(job BatchJob[T], objCounter int, rateLimit *modulec
 	if numRequests > 0 {
 		objectsPerRequest = numSendObjects / numRequests
 	}
-	monitoring.GetMetrics().T2VRequestsPerBatch.WithLabelValues(b.label).Observe(float64(numRequests))
+	monitoring.GetMetrics().T2VRequestsPerBatch.WithLabelValues(b.Label).Observe(float64(numRequests))
 	b.endOfBatchChannel <- endOfBatchJob{
 		timePerToken:      timePerToken,
 		objectsPerRequest: objectsPerRequest,
@@ -411,24 +424,25 @@ func (b *Batch[T]) sendBatch(job BatchJob[T], objCounter int, rateLimit *modulec
 		apiKeyHash:        job.apiKeyHash,
 		concurrentBatch:   concurrentBatch,
 	}
-	job.wg.Done()
 	b.concurrentBatches.Add(-1)
-	monitoring.GetMetrics().T2VBatches.WithLabelValues(b.label).Dec()
+	monitoring.GetMetrics().T2VBatches.WithLabelValues(b.Label).Dec()
 }
 
 func (b *Batch[T]) makeRequest(job BatchJob[T], texts []string, cfg moduletools.ClassConfig, origIndex []int, rateLimit *modulecomponents.RateLimits, tokensInCurrentBatch int) (int, error) {
 	beforeRequest := time.Now()
 	defer func() {
-		monitoring.GetMetrics().T2VRequestDuration.WithLabelValues(b.label).
+		monitoring.GetMetrics().T2VRequestDuration.WithLabelValues(b.Label).
 			Observe(time.Since(beforeRequest).Seconds())
 	}()
 
-	monitoring.GetMetrics().T2VTokensInRequest.WithLabelValues(b.label).
+	monitoring.GetMetrics().T2VTokensInRequest.WithLabelValues(b.Label).
 		Observe(float64(tokensInCurrentBatch))
 
 	res, rateLimitNew, tokensUsed, err := b.client.Vectorize(job.ctx, texts, cfg)
 
 	if err != nil {
+		b.logger.WithField("class", job.cfg.Class()).WithError(err).Debug("vectorization failed")
+		monitoring.GetMetrics().ModuleBatchError.WithLabelValues("batchVectorize", b.Label).Inc()
 		for j := 0; j < len(texts); j++ {
 			job.errs[origIndex[j]] = err
 		}
@@ -464,7 +478,7 @@ func (b *Batch[T]) SubmitBatchAndWait(ctx context.Context, cfg moduletools.Class
 		tokenSum += tokenCounts[i]
 	}
 
-	monitoring.GetMetrics().T2VTokensInBatch.WithLabelValues(b.label).
+	monitoring.GetMetrics().T2VTokensInBatch.WithLabelValues(b.Label).
 		Observe(float64(tokenSum))
 
 	beforeEnqueue := time.Now()
@@ -483,56 +497,15 @@ func (b *Batch[T]) SubmitBatchAndWait(ctx context.Context, cfg moduletools.Class
 	}
 
 	// observe enqueue duration
-	monitoring.GetMetrics().T2VBatchQueueDuration.WithLabelValues(b.label, "enqueue").
+	monitoring.GetMetrics().T2VBatchQueueDuration.WithLabelValues(b.Label, "enqueue").
 		Observe(time.Since(beforeEnqueue).Seconds())
 
 	wg.Wait()
 
 	// observe total duration
-	monitoring.GetMetrics().T2VBatchQueueDuration.WithLabelValues(b.label, "total").
+	monitoring.GetMetrics().T2VBatchQueueDuration.WithLabelValues(b.Label, "total").
 		Observe(time.Since(beforeEnqueue).Seconds())
 	return vecs, errs
-}
-
-type objectVectorizer func(context.Context, *models.Object, moduletools.ClassConfig) ([]float32, models.AdditionalProperties, error)
-
-func VectorizeBatch[T []float32](ctx context.Context, objs []*models.Object, skipObject []bool, cfg moduletools.ClassConfig, logger logrus.FieldLogger, objectVectorizer objectVectorizer) ([]T, []models.AdditionalProperties, map[int]error) {
-	vecs := make([]T, len(objs))
-	// error should be the exception so dont preallocate
-	errs := make(map[int]error, 0)
-	errorLock := sync.Mutex{}
-
-	// error group is used to limit concurrency
-	eg := enterrors.NewErrorGroupWrapper(logger)
-	eg.SetLimit(_NUMCPU * 2)
-	for i := range objs {
-		i := i
-
-		if skipObject[i] {
-			continue
-		}
-		eg.Go(func() error {
-			vec, _, err := objectVectorizer(ctx, objs[i], cfg)
-			if err != nil {
-				errorLock.Lock()
-				defer errorLock.Unlock()
-				errs[i] = err
-			}
-			vecs[i] = vec
-			return nil
-		})
-	}
-	err := eg.Wait()
-	if err != nil {
-		for i := range objs {
-			if skipObject[i] {
-				continue
-			}
-			errs[i] = err
-		}
-		return nil, nil, errs
-	}
-	return vecs, nil, errs
 }
 
 func dummyRateLimit() *modulecomponents.RateLimits {

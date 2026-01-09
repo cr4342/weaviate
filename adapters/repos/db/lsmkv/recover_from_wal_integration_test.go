@@ -4,13 +4,12 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
 
 //go:build integrationTest
-// +build integrationTest
 
 package lsmkv
 
@@ -26,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/weaviate/weaviate/adapters/repos/db/roaringset"
 	"github.com/weaviate/weaviate/entities/cyclemanager"
 	"github.com/weaviate/weaviate/entities/filters"
 )
@@ -37,7 +37,7 @@ func TestReplaceStrategy_RecoverFromWAL(t *testing.T) {
 	t.Run("with some previous state", func(t *testing.T) {
 		b, err := NewBucketCreator().NewBucket(testCtx(), dirNameOriginal, "", nullLogger(), nil,
 			cyclemanager.NewCallbackGroupNoop(), cyclemanager.NewCallbackGroupNoop(),
-			WithStrategy(StrategyReplace))
+			WithStrategy(StrategyReplace), WithMinWalThreshold(0))
 		require.Nil(t, err)
 
 		// so big it effectively never triggers as part of this test
@@ -72,7 +72,7 @@ func TestReplaceStrategy_RecoverFromWAL(t *testing.T) {
 			var err error
 			b, err = NewBucketCreator().NewBucket(testCtx(), dirNameOriginal, "", nullLogger(), nil,
 				cyclemanager.NewCallbackGroupNoop(), cyclemanager.NewCallbackGroupNoop(),
-				WithStrategy(StrategyReplace))
+				WithStrategy(StrategyReplace), WithMinWalThreshold(0))
 			require.Nil(t, err)
 		})
 
@@ -158,7 +158,7 @@ func TestReplaceStrategy_RecoverFromWAL(t *testing.T) {
 		t.Run("create new bucket from existing state", func(t *testing.T) {
 			b, err := NewBucketCreator().NewBucket(testCtx(), dirNameRecovered, "", nullLogger(), nil,
 				cyclemanager.NewCallbackGroupNoop(), cyclemanager.NewCallbackGroupNoop(),
-				WithStrategy(StrategyReplace))
+				WithStrategy(StrategyReplace), WithMinWalThreshold(0))
 			require.Nil(t, err)
 
 			// so big it effectively never triggers as part of this test
@@ -483,7 +483,7 @@ func TestRoaringSetStrategy_RecoverFromWAL(t *testing.T) {
 	t.Run("without prior state", func(t *testing.T) {
 		b, err := NewBucketCreator().NewBucket(testCtx(), dirNameOriginal, "", nullLogger(), nil,
 			cyclemanager.NewCallbackGroupNoop(), cyclemanager.NewCallbackGroupNoop(),
-			WithStrategy(StrategyRoaringSet))
+			WithStrategy(StrategyRoaringSet), WithBitmapBufPool(roaringset.NewBitmapBufPoolNoop()))
 		require.Nil(t, err)
 
 		key1 := []byte("test1-key-1")
@@ -502,16 +502,19 @@ func TestRoaringSetStrategy_RecoverFromWAL(t *testing.T) {
 			err = b.RoaringSetAddList(key3, orig3)
 			require.NoError(t, err)
 
-			bm1, err := b.RoaringSetGet(key1)
+			bm1, release, err := b.RoaringSetGet(key1)
 			require.NoError(t, err)
+			defer release()
 			assert.ElementsMatch(t, orig1, bm1.ToArray())
 
-			bm2, err := b.RoaringSetGet(key2)
+			bm2, release, err := b.RoaringSetGet(key2)
 			require.NoError(t, err)
+			defer release()
 			assert.ElementsMatch(t, orig2, bm2.ToArray())
 
-			bm3, err := b.RoaringSetGet(key3)
+			bm3, release, err := b.RoaringSetGet(key3)
 			require.NoError(t, err)
+			defer release()
 			assert.ElementsMatch(t, orig3, bm3.ToArray())
 		})
 
@@ -547,16 +550,19 @@ func TestRoaringSetStrategy_RecoverFromWAL(t *testing.T) {
 				33, // newly added
 			} // 32 deleted
 
-			bm1, err := b.RoaringSetGet(key1)
+			bm1, release, err := b.RoaringSetGet(key1)
 			require.NoError(t, err)
+			defer release()
 			assert.ElementsMatch(t, expected1, bm1.ToArray())
 
-			bm2, err := b.RoaringSetGet(key2)
+			bm2, release, err := b.RoaringSetGet(key2)
 			require.NoError(t, err)
+			defer release()
 			assert.ElementsMatch(t, expected2, bm2.ToArray())
 
-			bm3, err := b.RoaringSetGet(key3)
+			bm3, release, err := b.RoaringSetGet(key3)
 			require.NoError(t, err)
+			defer release()
 			assert.ElementsMatch(t, expected3, bm3.ToArray())
 		})
 
@@ -583,7 +589,7 @@ func TestRoaringSetStrategy_RecoverFromWAL(t *testing.T) {
 		t.Run("create new bucket from existing state", func(t *testing.T) {
 			b, err := NewBucketCreator().NewBucket(testCtx(), dirNameRecovered, "", nullLogger(), nil,
 				cyclemanager.NewCallbackGroupNoop(), cyclemanager.NewCallbackGroupNoop(),
-				WithStrategy(StrategyRoaringSet))
+				WithStrategy(StrategyRoaringSet), WithBitmapBufPool(roaringset.NewBitmapBufPoolNoop()))
 			require.Nil(t, err)
 
 			bRec = b
@@ -601,16 +607,19 @@ func TestRoaringSetStrategy_RecoverFromWAL(t *testing.T) {
 				33, // newly added
 			} // 32 deleted
 
-			bm1, err := bRec.RoaringSetGet(key1)
+			bm1, release, err := bRec.RoaringSetGet(key1)
 			require.NoError(t, err)
+			defer release()
 			assert.ElementsMatch(t, expected1, bm1.ToArray())
 
-			bm2, err := bRec.RoaringSetGet(key2)
+			bm2, release, err := bRec.RoaringSetGet(key2)
 			require.NoError(t, err)
+			defer release()
 			assert.ElementsMatch(t, expected2, bm2.ToArray())
 
-			bm3, err := bRec.RoaringSetGet(key3)
+			bm3, release, err := bRec.RoaringSetGet(key3)
 			require.NoError(t, err)
+			defer release()
 			assert.ElementsMatch(t, expected3, bm3.ToArray())
 		})
 	})
@@ -645,16 +654,19 @@ func TestRoaringSetRangeStrategy_RecoverFromWAL(t *testing.T) {
 			reader := b.ReaderRoaringSetRange()
 			defer reader.Close()
 
-			bm1, err := reader.Read(testCtx(), key1, filters.OperatorEqual)
+			bm1, release1, err := reader.Read(testCtx(), key1, filters.OperatorEqual)
 			require.NoError(t, err)
+			defer release1()
 			assert.ElementsMatch(t, orig1, bm1.ToArray())
 
-			bm2, err := reader.Read(testCtx(), key2, filters.OperatorEqual)
+			bm2, release2, err := reader.Read(testCtx(), key2, filters.OperatorEqual)
 			require.NoError(t, err)
+			defer release2()
 			assert.ElementsMatch(t, orig2, bm2.ToArray())
 
-			bm3, err := reader.Read(testCtx(), key3, filters.OperatorEqual)
+			bm3, release3, err := reader.Read(testCtx(), key3, filters.OperatorEqual)
 			require.NoError(t, err)
+			defer release3()
 			assert.ElementsMatch(t, orig3, bm3.ToArray())
 		})
 
@@ -693,16 +705,19 @@ func TestRoaringSetRangeStrategy_RecoverFromWAL(t *testing.T) {
 			reader := b.ReaderRoaringSetRange()
 			defer reader.Close()
 
-			bm1, err := reader.Read(testCtx(), key1, filters.OperatorEqual)
+			bm1, release1, err := reader.Read(testCtx(), key1, filters.OperatorEqual)
 			require.NoError(t, err)
+			defer release1()
 			assert.ElementsMatch(t, expected1, bm1.ToArray())
 
-			bm2, err := reader.Read(testCtx(), key2, filters.OperatorEqual)
+			bm2, release2, err := reader.Read(testCtx(), key2, filters.OperatorEqual)
 			require.NoError(t, err)
+			defer release2()
 			assert.ElementsMatch(t, expected2, bm2.ToArray())
 
-			bm3, err := reader.Read(testCtx(), key3, filters.OperatorEqual)
+			bm3, release3, err := reader.Read(testCtx(), key3, filters.OperatorEqual)
 			require.NoError(t, err)
+			defer release3()
 			assert.ElementsMatch(t, expected3, bm3.ToArray())
 		})
 
@@ -750,16 +765,19 @@ func TestRoaringSetRangeStrategy_RecoverFromWAL(t *testing.T) {
 			reader := bRec.ReaderRoaringSetRange()
 			defer reader.Close()
 
-			bm1, err := reader.Read(testCtx(), key1, filters.OperatorEqual)
+			bm1, release1, err := reader.Read(testCtx(), key1, filters.OperatorEqual)
 			require.NoError(t, err)
+			defer release1()
 			assert.ElementsMatch(t, expected1, bm1.ToArray())
 
-			bm2, err := reader.Read(testCtx(), key2, filters.OperatorEqual)
+			bm2, release2, err := reader.Read(testCtx(), key2, filters.OperatorEqual)
 			require.NoError(t, err)
+			defer release2()
 			assert.ElementsMatch(t, expected2, bm2.ToArray())
 
-			bm3, err := reader.Read(testCtx(), key3, filters.OperatorEqual)
+			bm3, release3, err := reader.Read(testCtx(), key3, filters.OperatorEqual)
 			require.NoError(t, err)
+			defer release3()
 			assert.ElementsMatch(t, expected3, bm3.ToArray())
 		})
 	})

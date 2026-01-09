@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -19,12 +19,12 @@ import (
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/weaviate/weaviate/entities/dto"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/modulecapabilities"
 	"github.com/weaviate/weaviate/entities/moduletools"
 	"github.com/weaviate/weaviate/entities/schema"
-	"github.com/weaviate/weaviate/entities/types"
-	"github.com/weaviate/weaviate/usecases/modulecomponents/generictypes"
+	"github.com/weaviate/weaviate/usecases/config"
 )
 
 func TestModulesWithSearchers(t *testing.T) {
@@ -46,13 +46,13 @@ func TestModulesWithSearchers(t *testing.T) {
 	logger, _ := test.NewNullLogger()
 
 	t.Run("get a vector for a class", func(t *testing.T) {
-		p := NewProvider(logger)
+		p := NewProvider(logger, config.Config{})
 		p.SetSchemaGetter(&fakeSchemaGetter{
 			schema: sch,
 		})
 		p.Register(newSearcherModule[[]float32]("mod").
 			withArg("nearGrape").
-			withSearcher("nearGrape", generictypes.VectorForParams(func(ctx context.Context, params interface{},
+			withSearcher("nearGrape", func(ctx context.Context, params interface{},
 				className string,
 				findVectorFn modulecapabilities.FindVectorFn[[]float32],
 				cfg moduletools.ClassConfig,
@@ -64,27 +64,27 @@ func TestModulesWithSearchers(t *testing.T) {
 				// take the findVectorFn and append one dimension. This doesn't make too
 				// much sense, but helps verify that the modules method was used in the
 				// decisions
-				initial, _, _ := findVectorFn.FindVector(ctx, "class", "123", "", "")
+				initial, _, _ := findVectorFn(ctx, "class", "123", "", "")
 				return append(initial, 4), nil
-			})),
+			}),
 		)
 		p.Init(context.Background(), nil, logger)
 
 		res, err := p.VectorFromSearchParam(context.Background(), "MyClass", "", "",
-			"nearGrape", nil, generictypes.FindVectorFn(fakeFindVector))
+			"nearGrape", nil, fakeFindVector)
 
 		require.Nil(t, err)
 		assert.Equal(t, []float32{1, 2, 3, 4}, res)
 	})
 
 	t.Run("no module configured for a class", func(t *testing.T) {
-		p := NewProvider(logger)
+		p := NewProvider(logger, config.Config{})
 		p.SetSchemaGetter(&fakeSchemaGetter{
 			schema: sch,
 		})
 		p.Register(newSearcherModule[[]float32]("mod").
 			withArg("nearGrape").
-			withSearcher("nearGrape", generictypes.VectorForParams(func(ctx context.Context, params interface{},
+			withSearcher("nearGrape", func(ctx context.Context, params interface{},
 				className string,
 				findVectorFn modulecapabilities.FindVectorFn[[]float32],
 				cfg moduletools.ClassConfig,
@@ -96,27 +96,27 @@ func TestModulesWithSearchers(t *testing.T) {
 				// take the findVectorFn and append one dimension. This doesn't make too
 				// much sense, but helps verify that the modules method was used in the
 				// decisions
-				initial, _, _ := findVectorFn.FindVector(ctx, "class", "123", "", "")
+				initial, _, _ := findVectorFn(ctx, "class", "123", "", "")
 				return append(initial, 4), nil
-			})),
+			}),
 		)
 		p.Init(context.Background(), nil, logger)
 
 		_, err := p.VectorFromSearchParam(context.Background(), "MyClass", "", "",
-			"nearDoesNotExist", nil, generictypes.FindVectorFn(fakeFindVector))
+			"nearDoesNotExist", nil, fakeFindVector)
 
 		require.NotNil(t, err)
 		assert.Contains(t, err.Error(), "could not vectorize input for collection")
 	})
 
 	t.Run("get a vector across classes", func(t *testing.T) {
-		p := NewProvider(logger)
+		p := NewProvider(logger, config.Config{})
 		p.SetSchemaGetter(&fakeSchemaGetter{
 			schema: sch,
 		})
 		p.Register(newSearcherModule[[]float32]("mod").
 			withArg("nearGrape").
-			withSearcher("nearGrape", generictypes.VectorForParams(func(ctx context.Context, params interface{},
+			withSearcher("nearGrape", func(ctx context.Context, params interface{},
 				className string,
 				findVectorFn modulecapabilities.FindVectorFn[[]float32],
 				cfg moduletools.ClassConfig,
@@ -132,14 +132,14 @@ func TestModulesWithSearchers(t *testing.T) {
 				// take the findVectorFn and append one dimension. This doesn't make too
 				// much sense, but helps verify that the modules method was used in the
 				// decisions
-				initial, _, _ := findVectorFn.FindVector(ctx, "class", "123", "", "")
+				initial, _, _ := findVectorFn(ctx, "class", "123", "", "")
 				return append(initial, 4), nil
-			})),
+			}),
 		)
 		p.Init(context.Background(), nil, logger)
 
 		res, targetVector, err := p.CrossClassVectorFromSearchParam(context.Background(),
-			"nearGrape", nil, generictypes.FindVectorFn(fakeFindVector))
+			"nearGrape", nil, fakeFindVector)
 
 		require.Nil(t, err)
 		assert.Equal(t, []float32{1, 2, 3, 4}, res)
@@ -147,13 +147,13 @@ func TestModulesWithSearchers(t *testing.T) {
 	})
 
 	t.Run("explore no vectorizer", func(t *testing.T) {
-		p := NewProvider(logger)
+		p := NewProvider(logger, config.Config{})
 		p.SetSchemaGetter(&fakeSchemaGetter{
 			schema: sch,
 		})
 		p.Register(newSearcherModule[[]float32]("mod").
 			withArg("nearGrape").
-			withSearcher("nearGrape", generictypes.VectorForParams(func(ctx context.Context, params interface{},
+			withSearcher("nearGrape", func(ctx context.Context, params interface{},
 				className string,
 				findVectorFn modulecapabilities.FindVectorFn[[]float32],
 				cfg moduletools.ClassConfig,
@@ -169,26 +169,26 @@ func TestModulesWithSearchers(t *testing.T) {
 				// take the findVectorFn and append one dimension. This doesn't make too
 				// much sense, but helps verify that the modules method was used in the
 				// decisions
-				initial, _, _ := findVectorFn.FindVector(ctx, "class", "123", "", "")
+				initial, _, _ := findVectorFn(ctx, "class", "123", "", "")
 				return append(initial, 4), nil
-			})),
+			}),
 		)
 		p.Init(context.Background(), nil, logger)
 
 		_, _, err := p.CrossClassVectorFromSearchParam(context.Background(),
-			"nearDoesNotExist", nil, generictypes.FindVectorFn(fakeFindVector))
+			"nearDoesNotExist", nil, fakeFindVector)
 
 		require.NotNil(t, err)
 	})
 
 	t.Run("get a multi vector for a class", func(t *testing.T) {
-		p := NewProvider(logger)
+		p := NewProvider(logger, config.Config{})
 		p.SetSchemaGetter(&fakeSchemaGetter{
 			schema: sch,
 		})
 		p.Register(newSearcherModule[[][]float32]("mod").
 			withArg("nearGrape").
-			withSearcher("nearGrape", generictypes.MultiVectorForParams(func(ctx context.Context, params interface{},
+			withSearcher("nearGrape", func(ctx context.Context, params interface{},
 				className string,
 				findVectorFn modulecapabilities.FindVectorFn[[][]float32],
 				cfg moduletools.ClassConfig,
@@ -200,27 +200,27 @@ func TestModulesWithSearchers(t *testing.T) {
 				// take the findVectorFn and append one dimension. This doesn't make too
 				// much sense, but helps verify that the modules method was used in the
 				// decisions
-				initial, _, _ := findVectorFn.FindVector(ctx, "class", "123", "", "")
+				initial, _, _ := findVectorFn(ctx, "class", "123", "", "")
 				return initial, nil
-			})),
+			}),
 		)
 		p.Init(context.Background(), nil, logger)
 
 		res, err := p.MultiVectorFromSearchParam(context.Background(), "MyClass", "", "",
-			"nearGrape", nil, generictypes.MultiFindVectorFn(multiFakeFindVector))
+			"nearGrape", nil, multiFakeFindVector)
 
 		require.Nil(t, err)
 		assert.Equal(t, [][]float32{{0.1, 0.2, 0.3}, {0.11, 0.22, 0.33}}, res)
 	})
 
 	t.Run("get a multi vector across classes", func(t *testing.T) {
-		p := NewProvider(logger)
+		p := NewProvider(logger, config.Config{})
 		p.SetSchemaGetter(&fakeSchemaGetter{
 			schema: sch,
 		})
 		p.Register(newSearcherModule[[][]float32]("mod").
 			withArg("nearGrape").
-			withSearcher("nearGrape", generictypes.MultiVectorForParams(func(ctx context.Context, params interface{},
+			withSearcher("nearGrape", func(ctx context.Context, params interface{},
 				className string,
 				findVectorFn modulecapabilities.FindVectorFn[[][]float32],
 				cfg moduletools.ClassConfig,
@@ -236,14 +236,14 @@ func TestModulesWithSearchers(t *testing.T) {
 				// take the findVectorFn and append one dimension. This doesn't make too
 				// much sense, but helps verify that the modules method was used in the
 				// decisions
-				initial, _, _ := findVectorFn.FindVector(ctx, "class", "123", "", "")
+				initial, _, _ := findVectorFn(ctx, "class", "123", "", "")
 				return initial, nil
-			})),
+			}),
 		)
 		p.Init(context.Background(), nil, logger)
 
 		res, targetVector, err := p.MultiCrossClassVectorFromSearchParam(context.Background(),
-			"nearGrape", nil, generictypes.MultiFindVectorFn(multiFakeFindVector))
+			"nearGrape", nil, multiFakeFindVector)
 
 		require.Nil(t, err)
 		assert.Equal(t, [][]float32{{0.1, 0.2, 0.3}, {0.11, 0.22, 0.33}}, res)
@@ -259,14 +259,14 @@ func multiFakeFindVector(ctx context.Context, className string, id strfmt.UUID, 
 	return [][]float32{{0.1, 0.2, 0.3}, {0.11, 0.22, 0.33}}, targetVector, nil
 }
 
-func newSearcherModule[T types.Embedding](name string) *dummySearcherModule[T] {
+func newSearcherModule[T dto.Embedding](name string) *dummySearcherModule[T] {
 	return &dummySearcherModule[T]{
 		dummyGraphQLModule: newGraphQLModule(name),
 		searchers:          map[string]modulecapabilities.VectorForParams[T]{},
 	}
 }
 
-type dummySearcherModule[T types.Embedding] struct {
+type dummySearcherModule[T dto.Embedding] struct {
 	*dummyGraphQLModule
 	searchers map[string]modulecapabilities.VectorForParams[T]
 }

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,6 +14,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 
 	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
 	"github.com/weaviate/weaviate/adapters/repos/db/inverted"
@@ -26,31 +27,40 @@ import (
 )
 
 func (s *Shard) initProperties(eg *enterrors.ErrorGroupWrapper, class *models.Class) {
+	ctx := context.TODO()
+
 	s.propertyIndices = propertyspecific.Indices{}
 	if class == nil {
 		return
 	}
 
-	s.initPropertyBuckets(context.Background(), eg, class.Properties...)
+	s.initPropertyBuckets(ctx, eg, s.lazySegmentLoadingEnabled, class.Properties...)
 
 	eg.Go(func() error {
-		return s.addIDProperty(context.TODO())
+		return s.addIDProperty(ctx)
 	})
 
 	if s.index.invertedIndexConfig.IndexTimestamps {
 		eg.Go(func() error {
-			return s.addTimestampProperties(context.TODO())
+			return s.addTimestampProperties(ctx)
 		})
 	}
 
 	if s.index.Config.TrackVectorDimensions {
 		eg.Go(func() error {
-			return s.addDimensionsProperty(context.TODO())
+			return s.addDimensionsProperty(ctx)
 		})
 	}
 }
 
-func (s *Shard) initPropertyBuckets(ctx context.Context, eg *enterrors.ErrorGroupWrapper, props ...*models.Property) {
+func (s *Shard) initPropertyBuckets(ctx context.Context, eg *enterrors.ErrorGroupWrapper,
+	lazyLoadSegments bool, props ...*models.Property,
+) {
+	makeBucketOptions := s.makeDefaultBucketOptions
+	if lazyLoadSegments != s.lazySegmentLoadingEnabled {
+		makeBucketOptions = s.overwrittenMakeDefaultBucketOptions(lsmkv.WithLazySegmentLoading(lazyLoadSegments))
+	}
+
 	for _, prop := range props {
 		if !inverted.HasAnyInvertedIndex(prop) {
 			continue
@@ -59,7 +69,7 @@ func (s *Shard) initPropertyBuckets(ctx context.Context, eg *enterrors.ErrorGrou
 		propCopy := *prop // prevent loop variable capture
 
 		eg.Go(func() error {
-			if err := s.createPropertyValueIndex(ctx, &propCopy); err != nil {
+			if err := s.createPropertyValueIndex(ctx, &propCopy, makeBucketOptions); err != nil {
 				return fmt.Errorf("init prop %q: value index: %w", propCopy.Name, err)
 			}
 			return nil
@@ -67,7 +77,7 @@ func (s *Shard) initPropertyBuckets(ctx context.Context, eg *enterrors.ErrorGrou
 
 		if s.index.invertedIndexConfig.IndexNullState {
 			eg.Go(func() error {
-				if err := s.createPropertyNullIndex(ctx, &propCopy); err != nil {
+				if err := s.createPropertyNullIndex(ctx, &propCopy, makeBucketOptions); err != nil {
 					return fmt.Errorf("init prop %q: null index: %w", prop.Name, err)
 				}
 				return nil
@@ -76,7 +86,7 @@ func (s *Shard) initPropertyBuckets(ctx context.Context, eg *enterrors.ErrorGrou
 
 		if s.index.invertedIndexConfig.IndexPropertyLength {
 			eg.Go(func() error {
-				if err := s.createPropertyLengthIndex(ctx, &propCopy); err != nil {
+				if err := s.createPropertyLengthIndex(ctx, &propCopy, makeBucketOptions); err != nil {
 					return fmt.Errorf("init prop %q: length index: %w", prop.Name, err)
 				}
 				return nil
@@ -85,18 +95,11 @@ func (s *Shard) initPropertyBuckets(ctx context.Context, eg *enterrors.ErrorGrou
 	}
 }
 
-func (s *Shard) createPropertyValueIndex(ctx context.Context, prop *models.Property) error {
+func (s *Shard) createPropertyValueIndex(ctx context.Context, prop *models.Property,
+	makeBucketOptions lsmkv.MakeBucketOptions,
+) error {
 	if err := s.isReadOnly(); err != nil {
 		return err
-	}
-
-	bucketOpts := []lsmkv.BucketOption{
-		s.memtableDirtyConfig(),
-		s.dynamicMemtableSizing(),
-		lsmkv.WithPread(s.index.Config.AvoidMMap),
-		lsmkv.WithAllocChecker(s.index.allocChecker),
-		lsmkv.WithMaxSegmentSize(s.index.Config.MaxSegmentSize),
-		s.segmentCleanupConfig(),
 	}
 
 	if inverted.HasFilterableIndex(prop) {
@@ -107,7 +110,7 @@ func (s *Shard) createPropertyValueIndex(ctx context.Context, prop *models.Prope
 		if schema.IsRefDataType(prop.DataType) {
 			if err := s.store.CreateOrLoadBucket(ctx,
 				helpers.BucketFromPropNameMetaCountLSM(prop.Name),
-				append(bucketOpts, lsmkv.WithStrategy(lsmkv.StrategyRoaringSet))...,
+				makeBucketOptions(lsmkv.StrategyRoaringSet)...,
 			); err != nil {
 				return err
 			}
@@ -115,34 +118,34 @@ func (s *Shard) createPropertyValueIndex(ctx context.Context, prop *models.Prope
 
 		if err := s.store.CreateOrLoadBucket(ctx,
 			helpers.BucketFromPropNameLSM(prop.Name),
-			append(bucketOpts, lsmkv.WithStrategy(lsmkv.StrategyRoaringSet))...,
+			makeBucketOptions(lsmkv.StrategyRoaringSet)...,
 		); err != nil {
 			return err
 		}
 	}
 
 	if inverted.HasSearchableIndex(prop) {
-		searchableBucketOpts := append(bucketOpts, lsmkv.WithStrategy(lsmkv.StrategyMapCollection))
-		if s.versioner.Version() < 2 {
-			searchableBucketOpts = append(searchableBucketOpts, lsmkv.WithLegacyMapSorting())
+		strategy := lsmkv.DefaultSearchableStrategy(s.usingBlockMaxWAND)
+		searchableBucketOpts := makeBucketOptions(strategy)
+
+		if s.class.InvertedIndexConfig != nil {
+			searchableBucketOpts = append(searchableBucketOpts, lsmkv.WithBM25Config(s.class.InvertedIndexConfig.Bm25))
 		}
 
-		if err := s.store.CreateOrLoadBucket(ctx,
-			helpers.BucketSearchableFromPropNameLSM(prop.Name),
-			searchableBucketOpts...,
-		); err != nil {
+		bucketName := helpers.BucketSearchableFromPropNameLSM(prop.Name)
+		if err := s.store.CreateOrLoadBucket(ctx, bucketName, searchableBucketOpts...); err != nil {
 			return err
+		}
+
+		if actualStrategy := s.store.Bucket(bucketName).Strategy(); actualStrategy == lsmkv.StrategyInverted {
+			s.markSearchableBlockmaxProperties(prop.Name)
 		}
 	}
 
 	if inverted.HasRangeableIndex(prop) {
 		if err := s.store.CreateOrLoadBucket(ctx,
 			helpers.BucketRangeableFromPropNameLSM(prop.Name),
-			append(bucketOpts,
-				lsmkv.WithStrategy(lsmkv.StrategyRoaringSetRange),
-				lsmkv.WithUseBloomFilter(false),
-				lsmkv.WithCalcCountNetAdditions(false),
-			)...,
+			makeBucketOptions(lsmkv.StrategyRoaringSetRange)...,
 		); err != nil {
 			return err
 		}
@@ -151,7 +154,9 @@ func (s *Shard) createPropertyValueIndex(ctx context.Context, prop *models.Prope
 	return nil
 }
 
-func (s *Shard) createPropertyLengthIndex(ctx context.Context, prop *models.Property) error {
+func (s *Shard) createPropertyLengthIndex(ctx context.Context, prop *models.Property,
+	makeBucketOptions lsmkv.MakeBucketOptions,
+) error {
 	if err := s.isReadOnly(); err != nil {
 		return err
 	}
@@ -166,26 +171,20 @@ func (s *Shard) createPropertyLengthIndex(ctx context.Context, prop *models.Prop
 
 	return s.store.CreateOrLoadBucket(ctx,
 		helpers.BucketFromPropNameLengthLSM(prop.Name),
-		lsmkv.WithStrategy(lsmkv.StrategyRoaringSet),
-		lsmkv.WithPread(s.index.Config.AvoidMMap),
-		lsmkv.WithAllocChecker(s.index.allocChecker),
-		lsmkv.WithMaxSegmentSize(s.index.Config.MaxSegmentSize),
-		s.segmentCleanupConfig(),
+		makeBucketOptions(lsmkv.StrategyRoaringSet)...,
 	)
 }
 
-func (s *Shard) createPropertyNullIndex(ctx context.Context, prop *models.Property) error {
+func (s *Shard) createPropertyNullIndex(ctx context.Context, prop *models.Property,
+	makeBucketOptions lsmkv.MakeBucketOptions,
+) error {
 	if err := s.isReadOnly(); err != nil {
 		return err
 	}
 
 	return s.store.CreateOrLoadBucket(ctx,
 		helpers.BucketFromPropNameNullLSM(prop.Name),
-		lsmkv.WithStrategy(lsmkv.StrategyRoaringSet),
-		lsmkv.WithPread(s.index.Config.AvoidMMap),
-		lsmkv.WithAllocChecker(s.index.allocChecker),
-		lsmkv.WithMaxSegmentSize(s.index.Config.MaxSegmentSize),
-		s.segmentCleanupConfig(),
+		makeBucketOptions(lsmkv.StrategyRoaringSet)...,
 	)
 }
 
@@ -196,15 +195,27 @@ func (s *Shard) addIDProperty(ctx context.Context) error {
 
 	err := s.store.CreateOrLoadBucket(ctx,
 		helpers.BucketFromPropNameLSM(filters.InternalPropID),
-		s.memtableDirtyConfig(),
-		lsmkv.WithStrategy(lsmkv.StrategySetCollection),
-		lsmkv.WithPread(s.index.Config.AvoidMMap),
-		lsmkv.WithAllocChecker(s.index.allocChecker),
-		lsmkv.WithMaxSegmentSize(s.index.Config.MaxSegmentSize),
-		s.segmentCleanupConfig(),
+		s.makeDefaultBucketOptions(lsmkv.StrategySetCollection)...,
 	)
 	if err != nil {
 		return fmt.Errorf("create id property: %w", err)
+	}
+	return nil
+}
+
+func (s *Shard) createDimensionsBucket(ctx context.Context, name string) error {
+	if err := s.isReadOnly(); err != nil {
+		return err
+	}
+
+	bucketPath := filepath.Join(s.pathLSM(), name)
+	strategy, err := lsmkv.DetermineUnloadedBucketStrategyAmong(bucketPath, lsmkv.DimensionsBucketPrioritizedStrategies)
+	if err != nil {
+		return fmt.Errorf("determine dimensions bucket strategy: %w", err)
+	}
+
+	if err = s.store.CreateOrLoadBucket(ctx, name, s.makeDefaultBucketOptions(strategy)...); err != nil {
+		return fmt.Errorf("create dimensions bucket: %w", err)
 	}
 	return nil
 }
@@ -216,14 +227,7 @@ func (s *Shard) addDimensionsProperty(ctx context.Context) error {
 
 	// Note: this data would fit the "Set" type better, but since the "Map" type
 	// is currently optimized better, it is more efficient to use a Map here.
-	err := s.store.CreateOrLoadBucket(ctx,
-		helpers.DimensionsBucketLSM,
-		lsmkv.WithStrategy(lsmkv.StrategyMapCollection),
-		lsmkv.WithPread(s.index.Config.AvoidMMap),
-		lsmkv.WithAllocChecker(s.index.allocChecker),
-		lsmkv.WithMaxSegmentSize(s.index.Config.MaxSegmentSize),
-		s.segmentCleanupConfig(),
-	)
+	err := s.createDimensionsBucket(ctx, helpers.DimensionsBucketLSM)
 	if err != nil {
 		return fmt.Errorf("create dimensions tracking property: %w", err)
 	}
@@ -250,23 +254,26 @@ func (s *Shard) addTimestampProperties(ctx context.Context) error {
 func (s *Shard) addCreationTimeUnixProperty(ctx context.Context) error {
 	return s.store.CreateOrLoadBucket(ctx,
 		helpers.BucketFromPropNameLSM(filters.InternalPropCreationTimeUnix),
-		s.memtableDirtyConfig(),
-		lsmkv.WithStrategy(lsmkv.StrategyRoaringSet),
-		lsmkv.WithPread(s.index.Config.AvoidMMap),
-		lsmkv.WithAllocChecker(s.index.allocChecker),
-		lsmkv.WithMaxSegmentSize(s.index.Config.MaxSegmentSize),
-		s.segmentCleanupConfig(),
+		s.makeDefaultBucketOptions(lsmkv.StrategyRoaringSet)...,
 	)
 }
 
 func (s *Shard) addLastUpdateTimeUnixProperty(ctx context.Context) error {
 	return s.store.CreateOrLoadBucket(ctx,
 		helpers.BucketFromPropNameLSM(filters.InternalPropLastUpdateTimeUnix),
-		s.memtableDirtyConfig(),
-		lsmkv.WithStrategy(lsmkv.StrategyRoaringSet),
-		lsmkv.WithPread(s.index.Config.AvoidMMap),
-		lsmkv.WithAllocChecker(s.index.allocChecker),
-		lsmkv.WithMaxSegmentSize(s.index.Config.MaxSegmentSize),
-		s.segmentCleanupConfig(),
+		s.makeDefaultBucketOptions(lsmkv.StrategyRoaringSet)...,
 	)
+}
+
+func (s *Shard) markSearchableBlockmaxProperties(propNames ...string) {
+	s.searchableBlockmaxPropNamesLock.Lock()
+	s.searchableBlockmaxPropNames = append(s.searchableBlockmaxPropNames, propNames...)
+	s.searchableBlockmaxPropNamesLock.Unlock()
+}
+
+func (s *Shard) getSearchableBlockmaxProperties() []string {
+	// since slice is only appended, it should be safe to return it that way
+	s.searchableBlockmaxPropNamesLock.Lock()
+	defer s.searchableBlockmaxPropNamesLock.Unlock()
+	return s.searchableBlockmaxPropNames
 }

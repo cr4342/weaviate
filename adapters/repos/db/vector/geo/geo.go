@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,6 +14,7 @@ package geo
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
@@ -24,7 +25,10 @@ import (
 	"github.com/weaviate/weaviate/entities/filters"
 	"github.com/weaviate/weaviate/entities/models"
 	hnswent "github.com/weaviate/weaviate/entities/vectorindex/hnsw"
+	"github.com/weaviate/weaviate/usecases/memwatch"
 )
+
+const DefaultHNSWEF = 800
 
 // Index wraps another index to provide geo searches. This allows us to reuse
 // the hnsw vector index, without making geo searches dependent on
@@ -44,8 +48,8 @@ type vectorIndex interface {
 		allowList helpers.AllowList) ([]uint64, error)
 	Delete(id ...uint64) error
 	Dump(...string)
-	Drop(ctx context.Context) error
-	PostStartup()
+	Drop(ctx context.Context, keepFiles bool) error
+	PostStartup(ctx context.Context)
 }
 
 // Config is passed to the GeoIndex when its created
@@ -55,6 +59,22 @@ type Config struct {
 	DisablePersistence bool
 	RootPath           string
 	Logger             logrus.FieldLogger
+
+	HNSWEF int
+
+	SnapshotDisabled                         bool
+	SnapshotOnStartup                        bool
+	SnapshotCreateInterval                   time.Duration
+	SnapshotMinDeltaCommitlogsNumer          int
+	SnapshotMinDeltaCommitlogsSizePercentage int
+	AllocChecker                             memwatch.AllocChecker
+}
+
+func (c Config) hnswEF() int {
+	if c.HNSWEF > 0 {
+		return c.HNSWEF
+	}
+	return DefaultHNSWEF
 }
 
 func NewIndex(config Config,
@@ -66,6 +86,9 @@ func NewIndex(config Config,
 		RootPath:              config.RootPath,
 		MakeCommitLoggerThunk: makeCommitLoggerFromConfig(config, commitLogMaintenanceCallbacks),
 		DistanceProvider:      distancer.NewGeoProvider(),
+		DisableSnapshots:      config.SnapshotDisabled,
+		SnapshotOnStartup:     config.SnapshotOnStartup,
+		AllocChecker:          config.AllocChecker,
 	}, hnswent.UserConfig{
 		MaxConnections:         64,
 		EFConstruction:         128,
@@ -83,8 +106,8 @@ func NewIndex(config Config,
 	return i, nil
 }
 
-func (i *Index) Drop(ctx context.Context) error {
-	if err := i.vectorIndex.Drop(ctx); err != nil {
+func (i *Index) Drop(ctx context.Context, keepFiles bool) error {
+	if err := i.vectorIndex.Drop(ctx, keepFiles); err != nil {
 		return err
 	}
 
@@ -92,8 +115,8 @@ func (i *Index) Drop(ctx context.Context) error {
 	return nil
 }
 
-func (i *Index) PostStartup() {
-	i.vectorIndex.PostStartup()
+func (i *Index) PostStartup(ctx context.Context) {
+	i.vectorIndex.PostStartup(ctx)
 }
 
 func makeCommitLoggerFromConfig(config Config, maintenanceCallbacks cyclemanager.CycleCallbackGroup,
@@ -101,7 +124,12 @@ func makeCommitLoggerFromConfig(config Config, maintenanceCallbacks cyclemanager
 	makeCL := hnsw.MakeNoopCommitLogger
 	if !config.DisablePersistence {
 		makeCL = func() (hnsw.CommitLogger, error) {
-			return hnsw.NewCommitLogger(config.RootPath, config.ID, config.Logger, maintenanceCallbacks)
+			return hnsw.NewCommitLogger(config.RootPath, config.ID, config.Logger, maintenanceCallbacks,
+				hnsw.WithSnapshotDisabled(config.SnapshotDisabled),
+				hnsw.WithSnapshotCreateInterval(config.SnapshotCreateInterval),
+				hnsw.WithSnapshotMinDeltaCommitlogsNumer(config.SnapshotMinDeltaCommitlogsNumer),
+				hnsw.WithSnapshotMinDeltaCommitlogsSizePercentage(config.SnapshotMinDeltaCommitlogsSizePercentage),
+			)
 		}
 	}
 	return makeCL
@@ -132,7 +160,7 @@ func (i *Index) WithinRange(ctx context.Context,
 		return nil, errors.Wrap(err, "invalid arguments")
 	}
 
-	return i.vectorIndex.KnnSearchByVectorMaxDist(ctx, query, geoRange.Distance, 800, nil)
+	return i.vectorIndex.KnnSearchByVectorMaxDist(ctx, query, geoRange.Distance, i.config.hnswEF(), nil)
 }
 
 func (i *Index) Delete(id uint64) error {

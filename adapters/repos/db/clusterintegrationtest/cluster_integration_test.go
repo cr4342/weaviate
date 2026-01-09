@@ -4,22 +4,19 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
 
 //go:build integrationTest
-// +build integrationTest
 
 package clusterintegrationtest
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"math/rand"
-	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -28,9 +25,9 @@ import (
 	"github.com/go-openapi/strfmt"
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus/hooks/test"
-
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
 	"github.com/weaviate/weaviate/adapters/repos/db"
 	"github.com/weaviate/weaviate/entities/additional"
 	"github.com/weaviate/weaviate/entities/aggregation"
@@ -40,6 +37,7 @@ import (
 	"github.com/weaviate/weaviate/entities/schema"
 	"github.com/weaviate/weaviate/entities/search"
 	"github.com/weaviate/weaviate/entities/searchparams"
+	"github.com/weaviate/weaviate/usecases/config"
 	"github.com/weaviate/weaviate/usecases/modules"
 	"github.com/weaviate/weaviate/usecases/objects"
 )
@@ -73,26 +71,24 @@ func testDistributed(t *testing.T, dirName string, rnd *rand.Rand, batch bool) {
 
 	t.Run("setup", func(t *testing.T) {
 		overallShardState := multiShardState(numberOfNodes)
-		shardStateSerialized, err := json.Marshal(overallShardState)
-		require.Nil(t, err)
-
 		for i := 0; i < numberOfNodes; i++ {
 			node := &node{
 				name: fmt.Sprintf("node-%d", i),
 			}
 
-			node.init(dirName, shardStateSerialized, &nodes)
 			nodes = append(nodes, node)
+		}
+
+		for _, node := range nodes {
+			node.init(t, dirName, &nodes, overallShardState, false)
 		}
 	})
 
 	t.Run("apply schema", func(t *testing.T) {
 		for i := range nodes {
-			err := nodes[i].migrator.AddClass(context.Background(), class(),
-				nodes[i].schemaManager.shardState)
+			err := nodes[i].migrator.AddClass(context.Background(), class())
 			require.Nil(t, err)
-			err = nodes[i].migrator.AddClass(context.Background(), secondClassWithRef(),
-				nodes[i].schemaManager.shardState)
+			err = nodes[i].migrator.AddClass(context.Background(), secondClassWithRef())
 			require.Nil(t, err)
 			nodes[i].schemaManager.schema.Objects.Classes = append(nodes[i].schemaManager.schema.Objects.Classes,
 				class(), secondClassWithRef())
@@ -143,7 +139,7 @@ func testDistributed(t *testing.T, dirName string, rnd *rand.Rand, batch bool) {
 			for _, obj := range data {
 				node := nodes[rnd.Intn(len(nodes))]
 
-				err := node.repo.PutObject(context.Background(), obj, obj.Vector, nil, nil, 0)
+				err := node.repo.PutObject(context.Background(), obj, obj.Vector, nil, nil, nil, 0)
 				require.Nil(t, err)
 			}
 		})
@@ -151,7 +147,7 @@ func testDistributed(t *testing.T, dirName string, rnd *rand.Rand, batch bool) {
 			for _, obj := range refData {
 				node := nodes[rnd.Intn(len(nodes))]
 
-				err := node.repo.PutObject(context.Background(), obj, obj.Vector, nil, nil, 0)
+				err := node.repo.PutObject(context.Background(), obj, obj.Vector, nil, nil, nil, 0)
 				require.Nil(t, err)
 
 			}
@@ -211,7 +207,7 @@ func testDistributed(t *testing.T, dirName string, rnd *rand.Rand, batch bool) {
 					Limit: 25,
 				},
 				ClassName: distributedClass,
-			}, []string{""}, [][]float32{query})
+			}, []string{""}, []models.Vector{query})
 			assert.Nil(t, err)
 			for i, obj := range res {
 				assert.Equal(t, groundTruth[i].ID, obj.ID, fmt.Sprintf("at pos %d", i))
@@ -365,7 +361,7 @@ func testDistributed(t *testing.T, dirName string, rnd *rand.Rand, batch bool) {
 
 		logger, _ := test.NewNullLogger()
 		node := nodes[rnd.Intn(len(nodes))]
-		res, err := node.repo.Aggregate(context.Background(), params, modules.NewProvider(logger))
+		res, err := node.repo.Aggregate(context.Background(), params, modules.NewProvider(logger, config.Config{}))
 		require.Nil(t, err)
 
 		expectedResult := &aggregation.Result{
@@ -691,34 +687,33 @@ func TestDistributedVectorDistance(t *testing.T) {
 	rnd := getRandomSeed()
 	ctx := context.Background()
 	cases := []struct {
-		asyncIndexing bool
+		asyncIndexingEnabled bool
 	}{
-		{asyncIndexing: true},
-		{asyncIndexing: false},
+		{asyncIndexingEnabled: true},
+		{asyncIndexingEnabled: false},
 	}
 	for _, tt := range cases {
-		t.Run("async indexing:"+strconv.FormatBool(tt.asyncIndexing), func(t *testing.T) {
-			os.Setenv("ASYNC_INDEXING", strconv.FormatBool(tt.asyncIndexing))
+		t.Run("async indexing:"+strconv.FormatBool(tt.asyncIndexingEnabled), func(t *testing.T) {
+			t.Setenv("ASYNC_INDEXING", strconv.FormatBool(tt.asyncIndexingEnabled))
 
-			collection := multiVectorClass(tt.asyncIndexing)
+			collection := multiVectorClass(tt.asyncIndexingEnabled)
 
 			overallShardState := multiShardState(numberOfNodes)
-			shardStateSerialized, err := json.Marshal(overallShardState)
-			require.Nil(t, err)
-
 			var nodes []*node
 			for i := 0; i < numberOfNodes; i++ {
 				node := &node{
 					name: fmt.Sprintf("node-%d", i),
 				}
 
-				node.init(dirName, shardStateSerialized, &nodes)
 				nodes = append(nodes, node)
 			}
 
+			for _, node := range nodes {
+				node.init(t, dirName, &nodes, overallShardState, tt.asyncIndexingEnabled)
+			}
+
 			for i := range nodes {
-				require.Nil(t, nodes[i].migrator.AddClass(context.Background(), collection,
-					nodes[i].schemaManager.shardState))
+				require.Nil(t, nodes[i].migrator.AddClass(context.Background(), collection))
 				nodes[i].schemaManager.schema.Objects.Classes = append(nodes[i].schemaManager.schema.Objects.Classes,
 					collection)
 			}
@@ -738,10 +733,12 @@ func TestDistributedVectorDistance(t *testing.T) {
 					Class:   collection.Class,
 					Vectors: map[string]models.Vector{"custom1": vectors[0], "custom2": vectors[1], "custom3": vectors[2]},
 				}
-				require.Nil(t, nodes[rnd.Intn(len(nodes))].repo.PutObject(context.Background(), obj, nil, obj.Vectors, nil, 0))
+				objVectors, _, err := dto.GetVectors(obj.Vectors)
+				require.NoError(t, err)
+				require.Nil(t, nodes[rnd.Intn(len(nodes))].repo.PutObject(context.Background(), obj, nil, objVectors, nil, nil, 0))
 
 				assert.EventuallyWithT(t, func(collect *assert.CollectT) {
-					res, err := nodes[rnd.Intn(len(nodes))].repo.VectorSearch(ctx, createParams(collection.Class, nil), []string{"custom1", "custom2", "custom3"}, [][]float32{vectors[1], vectors[2], vectors[3]})
+					res, err := nodes[rnd.Intn(len(nodes))].repo.VectorSearch(ctx, createParams(collection.Class, nil), []string{"custom1", "custom2", "custom3"}, []models.Vector{vectors[1], vectors[2], vectors[3]})
 					if !assert.Nil(collect, err) {
 						return
 					}
@@ -765,10 +762,12 @@ func TestDistributedVectorDistance(t *testing.T) {
 					Class:   collection.Class,
 					Vectors: map[string]models.Vector{"custom1": vectors[0], "custom2": vectors[1], "custom3": vectors[2]},
 				}
-				require.Nil(t, nodes[rnd.Intn(len(nodes))].repo.PutObject(context.Background(), obj, nil, obj.Vectors, nil, 0))
+				objVectors, _, err := dto.GetVectors(obj.Vectors)
+				require.NoError(t, err)
+				require.Nil(t, nodes[rnd.Intn(len(nodes))].repo.PutObject(context.Background(), obj, nil, objVectors, nil, nil, 0))
 
 				assert.EventuallyWithT(t, func(collect *assert.CollectT) {
-					res, err := nodes[rnd.Intn(len(nodes))].repo.VectorSearch(ctx, createParams(collection.Class, nil), []string{"custom1", "custom2"}, [][]float32{vectors[1], vectors[2]})
+					res, err := nodes[rnd.Intn(len(nodes))].repo.VectorSearch(ctx, createParams(collection.Class, nil), []string{"custom1", "custom2"}, []models.Vector{vectors[1], vectors[2]})
 					if !assert.Nil(collect, err) {
 						return
 					}
@@ -790,10 +789,12 @@ func TestDistributedVectorDistance(t *testing.T) {
 					Class:   collection.Class,
 					Vectors: map[string]models.Vector{"custom1": vectors[0], "custom2": vectors[1]},
 				}
-				require.Nil(t, nodes[rnd.Intn(len(nodes))].repo.PutObject(context.Background(), obj, nil, obj.Vectors, nil, 0))
+				objVectors, _, err := dto.GetVectors(obj.Vectors)
+				require.NoError(t, err)
+				require.Nil(t, nodes[rnd.Intn(len(nodes))].repo.PutObject(context.Background(), obj, nil, objVectors, nil, nil, 0))
 
 				assert.EventuallyWithT(t, func(collect *assert.CollectT) {
-					res, err := nodes[rnd.Intn(len(nodes))].repo.VectorSearch(ctx, createParams(collection.Class, []float32{1, 1}), []string{"custom1", "custom3"}, [][]float32{vectors[1], vectors[2]})
+					res, err := nodes[rnd.Intn(len(nodes))].repo.VectorSearch(ctx, createParams(collection.Class, []float32{1, 1}), []string{"custom1", "custom3"}, []models.Vector{vectors[1], vectors[2]})
 					if !assert.Nil(collect, err) {
 						return
 					}
@@ -814,11 +815,13 @@ func TestDistributedVectorDistance(t *testing.T) {
 						Vectors: map[string]models.Vector{"custom1": vectors[i%len(vectors)], "custom2": vectors[(i+1)%len(vectors)], "custom3": vectors[(i+2)%len(vectors)]},
 					}
 					ids[i] = obj.ID
-					require.Nil(t, nodes[rnd.Intn(len(nodes))].repo.PutObject(context.Background(), obj, nil, obj.Vectors, nil, 0))
+					vectors, _, err := dto.GetVectors(obj.Vectors)
+					require.NoError(t, err)
+					require.Nil(t, nodes[rnd.Intn(len(nodes))].repo.PutObject(context.Background(), obj, nil, vectors, nil, nil, 0))
 				}
 
 				assert.EventuallyWithT(t, func(collect *assert.CollectT) {
-					res, err := nodes[rnd.Intn(len(nodes))].repo.VectorSearch(ctx, createParams(collection.Class, []float32{1, 1}), []string{"custom1", "custom3"}, [][]float32{vectors[1], vectors[2]})
+					res, err := nodes[rnd.Intn(len(nodes))].repo.VectorSearch(ctx, createParams(collection.Class, []float32{1, 1}), []string{"custom1", "custom3"}, []models.Vector{vectors[1], vectors[2]})
 					assert.Nil(collect, err)
 					assert.Greater(collect, len(res), 0)
 				}, 20*time.Second, 1*time.Second)

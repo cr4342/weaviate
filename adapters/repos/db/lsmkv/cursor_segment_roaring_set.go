@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -16,20 +16,21 @@ import (
 	"github.com/weaviate/weaviate/adapters/repos/db/roaringset"
 )
 
-func (s *segment) newRoaringSetCursor() *roaringset.SegmentCursor {
+func (s *segment) newRoaringSetCursor() roaringset.SegmentCursor {
 	return roaringset.NewSegmentCursor(s.contents[s.dataStartPos:s.dataEndPos],
 		&roaringSetSeeker{s.index})
 }
 
 func (sg *SegmentGroup) newRoaringSetCursors() ([]roaringset.InnerCursor, func()) {
-	sg.maintenanceLock.RLock()
-	out := make([]roaringset.InnerCursor, len(sg.segments))
+	segments, release := sg.getConsistentViewOfSegments()
 
-	for i, segment := range sg.segments {
+	out := make([]roaringset.InnerCursor, len(segments))
+
+	for i, segment := range segments {
 		out[i] = segment.newRoaringSetCursor()
 	}
 
-	return out, sg.maintenanceLock.RUnlock
+	return out, release
 }
 
 // diskIndex returns node's Start and End offsets

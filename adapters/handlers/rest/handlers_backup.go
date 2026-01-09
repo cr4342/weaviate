@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -12,13 +12,17 @@
 package rest
 
 import (
+	"errors"
+
 	"github.com/go-openapi/runtime/middleware"
+	"github.com/go-openapi/strfmt"
 	"github.com/sirupsen/logrus"
+
 	"github.com/weaviate/weaviate/adapters/handlers/rest/operations"
 	"github.com/weaviate/weaviate/adapters/handlers/rest/operations/backups"
 	"github.com/weaviate/weaviate/entities/backup"
 	"github.com/weaviate/weaviate/entities/models"
-	"github.com/weaviate/weaviate/usecases/auth/authorization/errors"
+	authzerrors "github.com/weaviate/weaviate/usecases/auth/authorization/errors"
 	ubak "github.com/weaviate/weaviate/usecases/backup"
 	"github.com/weaviate/weaviate/usecases/monitoring"
 )
@@ -26,6 +30,7 @@ import (
 type backupHandlers struct {
 	manager             *ubak.Scheduler
 	metricRequestsTotal restApiRequestsTotal
+	logger              logrus.FieldLogger
 }
 
 // compressionFromBCfg transforms model backup config to a backup compression config
@@ -35,25 +40,19 @@ func compressionFromBCfg(cfg *models.BackupConfig) ubak.Compression {
 			cfg.CPUPercentage = ubak.DefaultCPUPercentage
 		}
 
-		if cfg.ChunkSize == 0 {
-			cfg.ChunkSize = ubak.DefaultChunkSize
-		}
-
 		if cfg.CompressionLevel == "" {
 			cfg.CompressionLevel = models.BackupConfigCompressionLevelDefaultCompression
 		}
 
 		return ubak.Compression{
 			CPUPercentage: int(cfg.CPUPercentage),
-			ChunkSize:     int(cfg.ChunkSize),
 			Level:         parseCompressionLevel(cfg.CompressionLevel),
 		}
 	}
 
 	return ubak.Compression{
-		Level:         ubak.DefaultCompression,
+		Level:         ubak.GzipDefaultCompression,
 		CPUPercentage: ubak.DefaultCPUPercentage,
-		ChunkSize:     ubak.DefaultChunkSize,
 	}
 }
 
@@ -65,26 +64,32 @@ func compressionFromRCfg(cfg *models.RestoreConfig) ubak.Compression {
 
 		return ubak.Compression{
 			CPUPercentage: int(cfg.CPUPercentage),
-			Level:         ubak.DefaultCompression,
-			ChunkSize:     ubak.DefaultChunkSize,
+			Level:         ubak.GzipDefaultCompression,
 		}
 	}
 
 	return ubak.Compression{
-		Level:         ubak.DefaultCompression,
+		Level:         ubak.GzipDefaultCompression,
 		CPUPercentage: ubak.DefaultCPUPercentage,
-		ChunkSize:     ubak.DefaultChunkSize,
 	}
 }
 
 func parseCompressionLevel(l string) ubak.CompressionLevel {
-	switch {
-	case l == models.BackupConfigCompressionLevelBestSpeed:
-		return ubak.BestSpeed
-	case l == models.BackupConfigCompressionLevelBestCompression:
-		return ubak.BestCompression
+	switch l {
+	case models.BackupConfigCompressionLevelBestSpeed:
+		return ubak.GzipBestSpeed
+	case models.BackupConfigCompressionLevelBestCompression:
+		return ubak.GzipBestCompression
+	case models.BackupConfigCompressionLevelZstdBestSpeed:
+		return ubak.ZstdBestSpeed
+	case models.BackupConfigCompressionLevelZstdDefaultCompression:
+		return ubak.ZstdDefaultCompression
+	case models.BackupConfigCompressionLevelZstdBestCompression:
+		return ubak.ZstdBestCompression
+	case models.BackupConfigCompressionLevelNoCompression:
+		return ubak.NoCompression
 	default:
-		return ubak.DefaultCompression
+		return ubak.GzipDefaultCompression
 	}
 }
 
@@ -108,11 +113,11 @@ func (s *backupHandlers) createBackup(params backups.BackupsCreateParams,
 	})
 	if err != nil {
 		s.metricRequestsTotal.logError("", err)
-		switch err.(type) {
-		case errors.Forbidden:
+		switch {
+		case errors.As(err, &authzerrors.Forbidden{}):
 			return backups.NewBackupsCreateForbidden().
 				WithPayload(errPayloadFromSingleErr(err))
-		case backup.ErrUnprocessable:
+		case errors.As(err, &backup.ErrUnprocessable{}):
 			return backups.NewBackupsCreateUnprocessableEntity().
 				WithPayload(errPayloadFromSingleErr(err))
 		default:
@@ -139,14 +144,14 @@ func (s *backupHandlers) createBackupStatus(params backups.BackupsCreateStatusPa
 	status, err := s.manager.BackupStatus(params.HTTPRequest.Context(), principal, params.Backend, params.ID, overrideBucket, overridePath)
 	if err != nil {
 		s.metricRequestsTotal.logError("", err)
-		switch err.(type) {
-		case errors.Forbidden:
+		switch {
+		case errors.As(err, &authzerrors.Forbidden{}):
 			return backups.NewBackupsCreateStatusForbidden().
 				WithPayload(errPayloadFromSingleErr(err))
-		case backup.ErrUnprocessable:
+		case errors.As(err, &backup.ErrUnprocessable{}):
 			return backups.NewBackupsCreateStatusUnprocessableEntity().
 				WithPayload(errPayloadFromSingleErr(err))
-		case backup.ErrNotFound:
+		case errors.As(err, &backup.ErrNotFound{}):
 			return backups.NewBackupsCreateStatusNotFound().
 				WithPayload(errPayloadFromSingleErr(err))
 		default:
@@ -157,11 +162,13 @@ func (s *backupHandlers) createBackupStatus(params backups.BackupsCreateStatusPa
 
 	strStatus := string(status.Status)
 	payload := models.BackupCreateStatusResponse{
-		Status:  &strStatus,
-		ID:      params.ID,
-		Path:    status.Path,
-		Backend: params.Backend,
-		Error:   status.Err,
+		Status:      &strStatus,
+		ID:          params.ID,
+		Path:        status.Path,
+		Backend:     params.Backend,
+		Error:       status.Err,
+		StartedAt:   strfmt.DateTime(status.StartedAt.UTC()),
+		CompletedAt: strfmt.DateTime(status.CompletedAt.UTC()),
 	}
 	s.metricRequestsTotal.logOk("")
 	return backups.NewBackupsCreateStatusOK().WithPayload(&payload)
@@ -172,30 +179,44 @@ func (s *backupHandlers) restoreBackup(params backups.BackupsRestoreParams,
 ) middleware.Responder {
 	bucket := ""
 	path := ""
+	roleOption := models.RestoreConfigRolesOptionsNoRestore
+	userOption := models.RestoreConfigUsersOptionsNoRestore
 	if params.Body.Config != nil {
 		bucket = params.Body.Config.Bucket
 		path = params.Body.Config.Path
+		if params.Body.Config.RolesOptions != nil {
+			roleOption = *params.Body.Config.RolesOptions
+		}
+		if params.Body.Config.UsersOptions != nil {
+			userOption = *params.Body.Config.UsersOptions
+		}
 	}
 	meta, err := s.manager.Restore(params.HTTPRequest.Context(), principal, &ubak.BackupRequest{
-		ID:          params.ID,
-		Backend:     params.Backend,
-		Include:     params.Body.Include,
-		Exclude:     params.Body.Exclude,
-		NodeMapping: params.Body.NodeMapping,
-		Compression: compressionFromRCfg(params.Body.Config),
-		Bucket:      bucket,
-		Path:        path,
-	})
+		ID:                params.ID,
+		Backend:           params.Backend,
+		Include:           params.Body.Include,
+		Exclude:           params.Body.Exclude,
+		NodeMapping:       params.Body.NodeMapping,
+		Compression:       compressionFromRCfg(params.Body.Config),
+		Bucket:            bucket,
+		Path:              path,
+		RbacRestoreOption: roleOption,
+		UserRestoreOption: userOption,
+	}, params.Body.OverwriteAlias)
 	if err != nil {
 		s.metricRequestsTotal.logError("", err)
-		switch err.(type) {
-		case errors.Forbidden:
+		s.logger.WithError(err).WithField("id", params.ID).
+			WithField("backend", params.Backend).
+			WithField("bucket", bucket).WithField("path", path).
+			Warn("failed to restore backup")
+		switch {
+		case errors.As(err, &authzerrors.Forbidden{}):
 			return backups.NewBackupsRestoreForbidden().
 				WithPayload(errPayloadFromSingleErr(err))
-		case backup.ErrNotFound:
+		case errors.As(err, &backup.ErrNotFound{}):
 			return backups.NewBackupsRestoreNotFound().
 				WithPayload(errPayloadFromSingleErr(err))
-		case backup.ErrUnprocessable:
+		case errors.As(err, &backup.ErrUnprocessable{}):
 			return backups.NewBackupsRestoreUnprocessableEntity().
 				WithPayload(errPayloadFromSingleErr(err))
 		default:
@@ -223,14 +244,14 @@ func (s *backupHandlers) restoreBackupStatus(params backups.BackupsRestoreStatus
 		params.HTTPRequest.Context(), principal, params.Backend, params.ID, overrideBucket, overridePath)
 	if err != nil {
 		s.metricRequestsTotal.logError("", err)
-		switch err.(type) {
-		case errors.Forbidden:
+		switch {
+		case errors.As(err, &authzerrors.Forbidden{}):
 			return backups.NewBackupsRestoreForbidden().
 				WithPayload(errPayloadFromSingleErr(err))
-		case backup.ErrNotFound:
+		case errors.As(err, &backup.ErrNotFound{}):
 			return backups.NewBackupsRestoreNotFound().
 				WithPayload(errPayloadFromSingleErr(err))
-		case backup.ErrUnprocessable:
+		case errors.As(err, &backup.ErrUnprocessable{}):
 			return backups.NewBackupsRestoreUnprocessableEntity().
 				WithPayload(errPayloadFromSingleErr(err))
 		default:
@@ -264,11 +285,11 @@ func (s *backupHandlers) cancel(params backups.BackupsCancelParams,
 	err := s.manager.Cancel(params.HTTPRequest.Context(), principal, params.Backend, params.ID, overrideBucket, overridePath)
 	if err != nil {
 		s.metricRequestsTotal.logError("", err)
-		switch err.(type) {
-		case errors.Forbidden:
+		switch {
+		case errors.As(err, &authzerrors.Forbidden{}):
 			return backups.NewBackupsCancelForbidden().
 				WithPayload(errPayloadFromSingleErr(err))
-		case backup.ErrUnprocessable:
+		case errors.As(err, &backup.ErrUnprocessable{}):
 			return backups.NewBackupsCancelUnprocessableEntity().
 				WithPayload(errPayloadFromSingleErr(err))
 		default:
@@ -285,15 +306,16 @@ func (s *backupHandlers) list(params backups.BackupsListParams,
 	principal *models.Principal,
 ) middleware.Responder {
 	payload, err := s.manager.List(
-		params.HTTPRequest.Context(), principal, params.Backend)
+		params.HTTPRequest.Context(), principal, params.Backend, params.Order,
+	)
 	if err != nil {
 		s.metricRequestsTotal.logError("", err)
-		switch err.(type) {
-		case errors.Forbidden:
+		switch {
+		case errors.As(err, &authzerrors.Forbidden{}):
 			return backups.NewBackupsRestoreForbidden().
 				WithPayload(errPayloadFromSingleErr(err))
 
-		case backup.ErrUnprocessable:
+		case errors.As(err, &backup.ErrUnprocessable{}):
 			return backups.NewBackupsRestoreUnprocessableEntity().
 				WithPayload(errPayloadFromSingleErr(err))
 		default:
@@ -309,7 +331,7 @@ func (s *backupHandlers) list(params backups.BackupsListParams,
 func setupBackupHandlers(api *operations.WeaviateAPI,
 	scheduler *ubak.Scheduler, metrics *monitoring.PrometheusMetrics, logger logrus.FieldLogger,
 ) {
-	h := &backupHandlers{scheduler, newBackupRequestsTotal(metrics, logger)}
+	h := &backupHandlers{scheduler, newBackupRequestsTotal(metrics, logger), logger}
 	api.BackupsBackupsCreateHandler = backups.
 		BackupsCreateHandlerFunc(h.createBackup)
 	api.BackupsBackupsCreateStatusHandler = backups.
@@ -333,10 +355,10 @@ func newBackupRequestsTotal(metrics *monitoring.PrometheusMetrics, logger logrus
 }
 
 func (e *backupRequestsTotal) logError(className string, err error) {
-	switch err.(type) {
-	case errors.Forbidden:
+	switch {
+	case errors.As(err, &authzerrors.Forbidden{}):
 		e.logUserError(className)
-	case backup.ErrUnprocessable, backup.ErrNotFound:
+	case errors.As(err, &backup.ErrUnprocessable{}) || errors.As(err, &backup.ErrNotFound{}):
 		e.logUserError(className)
 	default:
 		e.logServerError(className, err)

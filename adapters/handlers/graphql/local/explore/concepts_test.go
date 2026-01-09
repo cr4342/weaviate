@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -16,6 +16,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/search"
 	"github.com/weaviate/weaviate/entities/searchparams"
 	helper "github.com/weaviate/weaviate/test/helper"
@@ -406,7 +407,7 @@ func Test_ResolveExplore(t *testing.T) {
 			}`,
 			expectedParamsToTraverser: traverser.ExploreParams{
 				NearVector: &searchparams.NearVector{
-					Vectors: [][]float32{{0, 1, 0.8}},
+					Vectors: []models.Vector{[]float32{0, 1, 0.8}},
 				},
 				WithCertaintyProp: true,
 			},
@@ -441,7 +442,7 @@ func Test_ResolveExplore(t *testing.T) {
 			}`,
 			expectedParamsToTraverser: traverser.ExploreParams{
 				NearVector: &searchparams.NearVector{
-					Vectors: [][]float32{{0, 1, 0.8}},
+					Vectors: []models.Vector{[]float32{0, 1, 0.8}},
 				},
 				Limit:             17,
 				WithCertaintyProp: true,

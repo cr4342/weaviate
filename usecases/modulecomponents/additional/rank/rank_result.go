@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -59,7 +59,7 @@ func (p *ReRankerProvider) getScore(ctx context.Context, cfg moduletools.ClassCo
 	// rank results
 	result, err := p.client.Rank(ctx, query, documents, cfg)
 	if err != nil {
-		return nil, fmt.Errorf("error ranking with cohere: %w", err)
+		return nil, fmt.Errorf("client rank: %w", err)
 	}
 
 	// add scores to results

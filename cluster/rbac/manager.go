@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -16,23 +16,34 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/weaviate/weaviate/usecases/auth/authorization/rbac"
+
 	"github.com/sirupsen/logrus"
+
+	"github.com/weaviate/weaviate/cluster/fsm"
 	cmd "github.com/weaviate/weaviate/cluster/proto/api"
 	"github.com/weaviate/weaviate/usecases/auth/authorization"
+	"github.com/weaviate/weaviate/usecases/config"
 )
 
 var ErrBadRequest = errors.New("bad request")
 
 type Manager struct {
-	authZ  authorization.Controller
-	logger logrus.FieldLogger
+	authZ       *rbac.Manager
+	authNconfig config.Authentication
+	snapshotter fsm.Snapshotter
+	logger      logrus.FieldLogger
 }
 
-func NewManager(authZ authorization.Controller, logger logrus.FieldLogger) *Manager {
-	return &Manager{authZ: authZ, logger: logger}
+func NewManager(authZ *rbac.Manager, authNconfig config.Authentication, snapshotter fsm.Snapshotter, logger logrus.FieldLogger) *Manager {
+	return &Manager{authZ: authZ, authNconfig: authNconfig, snapshotter: snapshotter, logger: logger}
 }
 
 func (m *Manager) GetRoles(req *cmd.QueryRequest) ([]byte, error) {
+	if m.authZ == nil {
+		return json.Marshal(cmd.QueryGetRolesResponse{})
+	}
+
 	subCommand := cmd.QueryGetRolesRequest{}
 	if err := json.Unmarshal(req.SubCommand, &subCommand); err != nil {
 		return []byte{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
@@ -51,18 +62,45 @@ func (m *Manager) GetRoles(req *cmd.QueryRequest) ([]byte, error) {
 	return payload, nil
 }
 
-func (m *Manager) GetRolesForUser(req *cmd.QueryRequest) ([]byte, error) {
-	subCommand := cmd.QueryGetRolesForUserRequest{}
+func (m *Manager) GetUsersOrGroupsWithRoles(req *cmd.QueryRequest) ([]byte, error) {
+	if m.authZ == nil {
+		payload, _ := json.Marshal(cmd.QueryGetAllUsersOrGroupsWithRolesResponse{})
+		return payload, nil
+	}
+	subCommand := cmd.QueryGetAllUsersOrGroupsWithRolesRequest{}
 	if err := json.Unmarshal(req.SubCommand, &subCommand); err != nil {
 		return []byte{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
 	}
 
-	roles, err := m.authZ.GetRolesForUser(subCommand.User)
+	usersOrGroups, err := m.authZ.GetUsersOrGroupsWithRoles(subCommand.IsGroup, subCommand.AuthType)
 	if err != nil {
 		return []byte{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
 	}
 
-	response := cmd.QueryGetRolesForUserResponse{Roles: roles}
+	response := cmd.QueryGetAllUsersOrGroupsWithRolesResponse{UsersOrGroups: usersOrGroups}
+	payload, err := json.Marshal(response)
+	if err != nil {
+		return []byte{}, fmt.Errorf("could not marshal query response: %w", err)
+	}
+	return payload, nil
+}
+
+func (m *Manager) GetRolesForUserOrGroup(req *cmd.QueryRequest) ([]byte, error) {
+	if m.authZ == nil {
+		payload, _ := json.Marshal(cmd.QueryGetRolesForUserOrGroupResponse{})
+		return payload, nil
+	}
+	subCommand := cmd.QueryGetRolesForUserOrGroupRequest{}
+	if err := json.Unmarshal(req.SubCommand, &subCommand); err != nil {
+		return []byte{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
+	}
+
+	roles, err := m.authZ.GetRolesForUserOrGroup(subCommand.User, subCommand.UserType, subCommand.IsGroup)
+	if err != nil {
+		return []byte{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
+	}
+
+	response := cmd.QueryGetRolesForUserOrGroupResponse{Roles: roles}
 	payload, err := json.Marshal(response)
 	if err != nil {
 		return []byte{}, fmt.Errorf("could not marshal query response: %w", err)
@@ -71,12 +109,16 @@ func (m *Manager) GetRolesForUser(req *cmd.QueryRequest) ([]byte, error) {
 }
 
 func (m *Manager) GetUsersForRole(req *cmd.QueryRequest) ([]byte, error) {
+	if m.authZ == nil {
+		return json.Marshal(cmd.QueryGetUsersForRoleResponse{})
+	}
+
 	subCommand := cmd.QueryGetUsersForRoleRequest{}
 	if err := json.Unmarshal(req.SubCommand, &subCommand); err != nil {
 		return []byte{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
 	}
 
-	users, err := m.authZ.GetUsersForRole(subCommand.Role)
+	users, err := m.authZ.GetUsersOrGroupForRole(subCommand.Role, subCommand.UserType, subCommand.IsGroup)
 	if err != nil {
 		return []byte{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
 	}
@@ -90,6 +132,10 @@ func (m *Manager) GetUsersForRole(req *cmd.QueryRequest) ([]byte, error) {
 }
 
 func (m *Manager) HasPermission(req *cmd.QueryRequest) ([]byte, error) {
+	if m.authZ == nil {
+		return json.Marshal(cmd.QueryHasPermissionResponse{})
+	}
+
 	subCommand := cmd.QueryHasPermissionRequest{}
 	if err := json.Unmarshal(req.SubCommand, &subCommand); err != nil {
 		return []byte{}, fmt.Errorf("%w: %w", ErrBadRequest, err)
@@ -109,15 +155,55 @@ func (m *Manager) HasPermission(req *cmd.QueryRequest) ([]byte, error) {
 }
 
 func (m *Manager) UpsertRolesPermissions(c *cmd.ApplyRequest) error {
+	if m.authZ == nil {
+		return nil
+	}
+
 	req := &cmd.CreateRolesRequest{}
 	if err := json.Unmarshal(c.SubCommand, req); err != nil {
 		return fmt.Errorf("%w: %w", ErrBadRequest, err)
 	}
 
-	return m.authZ.UpsertRolesPermissions(req.Roles)
+	// don't allow to create roles if there is already a role present
+	if req.RoleCreation {
+		names := make([]string, 0, len(req.Roles))
+		for name := range req.Roles {
+			names = append(names, name)
+		}
+		roles, err := m.authZ.GetRoles(names...)
+		if err != nil {
+			return err
+		}
+		if len(roles) > 0 {
+			return fmt.Errorf("%w: roles already exist", ErrBadRequest)
+		}
+	}
+
+	if req.Version < cmd.RBACLatestCommandPolicyVersion {
+		for roleName, policies := range req.Roles {
+			permissions := []*authorization.Policy{}
+			for _, p := range policies {
+				permissions = append(permissions, &p)
+			}
+			// remove old permissions
+			if err := m.authZ.RemovePermissions(roleName, permissions); err != nil {
+				return err
+			}
+		}
+	}
+
+	reqMigrated, err := migrateUpsertRolesPermissions(req)
+	if err != nil {
+		return err
+	}
+
+	return m.authZ.UpdateRolesPermissions(reqMigrated.Roles) // update is upsert, naming is to satisfy interface
 }
 
 func (m *Manager) DeleteRoles(c *cmd.ApplyRequest) error {
+	if m.authZ == nil {
+		return nil
+	}
 	req := &cmd.DeleteRolesRequest{}
 	if err := json.Unmarshal(c.SubCommand, req); err != nil {
 		return fmt.Errorf("%w: %w", ErrBadRequest, err)
@@ -127,28 +213,87 @@ func (m *Manager) DeleteRoles(c *cmd.ApplyRequest) error {
 }
 
 func (m *Manager) AddRolesForUser(c *cmd.ApplyRequest) error {
+	if m.authZ == nil {
+		return nil
+	}
+
 	req := &cmd.AddRolesForUsersRequest{}
 	if err := json.Unmarshal(c.SubCommand, req); err != nil {
 		return fmt.Errorf("%w: %w", ErrBadRequest, err)
 	}
 
-	return m.authZ.AddRolesForUser(req.User, req.Roles)
+	reqs, err := migrateAssignRoles(req, m.authNconfig)
+	if err != nil {
+		return fmt.Errorf("migrateAssign: %w", err)
+	}
+	for _, req := range reqs {
+		if err := m.authZ.AddRolesForUser(req.User, req.Roles); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (m *Manager) RemovePermissions(c *cmd.ApplyRequest) error {
+	if m.authZ == nil {
+		return nil
+	}
+
 	req := &cmd.RemovePermissionsRequest{}
 	if err := json.Unmarshal(c.SubCommand, req); err != nil {
 		return fmt.Errorf("%w: %w", ErrBadRequest, err)
 	}
 
-	return m.authZ.RemovePermissions(req.Role, req.Permissions)
+	if req.Version < cmd.RBACLatestCommandPolicyVersion {
+		if err := m.authZ.RemovePermissions(req.Role, req.Permissions); err != nil {
+			return err
+		}
+	}
+
+	reqMigrated, err := migrateRemovePermissions(req)
+	if err != nil {
+		return err
+	}
+
+	return m.authZ.RemovePermissions(reqMigrated.Role, reqMigrated.Permissions)
 }
 
 func (m *Manager) RevokeRolesForUser(c *cmd.ApplyRequest) error {
+	if m.authZ == nil {
+		return nil
+	}
+
 	req := &cmd.RevokeRolesForUserRequest{}
 	if err := json.Unmarshal(c.SubCommand, req); err != nil {
 		return fmt.Errorf("%w: %w", ErrBadRequest, err)
 	}
 
-	return m.authZ.RevokeRolesForUser(req.User, req.Roles...)
+	reqs, err := migrateRevokeRoles(req)
+	if err != nil {
+		return fmt.Errorf("migrateRevoke: %w", err)
+	}
+	for _, req := range reqs {
+		if err := m.authZ.RevokeRolesForUser(req.User, req.Roles...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *Manager) Snapshot() ([]byte, error) {
+	if m.snapshotter == nil {
+		return nil, nil
+	}
+	return m.snapshotter.Snapshot()
+}
+
+func (m *Manager) Restore(b []byte) error {
+	if m.snapshotter == nil {
+		return nil
+	}
+	if err := m.snapshotter.Restore(b); err != nil {
+		return err
+	}
+	m.logger.Info("successfully restored rbac from snapshot")
+	return nil
 }

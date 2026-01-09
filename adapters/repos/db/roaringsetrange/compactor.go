@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -12,14 +12,19 @@
 package roaringsetrange
 
 import (
-	"bufio"
 	"fmt"
 	"io"
 
+	"github.com/weaviate/weaviate/adapters/repos/db/compactor"
+
 	"github.com/pkg/errors"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/weaviate/sroar"
 	"github.com/weaviate/weaviate/adapters/repos/db/lsmkv/segmentindex"
 	"github.com/weaviate/weaviate/adapters/repos/db/roaringset"
+	"github.com/weaviate/weaviate/entities/concurrency"
+	"github.com/weaviate/weaviate/entities/diskio"
+	"github.com/weaviate/weaviate/usecases/monitoring"
 )
 
 // Compactor takes in a left and a right segment and merges them into a single
@@ -65,25 +70,39 @@ type Compactor struct {
 	// Tells if deletions or keys without corresponding values
 	// can be removed from merged segment.
 	// (left segment is root (1st) one, keepTombstones is off for bucket)
-	cleanupDeletions bool
+	cleanupDeletions         bool
+	enableChecksumValidation bool
 
 	w    io.WriteSeeker
-	bufw *bufio.Writer
+	bufw compactor.Writer
+	mw   *compactor.MemoryWriter
 }
 
 // NewCompactor from left (older) and right (newer) seeker. See [Compactor] for
 // an explanation of what goes on under the hood, and why the input
 // requirements are the way they are.
 func NewCompactor(w io.WriteSeeker, left, right SegmentCursor,
-	level uint16, cleanupDeletions bool,
+	level uint16, cleanupDeletions bool, enableChecksumValidation bool, maxNewFileSize int64,
 ) *Compactor {
+	observeWrite := monitoring.GetMetrics().FileIOWrites.With(prometheus.Labels{
+		"operation": "compaction",
+		"strategy":  "roaringsetrange",
+	})
+	writeCB := func(written int64) {
+		observeWrite.Observe(float64(written))
+	}
+	meteredW := diskio.NewMeteredWriter(w, writeCB)
+	writer, mw := compactor.NewWriter(meteredW, maxNewFileSize)
+
 	return &Compactor{
-		left:             left,
-		right:            right,
-		w:                w,
-		bufw:             bufio.NewWriterSize(w, 256*1024),
-		currentLevel:     level,
-		cleanupDeletions: cleanupDeletions,
+		left:                     left,
+		right:                    right,
+		w:                        meteredW,
+		bufw:                     writer,
+		mw:                       mw,
+		currentLevel:             level,
+		cleanupDeletions:         cleanupDeletions,
+		enableChecksumValidation: enableChecksumValidation,
 	}
 }
 
@@ -93,19 +112,32 @@ func (c *Compactor) Do() error {
 		return fmt.Errorf("init: %w", err)
 	}
 
-	written, err := c.writeNodes()
+	segmentFile := segmentindex.NewSegmentFile(
+		segmentindex.WithBufferedWriter(c.bufw),
+		segmentindex.WithChecksumsDisabled(!c.enableChecksumValidation),
+	)
+
+	written, err := c.writeNodes(segmentFile)
 	if err != nil {
 		return fmt.Errorf("write keys: %w", err)
 	}
 
 	// flush buffered, so we can safely seek on underlying writer
-	if err := c.bufw.Flush(); err != nil {
-		return fmt.Errorf("flush buffered: %w", err)
+	if c.mw == nil {
+		if err := c.bufw.Flush(); err != nil {
+			return fmt.Errorf("flush buffered: %w", err)
+		}
 	}
 
 	dataEnd := segmentindex.HeaderSize + uint64(written)
-	if err := c.writeHeader(dataEnd); err != nil {
-		return fmt.Errorf("write header: %w", err)
+	version := segmentindex.ChooseHeaderVersion(c.enableChecksumValidation)
+	if err := compactor.WriteHeader(c.mw, c.w, c.bufw, segmentFile, c.currentLevel, version,
+		0, dataEnd, segmentindex.StrategyRoaringSetRange); err != nil {
+		return errors.Wrap(err, "write header")
+	}
+
+	if _, err := segmentFile.WriteChecksum(); err != nil {
+		return fmt.Errorf("write compactorRoaringSetRange segment checksum: %w", err)
 	}
 
 	return nil
@@ -123,11 +155,11 @@ func (c *Compactor) init() error {
 	return nil
 }
 
-func (c *Compactor) writeNodes() (int, error) {
+func (c *Compactor) writeNodes(f *segmentindex.SegmentFile) (int, error) {
 	nc := &nodeCompactor{
 		left:             c.left,
 		right:            c.right,
-		bufw:             c.bufw,
+		bufw:             f.BodyWriter(),
 		cleanupDeletions: c.cleanupDeletions,
 		emptyBitmap:      sroar.NewBitmap(),
 	}
@@ -139,34 +171,11 @@ func (c *Compactor) writeNodes() (int, error) {
 	return nc.written, nil
 }
 
-// writeHeader assumes that everything has been written to the underlying
-// writer and it is now safe to seek to the beginning and override the initial
-// header
-func (c *Compactor) writeHeader(startOfIndex uint64) error {
-	if _, err := c.w.Seek(0, io.SeekStart); err != nil {
-		return errors.Wrap(err, "seek to beginning to write header")
-	}
-
-	h := &segmentindex.Header{
-		Level:            c.currentLevel,
-		Version:          0,
-		SecondaryIndices: 0,
-		Strategy:         segmentindex.StrategyRoaringSetRange,
-		IndexStart:       startOfIndex,
-	}
-
-	if _, err := h.WriteTo(c.w); err != nil {
-		return err
-	}
-
-	return nil
-}
-
 // nodeCompactor is a helper type to improve the code structure of merging
 // nodes in a compaction
 type nodeCompactor struct {
 	left, right SegmentCursor
-	bufw        *bufio.Writer
+	bufw        io.Writer
 	written     int
 
 	cleanupDeletions              bool
@@ -211,6 +220,10 @@ func (nc *nodeCompactor) loopThroughKeys() error {
 	}
 
 	// both segments, merge
+	//
+	// bitmaps' cloning is necessary for both types of cursors: mmap and pread
+	// (pread cursor use buffers to read entire nodes from file, therefore nodes already read
+	// are later overwritten with nodes being read later)
 	nc.deletionsLeft = nc.emptyBitmap
 	if !layerLeft.Deletions.IsEmpty() {
 		nc.deletionsLeft = layerLeft.Deletions.Clone()
@@ -250,14 +263,17 @@ func (nc *nodeCompactor) loopThroughKeys() error {
 
 func (nc *nodeCompactor) mergeLayers(key uint8, additionsLeft, additionsRight *sroar.Bitmap,
 ) roaringset.BitmapLayer {
+	// bitmaps' cloning is necessary for both types of cursors: mmap and pread
+	// (pread cursor use buffers to read entire nodes from file, therefore nodes already read
+	// are later overwritten with nodes being read later)
 	additions := additionsLeft.Clone()
-	additions.AndNot(nc.deletionsRight)
-	additions.Or(additionsRight)
+	additions.AndNotConc(nc.deletionsRight, concurrency.SROAR_MERGE)
+	additions.OrConc(additionsRight, concurrency.SROAR_MERGE)
 
 	var deletions *sroar.Bitmap
 	if key == 0 {
 		deletions = nc.deletionsLeft.Clone()
-		deletions.Or(nc.deletionsRight)
+		deletions.OrConc(nc.deletionsRight, concurrency.SROAR_MERGE)
 	}
 
 	return roaringset.BitmapLayer{Additions: additions, Deletions: deletions}

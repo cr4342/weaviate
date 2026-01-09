@@ -4,13 +4,12 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
 
 //go:build integrationTest
-// +build integrationTest
 
 package lsmkv
 
@@ -27,6 +26,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/weaviate/weaviate/adapters/repos/db/roaringset"
 	"github.com/weaviate/weaviate/entities/cyclemanager"
 	"github.com/weaviate/weaviate/entities/filters"
 )
@@ -237,6 +237,7 @@ func TestConcurrentWriting_RoaringSet(t *testing.T) {
 	bucket, err := NewBucketCreator().NewBucket(testCtx(), dirName, "", nullLogger(), nil,
 		cyclemanager.NewCallbackGroupNoop(), flushGroup,
 		WithStrategy(StrategyRoaringSet),
+		WithBitmapBufPool(roaringset.NewBitmapBufPoolNoop()),
 		WithMemtableThreshold(1000))
 	require.Nil(t, err)
 
@@ -272,9 +273,13 @@ func TestConcurrentWriting_RoaringSet(t *testing.T) {
 
 	t.Run("verify get", func(t *testing.T) {
 		for i := range keys {
-			value, err := bucket.RoaringSetGet(keys[i])
-			require.NoError(t, err)
-			assert.ElementsMatch(t, values[i], value.ToArray())
+			func() {
+				value, release, err := bucket.RoaringSetGet(keys[i])
+				require.NoError(t, err)
+				defer release()
+
+				assert.ElementsMatch(t, values[i], value.ToArray())
+			}()
 		}
 	})
 
@@ -369,9 +374,13 @@ func TestConcurrentWriting_RoaringSetRange(t *testing.T) {
 		for i := range keys {
 			// verify every 5th key to save time
 			if i%5 == 0 {
-				value, err := reader.Read(testCtx(), keys[i], filters.OperatorEqual)
-				require.NoError(t, err)
-				assert.ElementsMatch(t, values[i], value.ToArray())
+				func() {
+					value, release, err := reader.Read(testCtx(), keys[i], filters.OperatorEqual)
+					require.NoError(t, err)
+					defer release()
+
+					assert.ElementsMatch(t, values[i], value.ToArray())
+				}()
 			}
 		}
 	})
@@ -446,7 +455,8 @@ func TestConcurrentWriting_Map(t *testing.T) {
 			targets[string(keys[i])] = values[i]
 		}
 
-		c := bucket.MapCursor()
+		c, err := bucket.MapCursor()
+		require.NoError(t, err)
 		defer c.Close()
 
 		ctx := context.Background()

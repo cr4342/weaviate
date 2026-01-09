@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -18,9 +18,10 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/tailor-inc/graphql"
-	"github.com/tailor-inc/graphql/language/ast"
+	"github.com/tailor-platform/graphql"
+	"github.com/tailor-platform/graphql/language/ast"
 	"github.com/weaviate/weaviate/adapters/handlers/graphql/local/common_filters"
+	restCtx "github.com/weaviate/weaviate/adapters/handlers/rest/context"
 	"github.com/weaviate/weaviate/entities/aggregation"
 	enterrors "github.com/weaviate/weaviate/entities/errors"
 	"github.com/weaviate/weaviate/entities/filters"
@@ -59,7 +60,7 @@ func makeResolveClass(authorizer authorization.Authorizer, modulesProvider Modul
 }
 
 func resolveAggregate(p graphql.ResolveParams, authorizer authorization.Authorizer, modulesProvider ModulesProvider, class *models.Class) (interface{}, error) {
-	principal := principalFromContext(p.Context)
+	principal := restCtx.GetPrincipalFromContext(p.Context)
 	className := schema.ClassName(p.Info.FieldName)
 
 	source, ok := p.Source.(map[string]interface{})
@@ -77,7 +78,7 @@ func resolveAggregate(p graphql.ResolveParams, authorizer authorization.Authoriz
 		tenant = tk.(string)
 	}
 
-	if err := authorizer.Authorize(principal, authorization.READ, authorization.ShardsData(className.String(), tenant)...); err != nil {
+	if err := authorizer.Authorize(p.Context, principal, authorization.READ, authorization.ShardsData(className.String(), tenant)...); err != nil {
 		return nil, err
 	}
 
@@ -115,7 +116,7 @@ func resolveAggregate(p graphql.ResolveParams, authorizer authorization.Authoriz
 		return nil, fmt.Errorf("could not extract filters: %w", err)
 	}
 	if filters != nil {
-		if err := common_filters.AuthorizeFilters(authorizer, filters.Root, principal); err != nil {
+		if err := common_filters.AuthorizeFilters(p.Context, authorizer, filters.Root, principal); err != nil {
 			return nil, err
 		}
 	}
@@ -274,15 +275,6 @@ func extractGroupBy(args map[string]interface{}, rootClass string) (*filters.Pat
 	}
 
 	return filters.ParsePath(pathSegments, rootClass)
-}
-
-func principalFromContext(ctx context.Context) *models.Principal {
-	principal := ctx.Value("principal")
-	if principal == nil {
-		return nil
-	}
-
-	return principal.(*models.Principal)
 }
 
 func extractLimit(args map[string]interface{}) (*int, error) {

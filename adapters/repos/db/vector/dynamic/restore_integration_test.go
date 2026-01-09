@@ -4,25 +4,26 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
 
-package dynamic_test
+package dynamic
 
 import (
 	"context"
-	"math"
-	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.etcd.io/bbolt"
+
+	"github.com/weaviate/weaviate/adapters/repos/db/lsmkv"
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/compressionhelpers"
-	"github.com/weaviate/weaviate/adapters/repos/db/vector/dynamic"
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/hnsw"
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/hnsw/distancer"
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/testinghelpers"
@@ -31,15 +32,13 @@ import (
 	ent "github.com/weaviate/weaviate/entities/vectorindex/dynamic"
 	flatent "github.com/weaviate/weaviate/entities/vectorindex/flat"
 	hnswent "github.com/weaviate/weaviate/entities/vectorindex/hnsw"
+	"github.com/weaviate/weaviate/usecases/memwatch"
 )
 
 func TestBackup_Integration(t *testing.T) {
 	ctx := context.Background()
-	currentIndexing := os.Getenv("ASYNC_INDEXING")
-	os.Setenv("ASYNC_INDEXING", "true")
-	defer os.Setenv("ASYNC_INDEXING", currentIndexing)
 	dimensions := 20
-	vectors_size := 10_000
+	vectors_size := 1_000
 	queries_size := 10
 	k := 10
 
@@ -47,7 +46,7 @@ func TestBackup_Integration(t *testing.T) {
 	truths := make([][]uint64, queries_size)
 	distancer := distancer.NewL2SquaredProvider()
 	compressionhelpers.Concurrently(logger, uint64(len(queries)), func(i uint64) {
-		truths[i], _ = testinghelpers.BruteForce(logger, vectors, queries[i], k, distanceWrapper(distancer))
+		truths[i], _ = testinghelpers.BruteForce(logger, vectors, queries[i], k, testinghelpers.DistanceWrapper(distancer))
 	})
 	logger, _ := test.NewNullLogger()
 
@@ -63,7 +62,16 @@ func TestBackup_Integration(t *testing.T) {
 		VectorCacheMaxObjects: 1_000_000,
 	}
 
-	config := dynamic.Config{
+	tmpDir := t.TempDir()
+	dbPath := filepath.Join(tmpDir, "index.db")
+	db, err := bbolt.Open(dbPath, 0o666, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		db.Close()
+	})
+
+	config := Config{
+		AllocChecker:     memwatch.NewDummyMonitor(),
 		RootPath:         dirName,
 		ID:               indexID,
 		Logger:           logger,
@@ -80,6 +88,9 @@ func TestBackup_Integration(t *testing.T) {
 		},
 		TempVectorForIDThunk: TempVectorForIDThunk(vectors),
 		TombstoneCallbacks:   noopCallback,
+		SharedDB:             db,
+		MakeBucketOptions:    lsmkv.MakeNoopBucketOptions,
+		AsyncIndexingEnabled: true,
 	}
 
 	uc := ent.UserConfig{
@@ -91,9 +102,9 @@ func TestBackup_Integration(t *testing.T) {
 
 	store := testinghelpers.NewDummyStore(t)
 
-	idx, err := dynamic.New(config, uc, store)
+	idx, err := New(config, uc, store)
 	require.Nil(t, err)
-	idx.PostStartup()
+	idx.PostStartup(context.Background())
 
 	compressionhelpers.Concurrently(logger, uint64(vectors_size), func(i uint64) {
 		idx.Add(ctx, i, vectors[i])
@@ -105,14 +116,15 @@ func TestBackup_Integration(t *testing.T) {
 		wg.Done()
 	})
 	wg.Wait()
-	recall1, _ := recallAndLatency(ctx, queries, k, idx, truths)
+	recall1, _ := testinghelpers.RecallAndLatency(ctx, queries, k, idx, truths)
 	assert.True(t, recall1 > 0.9)
 
+	assert.Nil(t, idx.Flush())
 	assert.Nil(t, idx.Shutdown(context.Background()))
-	idx, err = dynamic.New(config, uc, store)
-	require.Nil(t, err)
-	idx.PostStartup()
 
-	recall2, _ := recallAndLatency(ctx, queries, k, idx, truths)
-	assert.True(t, math.Abs(float64(recall1-recall2)) <= 0.1)
+	idx, err = New(config, uc, store)
+	require.Nil(t, err)
+	idx.PostStartup(context.Background())
+	recall2, _ := testinghelpers.RecallAndLatency(ctx, queries, k, idx, truths)
+	assert.Equal(t, recall1, recall2)
 }

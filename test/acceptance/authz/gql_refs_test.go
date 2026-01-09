@@ -4,28 +4,25 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
 
-package test
+package authz
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"testing"
-	"time"
-
-	"github.com/pkg/errors"
-	"github.com/weaviate/weaviate/client/graphql"
 
 	"github.com/go-openapi/strfmt"
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/require"
+
 	"github.com/weaviate/weaviate/client/authz"
+	"github.com/weaviate/weaviate/client/graphql"
 	"github.com/weaviate/weaviate/entities/models"
-	"github.com/weaviate/weaviate/test/docker"
 	"github.com/weaviate/weaviate/test/helper"
 	"github.com/weaviate/weaviate/test/helper/sample-schema/articles"
 	"github.com/weaviate/weaviate/usecases/auth/authorization"
@@ -38,24 +35,8 @@ func TestAuthZGraphQLRefs(t *testing.T) {
 	customUser := "custom-user"
 	customKey := "custom-key"
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-
-	compose, err := docker.
-		New().WithWeaviate().
-		WithApiKey().WithUserApiKey(adminUser, adminKey).WithUserApiKey(customUser, customKey).
-		WithRBAC().WithRbacAdmins(adminUser).
-		Start(ctx)
-
-	require.Nil(t, err)
-	defer func() {
-		if err := compose.Terminate(ctx); err != nil {
-			t.Fatalf("failed to terminate test containers: %v", err)
-		}
-	}()
-
-	helper.SetupClient(compose.GetWeaviate().URI())
-	defer helper.ResetClient()
+	_, teardown := composeUp(t, map[string]string{adminUser: adminKey}, map[string]string{customUser: customKey}, nil)
+	defer teardown()
 
 	articlesCls := articles.ArticlesClass()
 	paragraphsCls := articles.ParagraphsClass()
@@ -262,7 +243,6 @@ func TestAuthZGraphQLRefsGroupBy(t *testing.T) {
 			helper.DeleteRole(t, adminKey, *role.Name)
 			helper.CreateRole(t, adminKey, role)
 			helper.AssignRoleToUser(t, adminKey, roleName, customUser)
-			defer helper.DeleteRole(t, adminKey, *role.Name)
 			res, err := queryGQL(t, groupByQuery, customKey)
 			if err != nil {
 				require.Nil(t, res)
@@ -272,6 +252,8 @@ func TestAuthZGraphQLRefsGroupBy(t *testing.T) {
 				require.NotNil(t, res.Payload.Errors)
 				require.Contains(t, res.Payload.Errors[0].Message, "forbidden")
 			}
+			// cleanup
+			helper.DeleteRole(t, adminKey, *role.Name)
 		}
 	})
 }

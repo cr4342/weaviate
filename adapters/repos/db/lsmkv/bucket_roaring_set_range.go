@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -13,7 +13,9 @@ package lsmkv
 
 import (
 	"context"
+	"time"
 
+	"github.com/sirupsen/logrus"
 	"github.com/weaviate/sroar"
 	"github.com/weaviate/weaviate/adapters/repos/db/roaringsetrange"
 	"github.com/weaviate/weaviate/entities/concurrency"
@@ -25,10 +27,10 @@ func (b *Bucket) RoaringSetRangeAdd(key uint64, values ...uint64) error {
 		return err
 	}
 
-	b.flushLock.RLock()
-	defer b.flushLock.RUnlock()
+	active, release := b.getActiveMemtableForWrite()
+	defer release()
 
-	return b.active.roaringSetRangeAdd(key, values...)
+	return active.roaringSetRangeAdd(key, values...)
 }
 
 func (b *Bucket) RoaringSetRangeRemove(key uint64, values ...uint64) error {
@@ -36,34 +38,67 @@ func (b *Bucket) RoaringSetRangeRemove(key uint64, values ...uint64) error {
 		return err
 	}
 
-	b.flushLock.RLock()
-	defer b.flushLock.RUnlock()
+	active, release := b.getActiveMemtableForWrite()
+	defer release()
 
-	return b.active.roaringSetRangeRemove(key, values...)
+	return active.roaringSetRangeRemove(key, values...)
 }
 
 type ReaderRoaringSetRange interface {
-	Read(ctx context.Context, value uint64, operator filters.Operator) (*sroar.Bitmap, error)
+	Read(ctx context.Context, value uint64, operator filters.Operator) (result *sroar.Bitmap, release func(), err error)
 	Close()
 }
 
 func (b *Bucket) ReaderRoaringSetRange() ReaderRoaringSetRange {
 	MustBeExpectedStrategy(b.strategy, StrategyRoaringSetRange)
 
-	b.flushLock.RLock()
-
-	readers, releaseSegmentGroup := b.disk.newRoaringSetRangeReaders()
-
-	// we have a flush-RLock, so we have the guarantee that the flushing state
-	// will not change for the lifetime of the cursor, thus there can only be two
-	// states: either a flushing memtable currently exists - or it doesn't
-	if b.flushing != nil {
-		readers = append(readers, b.flushing.newRoaringSetRangeReader())
+	if b.keepSegmentsInMemory {
+		return b.readerRoaringSetRangeFromSegmentInMemo()
 	}
-	readers = append(readers, b.active.newRoaringSetRangeReader())
+	return b.readerRoaringSetRangeFromSegments()
+}
 
-	return roaringsetrange.NewCombinedReader(readers, func() {
-		releaseSegmentGroup()
-		b.flushLock.RUnlock()
-	}, concurrency.NUMCPU_2, b.logger)
+func (b *Bucket) readerRoaringSetRangeFromSegments() ReaderRoaringSetRange {
+	view := b.getConsistentView()
+
+	readers := make([]roaringsetrange.InnerReader, len(view.Disk))
+	for i, segment := range view.Disk {
+		readers[i] = segment.newRoaringSetRangeReader()
+	}
+	if view.Flushing != nil {
+		readers = append(readers, view.Flushing.newRoaringSetRangeReader())
+	}
+	readers = append(readers, view.Active.newRoaringSetRangeReader())
+
+	return roaringsetrange.NewCombinedReader(readers, view.Release, concurrency.SROAR_MERGE, b.logger)
+}
+
+func (b *Bucket) readerRoaringSetRangeFromSegmentInMemo() ReaderRoaringSetRange {
+	var active, flushing memtable
+	var readers []roaringsetrange.InnerReader
+	var release func()
+
+	func() {
+		beforeFlushLock := time.Now()
+
+		b.flushLock.RLock()
+		defer b.flushLock.RUnlock()
+
+		if took := time.Since(beforeFlushLock); took > 100*time.Millisecond {
+			b.logger.WithFields(logrus.Fields{
+				"duration": took,
+				"action":   "lsm_bucket_get_acquire_flush_lock",
+			}).Debugf("Waited more than 100ms to obtain a flush lock during get")
+		}
+
+		active, flushing = b.active, b.flushing
+		readers, release = b.disk.roaringSetRangeSegmentInMemory.Readers(b.bitmapBufPool)
+	}()
+
+	if flushing != nil {
+		readers = append(readers, flushing.newRoaringSetRangeReader())
+	}
+	readers = append(readers, active.newRoaringSetRangeReader())
+
+	return roaringsetrange.NewCombinedReader(readers, release, concurrency.SROAR_MERGE, b.logger)
 }

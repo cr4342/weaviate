@@ -4,13 +4,12 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
 
 //go:build integrationTest
-// +build integrationTest
 
 package hnsw
 
@@ -30,6 +29,7 @@ import (
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/testinghelpers"
 	"github.com/weaviate/weaviate/entities/cyclemanager"
 	ent "github.com/weaviate/weaviate/entities/vectorindex/hnsw"
+	"github.com/weaviate/weaviate/usecases/memwatch"
 )
 
 func TestHnswPersistence(t *testing.T) {
@@ -38,12 +38,14 @@ func TestHnswPersistence(t *testing.T) {
 	indexID := "integrationtest"
 
 	logger, _ := test.NewNullLogger()
-	cl, clErr := NewCommitLogger(dirName, indexID, logger,
-		cyclemanager.NewCallbackGroupNoop())
+
 	makeCL := func() (CommitLogger, error) {
-		return cl, clErr
+		return NewCommitLogger(dirName, indexID, logger,
+			cyclemanager.NewCallbackGroupNoop())
 	}
+
 	index, err := New(Config{
+		AllocChecker:          memwatch.NewDummyMonitor(),
 		RootPath:              dirName,
 		ID:                    indexID,
 		MakeCommitLoggerThunk: makeCL,
@@ -81,6 +83,7 @@ func TestHnswPersistence(t *testing.T) {
 
 	// build a new index from the (uncondensed) commit log
 	secondIndex, err := New(Config{
+		AllocChecker:          memwatch.NewDummyMonitor(),
 		RootPath:              dirName,
 		ID:                    indexID,
 		MakeCommitLoggerThunk: makeCL,
@@ -107,12 +110,14 @@ func TestHnswPersistence_CorruptWAL(t *testing.T) {
 	indexID := "integrationtest_corrupt"
 
 	logger, _ := test.NewNullLogger()
-	cl, clErr := NewCommitLogger(dirName, indexID, logger,
-		cyclemanager.NewCallbackGroupNoop())
+
 	makeCL := func() (CommitLogger, error) {
-		return cl, clErr
+		return NewCommitLogger(dirName, indexID, logger,
+			cyclemanager.NewCallbackGroupNoop())
 	}
+
 	index, err := New(Config{
+		AllocChecker:          memwatch.NewDummyMonitor(),
 		RootPath:              dirName,
 		ID:                    indexID,
 		MakeCommitLoggerThunk: makeCL,
@@ -185,6 +190,7 @@ func TestHnswPersistence_CorruptWAL(t *testing.T) {
 
 	// build a new index from the (uncondensed, corrupted) commit log
 	secondIndex, err := New(Config{
+		AllocChecker:          memwatch.NewDummyMonitor(),
 		RootPath:              dirName,
 		ID:                    indexID,
 		MakeCommitLoggerThunk: makeCL,
@@ -213,12 +219,14 @@ func TestHnswPersistence_WithDeletion_WithoutTombstoneCleanup(t *testing.T) {
 	dirName := t.TempDir()
 	indexID := "integrationtest_deletion"
 	logger, _ := test.NewNullLogger()
-	cl, clErr := NewCommitLogger(dirName, indexID, logger,
-		cyclemanager.NewCallbackGroupNoop())
+
 	makeCL := func() (CommitLogger, error) {
-		return cl, clErr
+		return NewCommitLogger(dirName, indexID, logger,
+			cyclemanager.NewCallbackGroupNoop())
 	}
+
 	index, err := New(Config{
+		AllocChecker:          memwatch.NewDummyMonitor(),
 		RootPath:              dirName,
 		ID:                    indexID,
 		MakeCommitLoggerThunk: makeCL,
@@ -265,6 +273,7 @@ func TestHnswPersistence_WithDeletion_WithoutTombstoneCleanup(t *testing.T) {
 
 	// build a new index from the (uncondensed) commit log
 	secondIndex, err := New(Config{
+		AllocChecker:          memwatch.NewDummyMonitor(),
 		RootPath:              dirName,
 		ID:                    indexID,
 		MakeCommitLoggerThunk: makeCL,
@@ -292,11 +301,14 @@ func TestHnswPersistence_WithDeletion_WithTombstoneCleanup(t *testing.T) {
 	indexID := "integrationtest_tombstonecleanup"
 
 	logger, _ := test.NewNullLogger()
+
 	makeCL := func() (CommitLogger, error) {
 		return NewCommitLogger(dirName, indexID, logger,
 			cyclemanager.NewCallbackGroupNoop())
 	}
+
 	index, err := New(Config{
+		AllocChecker:          memwatch.NewDummyMonitor(),
 		RootPath:              dirName,
 		ID:                    indexID,
 		MakeCommitLoggerThunk: makeCL,
@@ -350,6 +362,7 @@ func TestHnswPersistence_WithDeletion_WithTombstoneCleanup(t *testing.T) {
 
 	// build a new index from the (uncondensed) commit log
 	secondIndex, err := New(Config{
+		AllocChecker:          memwatch.NewDummyMonitor(),
 		RootPath:              dirName,
 		ID:                    indexID,
 		MakeCommitLoggerThunk: makeCL,
@@ -394,6 +407,7 @@ func TestHnswPersistence_WithDeletion_WithTombstoneCleanup(t *testing.T) {
 
 	// build a new index from the (uncondensed) commit log
 	thirdIndex, err := New(Config{
+		AllocChecker:          memwatch.NewDummyMonitor(),
 		RootPath:              dirName,
 		ID:                    indexID,
 		MakeCommitLoggerThunk: makeCL,
@@ -433,6 +447,7 @@ func TestHnswPersistence_WithDeletion_WithTombstoneCleanup(t *testing.T) {
 	thirdIndex = nil
 	// build a new index from the (uncondensed) commit log
 	fourthIndex, err := New(Config{
+		AllocChecker:          memwatch.NewDummyMonitor(),
 		RootPath:              dirName,
 		ID:                    indexID,
 		MakeCommitLoggerThunk: makeCL,

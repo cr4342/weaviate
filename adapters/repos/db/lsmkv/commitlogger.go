@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -16,12 +16,162 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"hash/crc32"
+	"io"
 	"os"
+	"sync"
 	"sync/atomic"
 
-	"github.com/weaviate/weaviate/adapters/repos/db/lsmkv/rwhasher"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/weaviate/weaviate/entities/diskio"
+	"github.com/weaviate/weaviate/usecases/byteops"
+	"github.com/weaviate/weaviate/usecases/monitoring"
+
 	"github.com/weaviate/weaviate/adapters/repos/db/roaringset"
+	"github.com/weaviate/weaviate/usecases/integrity"
 )
+
+type memtableCommitLogger interface {
+	writeEntry(commitType CommitType, nodeBytes []byte) error
+	put(node segmentReplaceNode) error
+	append(node segmentCollectionNode) error
+	add(node *roaringset.SegmentNodeList) error
+	walPath() string
+	size() int64
+	flushBuffers() error
+	close() error
+	delete() error
+	sync() error
+}
+
+var (
+	_ memtableCommitLogger = (*lazyCommitLogger)(nil)
+	_ memtableCommitLogger = (*commitLogger)(nil)
+)
+
+type lazyCommitLogger struct {
+	path         string
+	strategy     string
+	commitLogger *commitLogger
+	mux          sync.Mutex
+}
+
+func (cl *lazyCommitLogger) mayInitCommitLogger() error {
+	cl.mux.Lock()
+	defer cl.mux.Unlock()
+
+	if cl.commitLogger != nil {
+		return nil
+	}
+
+	// file does not exist yet
+	commitLogger, err := newCommitLogger(cl.path, cl.strategy, 0)
+	if err != nil {
+		return err
+	}
+
+	cl.commitLogger = commitLogger
+	return nil
+}
+
+func walPath(path string) string {
+	return path + ".wal"
+}
+
+func (cl *lazyCommitLogger) walPath() string {
+	return walPath(cl.path)
+}
+
+func (cl *lazyCommitLogger) writeEntry(commitType CommitType, nodeBytes []byte) error {
+	err := cl.mayInitCommitLogger()
+	if err != nil {
+		return err
+	}
+
+	return cl.commitLogger.writeEntry(commitType, nodeBytes)
+}
+
+func (cl *lazyCommitLogger) put(node segmentReplaceNode) error {
+	err := cl.mayInitCommitLogger()
+	if err != nil {
+		return err
+	}
+
+	return cl.commitLogger.put(node)
+}
+
+func (cl *lazyCommitLogger) append(node segmentCollectionNode) error {
+	err := cl.mayInitCommitLogger()
+	if err != nil {
+		return err
+	}
+
+	return cl.commitLogger.append(node)
+}
+
+func (cl *lazyCommitLogger) add(node *roaringset.SegmentNodeList) error {
+	err := cl.mayInitCommitLogger()
+	if err != nil {
+		return err
+	}
+
+	return cl.commitLogger.add(node)
+}
+
+func (cl *lazyCommitLogger) size() int64 {
+	cl.mux.Lock()
+	defer cl.mux.Unlock()
+
+	if cl.commitLogger == nil {
+		return 0
+	}
+
+	return cl.commitLogger.size()
+}
+
+func (cl *lazyCommitLogger) flushBuffers() error {
+	cl.mux.Lock()
+	defer cl.mux.Unlock()
+
+	if cl.commitLogger == nil {
+		return nil
+	}
+
+	return cl.commitLogger.flushBuffers()
+}
+
+func (cl *lazyCommitLogger) close() error {
+	cl.mux.Lock()
+	defer cl.mux.Unlock()
+
+	if cl.commitLogger == nil {
+		return nil
+	}
+
+	return cl.commitLogger.close()
+}
+
+func (cl *lazyCommitLogger) delete() error {
+	cl.mux.Lock()
+	defer cl.mux.Unlock()
+
+	if cl.commitLogger == nil {
+		return nil
+	}
+
+	return cl.commitLogger.delete()
+}
+
+func (cl *lazyCommitLogger) sync() error {
+	cl.mux.Lock()
+	defer cl.mux.Unlock()
+
+	if cl.commitLogger == nil {
+		return nil
+	}
+
+	return cl.commitLogger.sync()
+}
 
 type commitLogger struct {
 	file   *os.File
@@ -29,9 +179,10 @@ type commitLogger struct {
 	n      atomic.Int64
 	path   string
 
-	checksumWriter rwhasher.WriterHasher
+	checksumWriter integrity.ChecksumWriter
 
 	bufNode *bytes.Buffer
+	tmpBuf  []byte
 
 	// e.g. when recovering from an existing log, we do not want to write into a
 	// new log again
@@ -52,7 +203,7 @@ type commitLogger struct {
 // | checksum (crc32 4bytes non-checksum fields so far) |
 // ------------------------------------------------------
 
-const CurrentVersion uint8 = 1
+const CurrentCommitLogVersion uint8 = 1
 
 type CommitType uint8
 
@@ -87,45 +238,78 @@ func (ct CommitType) Is(checkedCommitType CommitType) bool {
 	return ct == checkedCommitType
 }
 
-func newCommitLogger(path string) (*commitLogger, error) {
-	out := &commitLogger{
-		path: path + ".wal",
-	}
+func newLazyCommitLogger(path, strategy string) (*lazyCommitLogger, error) {
+	return &lazyCommitLogger{
+		path:     path,
+		strategy: strategy,
+	}, nil
+}
 
-	f, err := os.OpenFile(out.path, os.O_CREATE|os.O_RDWR, 0o666)
+func newCommitLogger(path, strategy string, fileSize int64) (*commitLogger, error) {
+	out := &commitLogger{path: walPath(path)}
+
+	out.n.Swap(fileSize)
+
+	f, err := os.OpenFile(out.path, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0o666)
 	if err != nil {
 		return nil, err
 	}
 
+	observeWrite := monitoring.GetMetrics().FileIOWrites.With(prometheus.Labels{
+		"strategy":  strategy,
+		"operation": "appendWAL",
+	})
+
 	out.file = f
 
-	out.writer = bufio.NewWriter(f)
-	out.checksumWriter = rwhasher.NewCRC32Writer(out.writer)
+	meteredF := diskio.NewMeteredWriter(f, func(written int64) {
+		observeWrite.Observe(float64(written))
+	})
+
+	out.writer = bufio.NewWriter(meteredF)
+
+	if out.n.Load() == 0 {
+		out.checksumWriter = integrity.NewCRC32Writer(out.writer)
+	} else {
+		_, err = out.file.Seek(-crc32.Size, io.SeekEnd)
+		if err != nil {
+			return nil, err
+		}
+
+		var checksum [crc32.Size]byte
+		_, err = io.ReadFull(out.file, checksum[:])
+		if err != nil {
+			return nil, err
+		}
+
+		seed := binary.BigEndian.Uint32(checksum[:])
+
+		out.checksumWriter = integrity.NewCRC32WriterWithSeed(out.writer, seed)
+	}
 
 	out.bufNode = bytes.NewBuffer(nil)
+	out.tmpBuf = make([]byte, byteops.Uint8Len+byteops.Uint8Len+byteops.Uint32Len)
 
 	return out, nil
+}
+
+func (cl *commitLogger) walPath() string {
+	return cl.path
 }
 
 func (cl *commitLogger) writeEntry(commitType CommitType, nodeBytes []byte) error {
 	// TODO: do we need a timestamp? if so, does it need to be a vector clock?
 
-	err := binary.Write(cl.checksumWriter, binary.LittleEndian, commitType)
+	rw := byteops.NewReadWriter(cl.tmpBuf)
+	rw.WriteByte(byte(commitType))
+	rw.WriteByte(CurrentCommitLogVersion)
+	rw.WriteUint32(uint32(len(nodeBytes)))
+
+	_, err := cl.checksumWriter.Write(rw.Buffer)
 	if err != nil {
 		return err
 	}
 
-	err = binary.Write(cl.checksumWriter, binary.LittleEndian, CurrentVersion)
-	if err != nil {
-		return err
-	}
-
-	err = binary.Write(cl.checksumWriter, binary.LittleEndian, uint32(len(nodeBytes)))
-	if err != nil {
-		return err
-	}
-
-	// write node
 	_, err = cl.checksumWriter.Write(nodeBytes)
 	if err != nil {
 		return err
@@ -199,8 +383,12 @@ func (cl *commitLogger) add(node *roaringset.SegmentNodeList) error {
 // Size returns the amount of data that has been written since the commit
 // logger was initialized. After a flush a new logger is initialized which
 // automatically resets the logger.
-func (cl *commitLogger) Size() int64 {
+func (cl *commitLogger) size() int64 {
 	return cl.n.Load()
+}
+
+func (cl *commitLogger) sync() error {
+	return cl.file.Sync()
 }
 
 func (cl *commitLogger) close() error {

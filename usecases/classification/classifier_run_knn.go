@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -33,7 +33,7 @@ func (c *Classifier) classifyItemUsingKNN(item search.Result, itemIndex int,
 		item.ClassName,
 		params.ClassifyProperties, int(*settings.K), filters.TrainingSet())
 	if err != nil {
-		return fmt.Errorf("classify %s/%s: %v", item.ClassName, item.ID, err)
+		return fmt.Errorf("classify %s/%s: %w", item.ClassName, item.ID, err)
 	}
 
 	var classified []string
@@ -55,7 +55,7 @@ func (c *Classifier) classifyItemUsingKNN(item search.Result, itemIndex int,
 	c.extendItemWithObjectMeta(&item, params, classified)
 	err = writer.Store(item)
 	if err != nil {
-		return fmt.Errorf("store %s/%s: %v", item.ClassName, item.ID, err)
+		return fmt.Errorf("store %s/%s: %w", item.ClassName, item.ID, err)
 	}
 
 	return nil

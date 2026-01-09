@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,7 +14,6 @@ package t2vbigram
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"os"
 	"regexp"
 	"strings"
@@ -93,10 +92,6 @@ func (m *BigramModule) InitAdditionalPropertiesProvider() error {
 	return nil
 }
 
-func (m *BigramModule) RootHandler() http.Handler {
-	return nil
-}
-
 func (m *BigramModule) VectorizeObject(ctx context.Context, obj *models.Object, cfg moduletools.ClassConfig) ([]float32, models.AdditionalProperties, error) {
 	var text string
 	for _, prop := range obj.Properties.(map[string]interface{}) {
@@ -122,23 +117,26 @@ func ord(letter rune) int {
 	return int(letter)
 }
 
-func stripNonAlphabets(input string) string {
+func stripNonAlphabets(input string) (string, error) {
 	reg, err := regexp.Compile("[^a-zA-Z]+")
 	if err != nil {
-		fmt.Println("Error compiling regex:", err)
+		return "", err
 	}
-	return reg.ReplaceAllString(input, "")
+	return reg.ReplaceAllString(input, ""), nil
 }
 
 func alphabet2Vector(input string) ([]float32, error) {
-	// Strip everything out of the input that is not a letter
+	// Strip everything out of the in that is not a letter
 	// and convert to lower case
-	input = stripNonAlphabets(input)
-	input = strings.ToLower(input)
+	in, err := stripNonAlphabets(input)
+	if err != nil {
+		return nil, err
+	}
+	in = strings.ToLower(in)
 	vector := make([]float32, 26*26)
-	for i := 0; i < len(input)-1; i++ {
-		first := alphabetOrdinal(rune(input[i]))
-		second := alphabetOrdinal(rune(input[i+1]))
+	for i := 0; i < len(in)-1; i++ {
+		first := alphabetOrdinal(rune(in[i]))
+		second := alphabetOrdinal(rune(in[i+1]))
 		index := first*26 + second
 		vector[index] = vector[index] + 1
 	}
@@ -245,7 +243,7 @@ func (m *BigramModule) VectorFromParams(ctx context.Context, params interface{},
 func (m *BigramModule) VectorSearches() map[string]modulecapabilities.VectorForParams[[]float32] {
 	vectorSearches := map[string]modulecapabilities.VectorForParams[[]float32]{}
 
-	vectorSearches["nearText"] = &vectorForParams{m.VectorFromParams}
+	vectorSearches["nearText"] = m.VectorFromParams
 	return vectorSearches
 }
 
@@ -304,18 +302,3 @@ func (m *BigramModule) ValidateClass(ctx context.Context, class *models.Class, c
 }
 
 var _ = modulecapabilities.ClassConfigurator(New())
-
-type vectorForParams struct {
-	fn func(ctx context.Context,
-		params interface{}, className string,
-		findVectorFn modulecapabilities.FindVectorFn[[]float32],
-		cfg moduletools.ClassConfig,
-	) ([]float32, error)
-}
-
-func (v *vectorForParams) VectorForParams(ctx context.Context, params interface{}, className string,
-	findVectorFn modulecapabilities.FindVectorFn[[]float32],
-	cfg moduletools.ClassConfig,
-) ([]float32, error) {
-	return v.fn(ctx, params, className, findVectorFn, cfg)
-}

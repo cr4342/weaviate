@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -16,17 +16,20 @@ package inverted
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"testing"
 
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/weaviate/sroar"
 	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
 	"github.com/weaviate/weaviate/adapters/repos/db/lsmkv"
 	"github.com/weaviate/weaviate/adapters/repos/db/roaringset"
 	"github.com/weaviate/weaviate/entities/additional"
 	"github.com/weaviate/weaviate/entities/cyclemanager"
 	"github.com/weaviate/weaviate/entities/filters"
+	entinverted "github.com/weaviate/weaviate/entities/inverted"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema"
 	"github.com/weaviate/weaviate/usecases/config"
@@ -36,6 +39,7 @@ const (
 	className = "TestClass"
 )
 
+// TODO amourao, check if this is needed for SegmentInverted as well
 func Test_Filters_String(t *testing.T) {
 	dirName := t.TempDir()
 
@@ -83,7 +87,8 @@ func Test_Filters_String(t *testing.T) {
 		require.Nil(t, bWithFrequency.FlushAndSwitch())
 	})
 
-	bitmapFactory := roaringset.NewBitmapFactory(newFakeMaxIDGetter(200), logger)
+	maxDocID := uint64(25)
+	bitmapFactory := roaringset.NewBitmapFactory(roaringset.NewBitmapBufPoolNoop(), newFakeMaxIDGetter(maxDocID))
 
 	searcher := NewSearcher(logger, store, createSchema().GetClass, nil, nil,
 		fakeStopwordDetector{}, 2, func() bool { return false }, "",
@@ -92,8 +97,22 @@ func Test_Filters_String(t *testing.T) {
 	type test struct {
 		name                     string
 		filter                   *filters.LocalFilter
-		expectedListBeforeUpdate helpers.AllowList
-		expectedListAfterUpdate  helpers.AllowList
+		expectedListBeforeUpdate *sroar.Bitmap
+		expectedListAfterUpdate  *sroar.Bitmap
+	}
+
+	createNotTest := func(tt test) test {
+		return test{
+			name: fmt.Sprintf("NOT %s", tt.name),
+			filter: &filters.LocalFilter{
+				Root: &filters.Clause{
+					Operator: filters.OperatorNot,
+					Operands: []filters.Clause{*tt.filter.Root},
+				},
+			},
+			expectedListBeforeUpdate: sroar.Prefill(maxDocID).AndNot(tt.expectedListBeforeUpdate),
+			expectedListAfterUpdate:  sroar.Prefill(maxDocID).AndNot(tt.expectedListAfterUpdate),
+		}
 	}
 
 	tests := []test{
@@ -112,8 +131,8 @@ func Test_Filters_String(t *testing.T) {
 					},
 				},
 			},
-			expectedListBeforeUpdate: helpers.NewAllowList(7, 14),
-			expectedListAfterUpdate:  helpers.NewAllowList(7, 14, 21),
+			expectedListBeforeUpdate: roaringset.NewBitmap(7, 14),
+			expectedListAfterUpdate:  roaringset.NewBitmap(7, 14, 21),
 		},
 		{
 			name: "like operator",
@@ -130,8 +149,8 @@ func Test_Filters_String(t *testing.T) {
 					},
 				},
 			},
-			expectedListBeforeUpdate: helpers.NewAllowList(10, 11, 12, 13, 14, 15, 16),
-			expectedListAfterUpdate:  helpers.NewAllowList(10, 11, 12, 13, 14, 15, 16, 17),
+			expectedListBeforeUpdate: roaringset.NewBitmap(10, 11, 12, 13, 14, 15, 16),
+			expectedListAfterUpdate:  roaringset.NewBitmap(10, 11, 12, 13, 14, 15, 16, 17),
 		},
 		{
 			name: "exact match - or filter",
@@ -164,8 +183,8 @@ func Test_Filters_String(t *testing.T) {
 					},
 				},
 			},
-			expectedListBeforeUpdate: helpers.NewAllowList(7, 8, 14, 16),
-			expectedListAfterUpdate:  helpers.NewAllowList(7, 8, 14, 16, 21),
+			expectedListBeforeUpdate: roaringset.NewBitmap(7, 8, 14, 16),
+			expectedListAfterUpdate:  roaringset.NewBitmap(7, 8, 14, 16, 21),
 		},
 		{
 			name: "exact match - and filter",
@@ -198,8 +217,8 @@ func Test_Filters_String(t *testing.T) {
 					},
 				},
 			},
-			expectedListBeforeUpdate: helpers.NewAllowList(14),
-			expectedListAfterUpdate:  helpers.NewAllowList(14),
+			expectedListBeforeUpdate: roaringset.NewBitmap(14),
+			expectedListAfterUpdate:  roaringset.NewBitmap(14),
 		},
 		{
 			// This test prevents a regression on
@@ -256,18 +275,23 @@ func Test_Filters_String(t *testing.T) {
 			// prior to the fix of gh-1770 the second AND operand was ignored due to
 			// a  missing hash in the merge and we would get results here, when we
 			// shouldn't
-			expectedListBeforeUpdate: helpers.NewAllowList(),
-			expectedListAfterUpdate:  helpers.NewAllowList(),
+			expectedListBeforeUpdate: roaringset.NewBitmap(),
+			expectedListAfterUpdate:  roaringset.NewBitmap(),
 		},
 	}
+	notTests := make([]test, len(tests))
+	for i := range tests {
+		notTests[i] = createNotTest(tests[i])
+	}
 
-	for _, test := range tests {
+	for _, test := range append(tests, notTests...) {
 		t.Run(test.name, func(t *testing.T) {
 			t.Run("before update", func(t *testing.T) {
 				res, err := searcher.DocIDs(context.Background(), test.filter,
 					additional.Properties{}, className)
 				assert.Nil(t, err)
-				assert.Equal(t, test.expectedListBeforeUpdate.Slice(), res.Slice())
+				assert.ElementsMatch(t, test.expectedListBeforeUpdate.ToArray(), res.Slice())
+				res.Close()
 			})
 
 			t.Run("update", func(t *testing.T) {
@@ -289,19 +313,19 @@ func Test_Filters_String(t *testing.T) {
 				res, err := searcher.DocIDs(context.Background(), test.filter,
 					additional.Properties{}, className)
 				assert.Nil(t, err)
-				assert.Equal(t, test.expectedListAfterUpdate.Slice(), res.Slice())
+				assert.ElementsMatch(t, test.expectedListAfterUpdate.ToArray(), res.Slice())
+				res.Close()
 			})
 
-			t.Run("restore inverted index, so test suite can be run again",
-				func(t *testing.T) {
-					idsMapValues := idsToBinaryMapValues([]uint64{21})
-					require.Nil(t, bWithFrequency.MapDeleteKey([]byte("modulo-7"),
-						idsMapValues[0].Key))
+			t.Run("restore inverted index, so test suite can be run again", func(t *testing.T) {
+				idsMapValues := idsToBinaryMapValues([]uint64{21})
+				require.Nil(t, bWithFrequency.MapDeleteKey([]byte("modulo-7"),
+					idsMapValues[0].Key))
 
-					idsMapValues = idsToBinaryMapValues([]uint64{17})
-					require.Nil(t, bWithFrequency.MapDeleteKey([]byte("modulo-17"),
-						idsMapValues[0].Key))
-				})
+				idsMapValues = idsToBinaryMapValues([]uint64{17})
+				require.Nil(t, bWithFrequency.MapDeleteKey([]byte("modulo-17"),
+					idsMapValues[0].Key))
+			})
 		})
 	}
 }
@@ -317,7 +341,7 @@ func Test_Filters_Int(t *testing.T) {
 	require.NoError(t, err)
 	defer store.Shutdown(context.Background())
 
-	maxDocID := uint64(21)
+	maxDocID := uint64(25)
 	fakeInvertedIndex := []struct {
 		val int64
 		ids []uint64
@@ -339,7 +363,7 @@ func Test_Filters_Int(t *testing.T) {
 		{val: 16, ids: []uint64{16}},
 	}
 
-	bitmapFactory := roaringset.NewBitmapFactory(newFakeMaxIDGetter(maxDocID), logger)
+	bitmapFactory := roaringset.NewBitmapFactory(roaringset.NewBitmapBufPoolNoop(), newFakeMaxIDGetter(maxDocID))
 	searcher := NewSearcher(logger, store, createSchema().GetClass, nil, nil,
 		fakeStopwordDetector{}, 2, func() bool { return false }, "",
 		config.DefaultQueryNestedCrossReferenceLimit, bitmapFactory)
@@ -347,8 +371,21 @@ func Test_Filters_Int(t *testing.T) {
 	type test struct {
 		name                     string
 		filter                   *filters.LocalFilter
-		expectedListBeforeUpdate []uint64
-		expectedListAfterUpdate  []uint64
+		expectedListBeforeUpdate *sroar.Bitmap
+		expectedListAfterUpdate  *sroar.Bitmap
+	}
+	createNotTest := func(tt test) test {
+		return test{
+			name: fmt.Sprintf("NOT %s", tt.name),
+			filter: &filters.LocalFilter{
+				Root: &filters.Clause{
+					Operator: filters.OperatorNot,
+					Operands: []filters.Clause{*tt.filter.Root},
+				},
+			},
+			expectedListBeforeUpdate: sroar.Prefill(maxDocID).AndNot(tt.expectedListBeforeUpdate),
+			expectedListAfterUpdate:  sroar.Prefill(maxDocID).AndNot(tt.expectedListAfterUpdate),
+		}
 	}
 
 	t.Run("strategy set", func(t *testing.T) {
@@ -361,7 +398,7 @@ func Test_Filters_Int(t *testing.T) {
 		t.Run("import data", func(t *testing.T) {
 			for _, idx := range fakeInvertedIndex {
 				idValues := idsToBinaryList(idx.ids)
-				valueBytes, err := LexicographicallySortableInt64(idx.val)
+				valueBytes, err := entinverted.LexicographicallySortableInt64(idx.val)
 				require.NoError(t, err)
 				require.NoError(t, bucket.SetAdd(valueBytes, idValues))
 			}
@@ -385,8 +422,8 @@ func Test_Filters_Int(t *testing.T) {
 						},
 					},
 				},
-				expectedListBeforeUpdate: []uint64{7, 14},
-				expectedListAfterUpdate:  []uint64{7, 14, 21},
+				expectedListBeforeUpdate: roaringset.NewBitmap(7, 14),
+				expectedListAfterUpdate:  roaringset.NewBitmap(7, 14, 21),
 			},
 			{
 				name: "not equal",
@@ -404,8 +441,8 @@ func Test_Filters_Int(t *testing.T) {
 					},
 				},
 				// For NotEqual, all doc ids not matching will be returned, up to `maxDocID`
-				expectedListBeforeUpdate: notEqualsExpectedResults(maxDocID, 13),
-				expectedListAfterUpdate:  notEqualsExpectedResults(maxDocID, 13),
+				expectedListBeforeUpdate: sroar.Prefill(maxDocID).AndNot(roaringset.NewBitmap(13)),
+				expectedListAfterUpdate:  sroar.Prefill(maxDocID).AndNot(roaringset.NewBitmap(13)),
 			},
 			{
 				name: "exact match - or filter",
@@ -438,8 +475,8 @@ func Test_Filters_Int(t *testing.T) {
 						},
 					},
 				},
-				expectedListBeforeUpdate: []uint64{7, 8, 14, 16},
-				expectedListAfterUpdate:  []uint64{7, 8, 14, 16, 21},
+				expectedListBeforeUpdate: roaringset.NewBitmap(7, 8, 14, 16),
+				expectedListAfterUpdate:  roaringset.NewBitmap(7, 8, 14, 16, 21),
 			},
 			{
 				name: "exact match - and filter",
@@ -472,8 +509,8 @@ func Test_Filters_Int(t *testing.T) {
 						},
 					},
 				},
-				expectedListBeforeUpdate: []uint64{14},
-				expectedListAfterUpdate:  []uint64{14},
+				expectedListBeforeUpdate: roaringset.NewBitmap(14),
+				expectedListAfterUpdate:  roaringset.NewBitmap(14),
 			},
 			{
 				name: "range match - or filter",
@@ -506,8 +543,8 @@ func Test_Filters_Int(t *testing.T) {
 						},
 					},
 				},
-				expectedListBeforeUpdate: []uint64{2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 15, 16},
-				expectedListAfterUpdate:  []uint64{2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 15, 16, 21},
+				expectedListBeforeUpdate: roaringset.NewBitmap(2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 15, 16),
+				expectedListAfterUpdate:  roaringset.NewBitmap(2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 15, 16, 21),
 			},
 			{
 				name: "range match - and filter",
@@ -540,22 +577,27 @@ func Test_Filters_Int(t *testing.T) {
 						},
 					},
 				},
-				expectedListBeforeUpdate: []uint64{7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
-				expectedListAfterUpdate:  []uint64{7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 21},
+				expectedListBeforeUpdate: roaringset.NewBitmap(7, 8, 9, 10, 11, 12, 13, 14, 15, 16),
+				expectedListAfterUpdate:  roaringset.NewBitmap(7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 21),
 			},
 		}
+		notTests := make([]test, len(tests))
+		for i := range tests {
+			notTests[i] = createNotTest(tests[i])
+		}
 
-		for _, test := range tests {
+		for _, test := range append(tests, notTests...) {
 			t.Run(test.name, func(t *testing.T) {
 				t.Run("before update", func(t *testing.T) {
 					res, err := searcher.DocIDs(context.Background(), test.filter,
 						additional.Properties{}, className)
 					assert.NoError(t, err)
-					assert.Equal(t, test.expectedListBeforeUpdate, res.Slice())
+					assert.ElementsMatch(t, test.expectedListBeforeUpdate.ToArray(), res.Slice())
+					res.Close()
 				})
 
 				t.Run("update", func(t *testing.T) {
-					valueBytes, _ := LexicographicallySortableInt64(7)
+					valueBytes, _ := entinverted.LexicographicallySortableInt64(7)
 					idsBinary := idsToBinaryList([]uint64{21})
 					require.Nil(t, bucket.SetAdd(valueBytes, idsBinary))
 				})
@@ -564,12 +606,13 @@ func Test_Filters_Int(t *testing.T) {
 					res, err := searcher.DocIDs(context.Background(), test.filter,
 						additional.Properties{}, className)
 					assert.NoError(t, err)
-					assert.Equal(t, test.expectedListAfterUpdate, res.Slice())
+					assert.ElementsMatch(t, test.expectedListAfterUpdate.ToArray(), res.Slice())
+					res.Close()
 				})
 
 				t.Run("restore inverted index, so we can run test suite again", func(t *testing.T) {
 					idsList := idsToBinaryList([]uint64{21})
-					valueBytes, _ := LexicographicallySortableInt64(7)
+					valueBytes, _ := entinverted.LexicographicallySortableInt64(7)
 					require.NoError(t, bucket.SetDeleteSingle(valueBytes, idsList[0]))
 				})
 			})
@@ -579,13 +622,15 @@ func Test_Filters_Int(t *testing.T) {
 	t.Run("strategy roaringset", func(t *testing.T) {
 		propName := "inverted-without-frequency-roaringset"
 		bucketName := helpers.BucketFromPropNameLSM(propName)
-		require.NoError(t, store.CreateOrLoadBucket(context.Background(),
-			bucketName, lsmkv.WithStrategy(lsmkv.StrategyRoaringSet)))
+		require.NoError(t, store.CreateOrLoadBucket(context.Background(), bucketName,
+			lsmkv.WithStrategy(lsmkv.StrategyRoaringSet),
+			lsmkv.WithBitmapBufPool(roaringset.NewBitmapBufPoolNoop()),
+		))
 		bucket := store.Bucket(bucketName)
 
 		t.Run("import data", func(t *testing.T) {
 			for _, idx := range fakeInvertedIndex {
-				valueBytes, err := LexicographicallySortableInt64(idx.val)
+				valueBytes, err := entinverted.LexicographicallySortableInt64(idx.val)
 				require.NoError(t, err)
 				require.NoError(t, bucket.RoaringSetAddList(valueBytes, idx.ids))
 			}
@@ -609,8 +654,8 @@ func Test_Filters_Int(t *testing.T) {
 						},
 					},
 				},
-				expectedListBeforeUpdate: []uint64{7, 14},
-				expectedListAfterUpdate:  []uint64{7, 14, 21},
+				expectedListBeforeUpdate: roaringset.NewBitmap(7, 14),
+				expectedListAfterUpdate:  roaringset.NewBitmap(7, 14, 21),
 			},
 			{
 				name: "not equal",
@@ -628,8 +673,8 @@ func Test_Filters_Int(t *testing.T) {
 					},
 				},
 				// For NotEqual, all doc ids not matching will be returned, up to `maxDocID`
-				expectedListBeforeUpdate: notEqualsExpectedResults(maxDocID, 13),
-				expectedListAfterUpdate:  notEqualsExpectedResults(maxDocID, 13),
+				expectedListBeforeUpdate: sroar.Prefill(maxDocID).AndNot(roaringset.NewBitmap(13)),
+				expectedListAfterUpdate:  sroar.Prefill(maxDocID).AndNot(roaringset.NewBitmap(13)),
 			},
 			{
 				name: "exact match - or filter",
@@ -662,8 +707,8 @@ func Test_Filters_Int(t *testing.T) {
 						},
 					},
 				},
-				expectedListBeforeUpdate: []uint64{7, 8, 14, 16},
-				expectedListAfterUpdate:  []uint64{7, 8, 14, 16, 21},
+				expectedListBeforeUpdate: roaringset.NewBitmap(7, 8, 14, 16),
+				expectedListAfterUpdate:  roaringset.NewBitmap(7, 8, 14, 16, 21),
 			},
 			{
 				name: "exact match - and filter",
@@ -696,8 +741,8 @@ func Test_Filters_Int(t *testing.T) {
 						},
 					},
 				},
-				expectedListBeforeUpdate: []uint64{14},
-				expectedListAfterUpdate:  []uint64{14},
+				expectedListBeforeUpdate: roaringset.NewBitmap(14),
+				expectedListAfterUpdate:  roaringset.NewBitmap(14),
 			},
 			{
 				name: "range match - or filter",
@@ -730,8 +775,8 @@ func Test_Filters_Int(t *testing.T) {
 						},
 					},
 				},
-				expectedListBeforeUpdate: []uint64{2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 15, 16},
-				expectedListAfterUpdate:  []uint64{2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 15, 16, 21},
+				expectedListBeforeUpdate: roaringset.NewBitmap(2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 15, 16),
+				expectedListAfterUpdate:  roaringset.NewBitmap(2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 15, 16, 21),
 			},
 			{
 				name: "range match - and filter",
@@ -764,22 +809,27 @@ func Test_Filters_Int(t *testing.T) {
 						},
 					},
 				},
-				expectedListBeforeUpdate: []uint64{7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
-				expectedListAfterUpdate:  []uint64{7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 21},
+				expectedListBeforeUpdate: roaringset.NewBitmap(7, 8, 9, 10, 11, 12, 13, 14, 15, 16),
+				expectedListAfterUpdate:  roaringset.NewBitmap(7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 21),
 			},
 		}
+		notTests := make([]test, len(tests))
+		for i := range tests {
+			notTests[i] = createNotTest(tests[i])
+		}
 
-		for _, test := range tests {
+		for _, test := range append(tests, notTests...) {
 			t.Run(test.name, func(t *testing.T) {
 				t.Run("before update", func(t *testing.T) {
 					res, err := searcher.DocIDs(context.Background(), test.filter,
 						additional.Properties{}, className)
 					assert.NoError(t, err)
-					assert.Equal(t, test.expectedListBeforeUpdate, res.Slice())
+					assert.ElementsMatch(t, test.expectedListBeforeUpdate.ToArray(), res.Slice())
+					res.Close()
 				})
 
 				t.Run("update", func(t *testing.T) {
-					valueBytes, _ := LexicographicallySortableInt64(7)
+					valueBytes, _ := entinverted.LexicographicallySortableInt64(7)
 					require.Nil(t, bucket.RoaringSetAddOne(valueBytes, 21))
 				})
 
@@ -787,11 +837,12 @@ func Test_Filters_Int(t *testing.T) {
 					res, err := searcher.DocIDs(context.Background(), test.filter,
 						additional.Properties{}, className)
 					assert.NoError(t, err)
-					assert.Equal(t, test.expectedListAfterUpdate, res.Slice())
+					assert.ElementsMatch(t, test.expectedListAfterUpdate.ToArray(), res.Slice())
+					res.Close()
 				})
 
 				t.Run("restore inverted index, so we can run test suite again", func(t *testing.T) {
-					valueBytes, _ := LexicographicallySortableInt64(7)
+					valueBytes, _ := entinverted.LexicographicallySortableInt64(7)
 					require.NoError(t, bucket.RoaringSetRemoveOne(valueBytes, 21))
 				})
 			})
@@ -799,224 +850,251 @@ func Test_Filters_Int(t *testing.T) {
 	})
 
 	t.Run("strategy roaringsetrange", func(t *testing.T) {
-		propName := "inverted-without-frequency-roaringsetrange"
-		bucketName := helpers.BucketRangeableFromPropNameLSM(propName)
-		require.NoError(t, store.CreateOrLoadBucket(context.Background(),
-			bucketName, lsmkv.WithStrategy(lsmkv.StrategyRoaringSetRange)))
-		bucket := store.Bucket(bucketName)
+		run := func(t *testing.T, propName string, bucketName string) {
+			bucket := store.Bucket(bucketName)
 
-		t.Run("import data", func(t *testing.T) {
-			for _, idx := range fakeInvertedIndex {
-				valueBytes, err := LexicographicallySortableInt64(idx.val)
-				require.NoError(t, err)
-				require.NoError(t, bucket.RoaringSetRangeAdd(binary.BigEndian.Uint64(valueBytes), idx.ids...))
+			t.Run("import data", func(t *testing.T) {
+				for _, idx := range fakeInvertedIndex {
+					valueBytes, err := entinverted.LexicographicallySortableInt64(idx.val)
+					require.NoError(t, err)
+					require.NoError(t, bucket.RoaringSetRangeAdd(binary.BigEndian.Uint64(valueBytes), idx.ids...))
+				}
+
+				require.Nil(t, bucket.FlushAndSwitch())
+			})
+
+			tests := []test{
+				{
+					name: "exact match - single level",
+					filter: &filters.LocalFilter{
+						Root: &filters.Clause{
+							Operator: filters.OperatorEqual,
+							On: &filters.Path{
+								Class:    "foo",
+								Property: schema.PropertyName(propName),
+							},
+							Value: &filters.Value{
+								Value: 7,
+								Type:  schema.DataTypeInt,
+							},
+						},
+					},
+					expectedListBeforeUpdate: roaringset.NewBitmap(7),
+					expectedListAfterUpdate:  roaringset.NewBitmap(7, 21),
+				},
+				{
+					name: "not equal",
+					filter: &filters.LocalFilter{
+						Root: &filters.Clause{
+							Operator: filters.OperatorNotEqual,
+							On: &filters.Path{
+								Class:    "foo",
+								Property: schema.PropertyName(propName),
+							},
+							Value: &filters.Value{
+								Value: 13,
+								Type:  schema.DataTypeInt,
+							},
+						},
+					},
+					expectedListBeforeUpdate: roaringset.NewBitmap(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16),
+					expectedListAfterUpdate:  roaringset.NewBitmap(2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 21),
+				},
+				{
+					name: "exact match - or filter",
+					filter: &filters.LocalFilter{
+						Root: &filters.Clause{
+							Operator: filters.OperatorOr,
+							Operands: []filters.Clause{
+								{
+									Operator: filters.OperatorEqual,
+									On: &filters.Path{
+										Class:    "foo",
+										Property: schema.PropertyName(propName),
+									},
+									Value: &filters.Value{
+										Value: 7,
+										Type:  schema.DataTypeInt,
+									},
+								},
+								{
+									Operator: filters.OperatorEqual,
+									On: &filters.Path{
+										Class:    "foo",
+										Property: schema.PropertyName(propName),
+									},
+									Value: &filters.Value{
+										Value: 8,
+										Type:  schema.DataTypeInt,
+									},
+								},
+							},
+						},
+					},
+					expectedListBeforeUpdate: roaringset.NewBitmap(7, 8),
+					expectedListAfterUpdate:  roaringset.NewBitmap(7, 8, 21),
+				},
+				{
+					name: "exact match - and filter",
+					filter: &filters.LocalFilter{
+						Root: &filters.Clause{
+							Operator: filters.OperatorAnd,
+							Operands: []filters.Clause{
+								{
+									Operator: filters.OperatorEqual,
+									On: &filters.Path{
+										Class:    "foo",
+										Property: schema.PropertyName(propName),
+									},
+									Value: &filters.Value{
+										Value: 7,
+										Type:  schema.DataTypeInt,
+									},
+								},
+								{
+									Operator: filters.OperatorEqual,
+									On: &filters.Path{
+										Class:    "foo",
+										Property: schema.PropertyName(propName),
+									},
+									Value: &filters.Value{
+										Value: 14,
+										Type:  schema.DataTypeInt,
+									},
+								},
+							},
+						},
+					},
+					expectedListBeforeUpdate: roaringset.NewBitmap(),
+					expectedListAfterUpdate:  roaringset.NewBitmap(),
+				},
+				{
+					name: "range match - or filter",
+					filter: &filters.LocalFilter{
+						Root: &filters.Clause{
+							Operator: filters.OperatorOr,
+							Operands: []filters.Clause{
+								{
+									Operator: filters.OperatorLessThanEqual,
+									On: &filters.Path{
+										Class:    "foo",
+										Property: schema.PropertyName(propName),
+									},
+									Value: &filters.Value{
+										Value: 7,
+										Type:  schema.DataTypeInt,
+									},
+								},
+								{
+									Operator: filters.OperatorGreaterThan,
+									On: &filters.Path{
+										Class:    "foo",
+										Property: schema.PropertyName(propName),
+									},
+									Value: &filters.Value{
+										Value: 14,
+										Type:  schema.DataTypeInt,
+									},
+								},
+							},
+						},
+					},
+					expectedListBeforeUpdate: roaringset.NewBitmap(2, 3, 4, 5, 6, 7, 15, 16),
+					expectedListAfterUpdate:  roaringset.NewBitmap(2, 3, 4, 5, 6, 7, 15, 16, 21),
+				},
+				{
+					name: "range match - and filter",
+					filter: &filters.LocalFilter{
+						Root: &filters.Clause{
+							Operator: filters.OperatorAnd,
+							Operands: []filters.Clause{
+								{
+									Operator: filters.OperatorGreaterThanEqual,
+									On: &filters.Path{
+										Class:    "foo",
+										Property: schema.PropertyName(propName),
+									},
+									Value: &filters.Value{
+										Value: 7,
+										Type:  schema.DataTypeInt,
+									},
+								},
+								{
+									Operator: filters.OperatorLessThan,
+									On: &filters.Path{
+										Class:    "foo",
+										Property: schema.PropertyName(propName),
+									},
+									Value: &filters.Value{
+										Value: 14,
+										Type:  schema.DataTypeInt,
+									},
+								},
+							},
+						},
+					},
+					expectedListBeforeUpdate: roaringset.NewBitmap(7, 8, 9, 10, 11, 12, 13),
+					expectedListAfterUpdate:  roaringset.NewBitmap(7, 8, 9, 10, 11, 12, 13, 21),
+				},
+			}
+			notTests := make([]test, len(tests))
+			for i := range tests {
+				notTests[i] = createNotTest(tests[i])
 			}
 
-			require.Nil(t, bucket.FlushAndSwitch())
+			for _, test := range append(tests, notTests...) {
+				t.Run(test.name, func(t *testing.T) {
+					t.Run("before update", func(t *testing.T) {
+						res, err := searcher.DocIDs(context.Background(), test.filter,
+							additional.Properties{}, className)
+						assert.NoError(t, err)
+						assert.ElementsMatch(t, test.expectedListBeforeUpdate.ToArray(), res.Slice())
+						res.Close()
+					})
+
+					t.Run("update", func(t *testing.T) {
+						valueBytes, _ := entinverted.LexicographicallySortableInt64(7)
+						require.Nil(t, bucket.RoaringSetRangeAdd(binary.BigEndian.Uint64(valueBytes), 21))
+					})
+
+					t.Run("after update", func(t *testing.T) {
+						res, err := searcher.DocIDs(context.Background(), test.filter,
+							additional.Properties{}, className)
+						assert.NoError(t, err)
+						assert.ElementsMatch(t, test.expectedListAfterUpdate.ToArray(), res.Slice())
+						res.Close()
+					})
+
+					t.Run("restore inverted index, so we can run test suite again", func(t *testing.T) {
+						valueBytes, _ := entinverted.LexicographicallySortableInt64(7)
+						require.NoError(t, bucket.RoaringSetRangeRemove(binary.BigEndian.Uint64(valueBytes), 21))
+					})
+				})
+			}
+		}
+
+		t.Run("segments on disk", func(t *testing.T) {
+			propName := "inverted-roaringsetrange-on-disk"
+			bucketName := helpers.BucketRangeableFromPropNameLSM(propName)
+			err := store.CreateOrLoadBucket(context.Background(), bucketName,
+				lsmkv.WithStrategy(lsmkv.StrategyRoaringSetRange))
+			require.NoError(t, err)
+
+			run(t, propName, bucketName)
 		})
 
-		tests := []test{
-			{
-				name: "exact match - single level",
-				filter: &filters.LocalFilter{
-					Root: &filters.Clause{
-						Operator: filters.OperatorEqual,
-						On: &filters.Path{
-							Class:    "foo",
-							Property: schema.PropertyName(propName),
-						},
-						Value: &filters.Value{
-							Value: 7,
-							Type:  schema.DataTypeInt,
-						},
-					},
-				},
-				expectedListBeforeUpdate: []uint64{7},
-				expectedListAfterUpdate:  []uint64{7, 21},
-			},
-			{
-				name: "not equal",
-				filter: &filters.LocalFilter{
-					Root: &filters.Clause{
-						Operator: filters.OperatorNotEqual,
-						On: &filters.Path{
-							Class:    "foo",
-							Property: schema.PropertyName(propName),
-						},
-						Value: &filters.Value{
-							Value: 13,
-							Type:  schema.DataTypeInt,
-						},
-					},
-				},
-				expectedListBeforeUpdate: []uint64{2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16},
-				expectedListAfterUpdate:  []uint64{2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 21},
-			},
-			{
-				name: "exact match - or filter",
-				filter: &filters.LocalFilter{
-					Root: &filters.Clause{
-						Operator: filters.OperatorOr,
-						Operands: []filters.Clause{
-							{
-								Operator: filters.OperatorEqual,
-								On: &filters.Path{
-									Class:    "foo",
-									Property: schema.PropertyName(propName),
-								},
-								Value: &filters.Value{
-									Value: 7,
-									Type:  schema.DataTypeInt,
-								},
-							},
-							{
-								Operator: filters.OperatorEqual,
-								On: &filters.Path{
-									Class:    "foo",
-									Property: schema.PropertyName(propName),
-								},
-								Value: &filters.Value{
-									Value: 8,
-									Type:  schema.DataTypeInt,
-								},
-							},
-						},
-					},
-				},
-				expectedListBeforeUpdate: []uint64{7, 8},
-				expectedListAfterUpdate:  []uint64{7, 8, 21},
-			},
-			{
-				name: "exact match - and filter",
-				filter: &filters.LocalFilter{
-					Root: &filters.Clause{
-						Operator: filters.OperatorAnd,
-						Operands: []filters.Clause{
-							{
-								Operator: filters.OperatorEqual,
-								On: &filters.Path{
-									Class:    "foo",
-									Property: schema.PropertyName(propName),
-								},
-								Value: &filters.Value{
-									Value: 7,
-									Type:  schema.DataTypeInt,
-								},
-							},
-							{
-								Operator: filters.OperatorEqual,
-								On: &filters.Path{
-									Class:    "foo",
-									Property: schema.PropertyName(propName),
-								},
-								Value: &filters.Value{
-									Value: 14,
-									Type:  schema.DataTypeInt,
-								},
-							},
-						},
-					},
-				},
-				expectedListBeforeUpdate: []uint64{},
-				expectedListAfterUpdate:  []uint64{},
-			},
-			{
-				name: "range match - or filter",
-				filter: &filters.LocalFilter{
-					Root: &filters.Clause{
-						Operator: filters.OperatorOr,
-						Operands: []filters.Clause{
-							{
-								Operator: filters.OperatorLessThanEqual,
-								On: &filters.Path{
-									Class:    "foo",
-									Property: schema.PropertyName(propName),
-								},
-								Value: &filters.Value{
-									Value: 7,
-									Type:  schema.DataTypeInt,
-								},
-							},
-							{
-								Operator: filters.OperatorGreaterThan,
-								On: &filters.Path{
-									Class:    "foo",
-									Property: schema.PropertyName(propName),
-								},
-								Value: &filters.Value{
-									Value: 14,
-									Type:  schema.DataTypeInt,
-								},
-							},
-						},
-					},
-				},
-				expectedListBeforeUpdate: []uint64{2, 3, 4, 5, 6, 7, 15, 16},
-				expectedListAfterUpdate:  []uint64{2, 3, 4, 5, 6, 7, 15, 16, 21},
-			},
-			{
-				name: "range match - and filter",
-				filter: &filters.LocalFilter{
-					Root: &filters.Clause{
-						Operator: filters.OperatorAnd,
-						Operands: []filters.Clause{
-							{
-								Operator: filters.OperatorGreaterThanEqual,
-								On: &filters.Path{
-									Class:    "foo",
-									Property: schema.PropertyName(propName),
-								},
-								Value: &filters.Value{
-									Value: 7,
-									Type:  schema.DataTypeInt,
-								},
-							},
-							{
-								Operator: filters.OperatorLessThan,
-								On: &filters.Path{
-									Class:    "foo",
-									Property: schema.PropertyName(propName),
-								},
-								Value: &filters.Value{
-									Value: 14,
-									Type:  schema.DataTypeInt,
-								},
-							},
-						},
-					},
-				},
-				expectedListBeforeUpdate: []uint64{7, 8, 9, 10, 11, 12, 13},
-				expectedListAfterUpdate:  []uint64{7, 8, 9, 10, 11, 12, 13, 21},
-			},
-		}
+		t.Run("segment in memory", func(t *testing.T) {
+			propName := "inverted-roaringsetrange-in-memory"
+			bucketName := helpers.BucketRangeableFromPropNameLSM(propName)
+			err := store.CreateOrLoadBucket(context.Background(), bucketName,
+				lsmkv.WithStrategy(lsmkv.StrategyRoaringSetRange),
+				lsmkv.WithKeepSegmentsInMemory(true),
+				lsmkv.WithBitmapBufPool(roaringset.NewBitmapBufPoolNoop()),
+			)
+			require.NoError(t, err)
 
-		for _, test := range tests {
-			t.Run(test.name, func(t *testing.T) {
-				t.Run("before update", func(t *testing.T) {
-					res, err := searcher.DocIDs(context.Background(), test.filter,
-						additional.Properties{}, className)
-					assert.NoError(t, err)
-					assert.Equal(t, test.expectedListBeforeUpdate, res.Slice())
-				})
-
-				t.Run("update", func(t *testing.T) {
-					valueBytes, _ := LexicographicallySortableInt64(7)
-					require.Nil(t, bucket.RoaringSetRangeAdd(binary.BigEndian.Uint64(valueBytes), 21))
-				})
-
-				t.Run("after update", func(t *testing.T) {
-					res, err := searcher.DocIDs(context.Background(), test.filter,
-						additional.Properties{}, className)
-					assert.NoError(t, err)
-					assert.Equal(t, test.expectedListAfterUpdate, res.Slice())
-				})
-
-				t.Run("restore inverted index, so we can run test suite again", func(t *testing.T) {
-					valueBytes, _ := LexicographicallySortableInt64(7)
-					require.NoError(t, bucket.RoaringSetRangeRemove(binary.BigEndian.Uint64(valueBytes), 21))
-				})
-			})
-		}
+			run(t, propName, bucketName)
+		})
 	})
 }
 
@@ -1055,7 +1133,7 @@ func Test_Filters_String_DuplicateEntriesInAnd(t *testing.T) {
 		require.Nil(t, bWithFrequency.FlushAndSwitch())
 	})
 
-	bitmapFactory := roaringset.NewBitmapFactory(newFakeMaxIDGetter(200), logger)
+	bitmapFactory := roaringset.NewBitmapFactory(roaringset.NewBitmapBufPoolNoop(), newFakeMaxIDGetter(200))
 
 	searcher := NewSearcher(logger, store, createSchema().GetClass, nil, nil,
 		fakeStopwordDetector{}, 2, func() bool { return false }, "",
@@ -1112,6 +1190,7 @@ func Test_Filters_String_DuplicateEntriesInAnd(t *testing.T) {
 					additional.Properties{}, className)
 				assert.Nil(t, err)
 				assert.Equal(t, test.expectedListBeforeUpdate.Slice(), res.Slice())
+				res.Close()
 			})
 
 			t.Run("update", func(t *testing.T) {
@@ -1133,6 +1212,7 @@ func Test_Filters_String_DuplicateEntriesInAnd(t *testing.T) {
 					additional.Properties{}, className)
 				assert.Nil(t, err)
 				assert.Equal(t, test.expectedListAfterUpdate.Slice(), res.Slice())
+				res.Close()
 			})
 
 			t.Run("restore inverted index, so we can run test suite again",
@@ -1204,7 +1284,22 @@ func createSchema() *schema.Schema {
 							IndexRangeFilters: &vFalse,
 						},
 						{
-							Name:              "inverted-without-frequency-roaringsetrange",
+							Name:              "inverted-text-roaringset",
+							DataType:          schema.DataTypeText.PropString(),
+							Tokenization:      models.PropertyTokenizationField,
+							IndexFilterable:   &vTrue,
+							IndexSearchable:   &vFalse,
+							IndexRangeFilters: &vFalse,
+						},
+						{
+							Name:              "inverted-roaringsetrange-on-disk",
+							DataType:          schema.DataTypeInt.PropString(),
+							IndexFilterable:   &vFalse,
+							IndexSearchable:   &vFalse,
+							IndexRangeFilters: &vTrue,
+						},
+						{
+							Name:              "inverted-roaringsetrange-in-memory",
 							DataType:          schema.DataTypeInt.PropString(),
 							IndexFilterable:   &vFalse,
 							IndexSearchable:   &vFalse,
@@ -1219,14 +1314,4 @@ func createSchema() *schema.Schema {
 
 func newFakeMaxIDGetter(maxID uint64) func() uint64 {
 	return func() uint64 { return maxID }
-}
-
-func notEqualsExpectedResults(maxID uint64, skip uint64) []uint64 {
-	allow := make([]uint64, 0, maxID)
-	for i := uint64(0); i < maxID; i++ {
-		if i != skip {
-			allow = append(allow, i)
-		}
-	}
-	return allow
 }

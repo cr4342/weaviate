@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,13 +14,12 @@ package explore
 import (
 	"context"
 	"fmt"
-	"net/http"
 
-	"github.com/weaviate/weaviate/entities/dto"
+	"github.com/tailor-platform/graphql"
 
-	"github.com/tailor-inc/graphql"
 	"github.com/weaviate/weaviate/adapters/handlers/graphql/descriptions"
 	testhelper "github.com/weaviate/weaviate/adapters/handlers/graphql/test/helper"
+	"github.com/weaviate/weaviate/entities/dto"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/modulecapabilities"
 	"github.com/weaviate/weaviate/entities/moduletools"
@@ -42,8 +41,16 @@ type fakeModulesProvider struct{}
 
 type fakeAuthorizer struct{}
 
-func (a *fakeAuthorizer) Authorize(principal *models.Principal, verb string, resource ...string) error {
+func (a *fakeAuthorizer) Authorize(ctx context.Context, principal *models.Principal, verb string, resource ...string) error {
 	return nil
+}
+
+func (a *fakeAuthorizer) AuthorizeSilent(ctx context.Context, principal *models.Principal, verb string, resource ...string) error {
+	return nil
+}
+
+func (a *fakeAuthorizer) FilterAuthorizedResources(ctx context.Context, principal *models.Principal, verb string, resources ...string) ([]string, error) {
+	return resources, nil
 }
 
 func getFakeAuthorizer() authorization.Authorizer {
@@ -159,10 +166,6 @@ func (m *nearCustomTextModule) Name() string {
 }
 
 func (m *nearCustomTextModule) Init(params moduletools.ModuleInitParams) error {
-	return nil
-}
-
-func (m *nearCustomTextModule) RootHandler() http.Handler {
 	return nil
 }
 

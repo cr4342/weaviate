@@ -9,6 +9,7 @@ export GO111MODULE=on
 export LOG_LEVEL=${LOG_LEVEL:-"debug"}
 export LOG_FORMAT=${LOG_FORMAT:-"text"}
 export PROMETHEUS_MONITORING_ENABLED=${PROMETHEUS_MONITORING_ENABLED:-"true"}
+export PROMETHEUS_MONITORING_PORT=${PROMETHEUS_MONITORING_PORT:-"2112"}
 export GO_BLOCK_PROFILE_RATE=${GO_BLOCK_PROFILE_RATE:-"20"}
 export GO_MUTEX_PROFILE_FRACTION=${GO_MUTEX_PROFILE_FRACTION:-"20"}
 export PERSISTENCE_DATA_PATH=${PERSISTENCE_DATA_PATH:-"./data"}
@@ -19,7 +20,8 @@ export TRACK_VECTOR_DIMENSIONS=true
 export CLUSTER_HOSTNAME=${CLUSTER_HOSTNAME:-"weaviate-0"}
 export GPT4ALL_INFERENCE_API="http://localhost:8010"
 export DISABLE_TELEMETRY=true # disable telemetry for local development
-
+export PERSISTENCE_HNSW_SNAPSHOT_INTERVAL_SECONDS=${PERSISTENCE_HNSW_SNAPSHOT_INTERVAL_SECONDS:-"300"}
+export EXPERIMENTAL_HFRESH_ENABLED=true
 # inject build info into binaries.
 GIT_REVISION=$(git rev-parse --short HEAD)
 GIT_BRANCH=$(git rev-parse --abbrev-ref HEAD)
@@ -48,15 +50,21 @@ case $CONFIG in
   ;;
 
   local-single-node)
+      CONTEXTIONARY_URL=localhost:9999 \
       AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true \
       PERSISTENCE_DATA_PATH="./data-weaviate-0" \
       BACKUP_FILESYSTEM_PATH="${PWD}/backups-weaviate-0" \
-      ENABLE_MODULES="backup-filesystem" \
+      DEFAULT_VECTORIZER_MODULE=text2vec-contextionary \
+      ENABLE_MODULES="text2vec-contextionary,backup-filesystem" \
       PROMETHEUS_MONITORING_PORT="2112" \
+      PROMETHEUS_MONITORING_METRIC_NAMESPACE="weaviate" \
       CLUSTER_IN_LOCALHOST=true \
       CLUSTER_GOSSIP_BIND_PORT="7100" \
       CLUSTER_DATA_BIND_PORT="7101" \
       RAFT_BOOTSTRAP_EXPECT=1 \
+      RUNTIME_OVERRIDES_ENABLED=true \
+      RUNTIME_OVERRIDES_PATH="${PWD}/tools/dev/config.runtime-overrides.yaml" \
+      RUNTIME_OVERRIDES_LOAD_INTERVAL=30s \
       go_run ./cmd/weaviate-server \
         --scheme http \
         --host "127.0.0.1" \
@@ -67,11 +75,10 @@ case $CONFIG in
 
   local-single-node-rbac)
     AUTHENTICATION_APIKEY_ENABLED=true \
-    AUTHORIZATION_ENABLE_RBAC=true \
+    AUTHORIZATION_RBAC_ENABLED=true \
     AUTHENTICATION_APIKEY_ALLOWED_KEYS='jane-secret-key,ian-secret-key,jp-secret-key' \
     AUTHENTICATION_APIKEY_USERS='jane@doe.com,ian-smith,jp-hwang' \
-    AUTHORIZATION_ADMIN_USERS='jp-hwang' \
-    AUTHORIZATION_VIEWER_USERS='ian-smith' \
+    AUTHORIZATION_RBAC_ROOT_USERS='jp-hwang' \
     PERSISTENCE_DATA_PATH="./data-weaviate-0" \
     BACKUP_FILESYSTEM_PATH="${PWD}/backups-weaviate-0" \
     ENABLE_MODULES="backup-filesystem" \
@@ -90,11 +97,10 @@ case $CONFIG in
   local-first-rbac)
     CONTEXTIONARY_URL=localhost:9999 \
     AUTHENTICATION_APIKEY_ENABLED=true \
-    AUTHORIZATION_ENABLE_RBAC=true \
+    AUTHORIZATION_RBAC_ENABLED=true \
     AUTHENTICATION_APIKEY_ALLOWED_KEYS='jane-secret-key,ian-secret-key,jp-secret-key' \
     AUTHENTICATION_APIKEY_USERS='jane@doe.com,ian-smith,jp-hwang' \
-    AUTHORIZATION_ADMIN_USERS='jp-hwang' \
-    AUTHORIZATION_VIEWER_USERS='ian-smith' \
+    AUTHORIZATION_RBAC_ROOT_USERS='jp-hwang' \
     PERSISTENCE_DATA_PATH="${PERSISTENCE_DATA_PATH}-weaviate-0" \
     BACKUP_FILESYSTEM_PATH="${PWD}/backups-weaviate-0" \
     DEFAULT_VECTORIZER_MODULE=text2vec-contextionary \
@@ -117,11 +123,10 @@ case $CONFIG in
     GRPC_PORT=50052 \
     CONTEXTIONARY_URL=localhost:9999 \
     AUTHENTICATION_APIKEY_ENABLED=true \
-    AUTHORIZATION_ENABLE_RBAC=true \
+    AUTHORIZATION_RBAC_ENABLED=true \
     AUTHENTICATION_APIKEY_ALLOWED_KEYS='jane-secret-key,ian-secret-key,jp-secret-key' \
     AUTHENTICATION_APIKEY_USERS='jane@doe.com,ian-smith,jp-hwang' \
-    AUTHORIZATION_ADMIN_USERS='jp-hwang' \
-    AUTHORIZATION_VIEWER_USERS='ian-smith' \
+    AUTHORIZATION_RBAC_ROOT_USERS='jp-hwang' \
     PERSISTENCE_DATA_PATH="${PERSISTENCE_DATA_PATH}-weaviate-1" \
     BACKUP_FILESYSTEM_PATH="${PWD}/backups-weaviate-1" \
     CLUSTER_HOSTNAME="weaviate-1" \
@@ -148,11 +153,10 @@ case $CONFIG in
     GRPC_PORT=50053 \
     CONTEXTIONARY_URL=localhost:9999 \
     AUTHENTICATION_APIKEY_ENABLED=true \
-    AUTHORIZATION_ENABLE_RBAC=true \
+    AUTHORIZATION_RBAC_ENABLED=true \
     AUTHENTICATION_APIKEY_ALLOWED_KEYS='jane-secret-key,ian-secret-key,jp-secret-key' \
     AUTHENTICATION_APIKEY_USERS='jane@doe.com,ian-smith,jp-hwang' \
-    AUTHORIZATION_ADMIN_USERS='jp-hwang' \
-    AUTHORIZATION_VIEWER_USERS='ian-smith' \
+    AUTHORIZATION_RBAC_ROOT_USERS='jp-hwang' \
     BACKUP_FILESYSTEM_PATH="${PWD}/backups-weaviate-2" \
     PERSISTENCE_DATA_PATH="${PERSISTENCE_DATA_PATH}-weaviate-2" \
     CLUSTER_HOSTNAME="weaviate-2" \
@@ -182,10 +186,12 @@ case $CONFIG in
       BACKUP_FILESYSTEM_PATH="${PWD}/backups-weaviate-0" \
       DEFAULT_VECTORIZER_MODULE=text2vec-contextionary \
       ENABLE_MODULES="text2vec-contextionary,backup-filesystem" \
-      PROMETHEUS_MONITORING_PORT="2112" \
+      PROMETHEUS_MONITORING_METRIC_NAMESPACE="weaviate" \
       CLUSTER_IN_LOCALHOST=true \
       CLUSTER_GOSSIP_BIND_PORT="7100" \
       CLUSTER_DATA_BIND_PORT="7101" \
+      PROMETHEUS_MONITORING_ENABLED=true \
+      PROMETHEUS_MONITORING_PORT="${PROMETHEUS_MONITORING_PORT}" \
       RAFT_JOIN="weaviate-0:8300,weaviate-1:8302,weaviate-2:8304" \
       RAFT_BOOTSTRAP_EXPECT=3 \
       go_run ./cmd/weaviate-server \
@@ -203,10 +209,12 @@ case $CONFIG in
       BACKUP_FILESYSTEM_PATH="${PWD}/backups-weaviate-1" \
       CLUSTER_HOSTNAME="weaviate-1" \
       CLUSTER_IN_LOCALHOST=true \
-      CLUSTER_GOSSIP_BIND_PORT="7102" \
-      CLUSTER_DATA_BIND_PORT="7103" \
+      CLUSTER_GOSSIP_BIND_PORT="7103" \
+      CLUSTER_DATA_BIND_PORT="7104" \
       CLUSTER_JOIN="localhost:7100" \
-      PROMETHEUS_MONITORING_PORT="2113" \
+      PROMETHEUS_MONITORING_METRIC_NAMESPACE="weaviate" \
+      PROMETHEUS_MONITORING_PORT="$((PROMETHEUS_MONITORING_PORT + 1))" \
+      PROMETHEUS_MONITORING_ENABLED=true \
       RAFT_PORT="8302" \
       RAFT_INTERNAL_RPC_PORT="8303" \
       RAFT_JOIN="weaviate-0:8300,weaviate-1:8302,weaviate-2:8304" \
@@ -229,10 +237,12 @@ case $CONFIG in
         PERSISTENCE_DATA_PATH="${PERSISTENCE_DATA_PATH}-weaviate-2" \
         CLUSTER_HOSTNAME="weaviate-2" \
         CLUSTER_IN_LOCALHOST=true \
-        CLUSTER_GOSSIP_BIND_PORT="7104" \
-        CLUSTER_DATA_BIND_PORT="7105" \
+        CLUSTER_GOSSIP_BIND_PORT="7105" \
+        CLUSTER_DATA_BIND_PORT="7106" \
         CLUSTER_JOIN="localhost:7100" \
-        PROMETHEUS_MONITORING_PORT="2114" \
+        PROMETHEUS_MONITORING_METRIC_NAMESPACE="weaviate" \
+        PROMETHEUS_MONITORING_PORT="$((PROMETHEUS_MONITORING_PORT + 2))" \
+        PROMETHEUS_MONITORING_ENABLED=true \
         RAFT_PORT="8304" \
         RAFT_INTERNAL_RPC_PORT="8305" \
         RAFT_JOIN="weaviate-0:8300,weaviate-1:8302,weaviate-2:8304" \
@@ -254,11 +264,14 @@ case $CONFIG in
         PERSISTENCE_DATA_PATH="./data-weaviate-4" \
         CLUSTER_HOSTNAME="weaviate-4" \
         CLUSTER_IN_LOCALHOST=true \
-        CLUSTER_GOSSIP_BIND_PORT="7106" \
-        CLUSTER_DATA_BIND_PORT="7107" \
+        CLUSTER_GOSSIP_BIND_PORT="7107" \
+        CLUSTER_DATA_BIND_PORT="7108" \
         CLUSTER_JOIN="localhost:7100" \
+        PROMETHEUS_MONITORING_PORT="2115" \
+        PROMETHEUS_MONITORING_METRIC_NAMESPACE="weaviate" \
         RAFT_PORT="8306" \
         RAFT_INTERNAL_RPC_PORT="8307" \
+	RAFT_JOIN="weaviate-0:8300,weaviate-1:8302,weaviate-2:8304" \
         DEFAULT_VECTORIZER_MODULE=text2vec-contextionary \
         ENABLE_MODULES="text2vec-contextionary" \
         go_run ./cmd/weaviate-server \
@@ -432,6 +445,9 @@ case $CONFIG in
       AUTHORIZATION_ADMINLIST_USERS=etienne@semi.technology \
       AUTHORIZATION_ADMINLIST_READONLY_USERS=etienne+read-only@semi.technology \
       DEFAULT_VECTORIZER_MODULE=none \
+      RUNTIME_OVERRIDES_ENABLED=true \
+      RUNTIME_OVERRIDES_PATH="${PWD}/tools/dev/config.runtime-overrides.yaml" \
+      RUNTIME_OVERRIDES_LOAD_INTERVAL=30s \
       go_run ./cmd/weaviate-server \
         --scheme http \
         --host "127.0.0.1" \
@@ -589,6 +605,9 @@ case $CONFIG in
       AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true \
       CLUSTER_IN_LOCALHOST=true \
       DEFAULT_VECTORIZER_MODULE=none \
+      RUNTIME_OVERRIDES_ENABLED=true \
+      RUNTIME_OVERRIDES_PATH="${PWD}/tools/dev/config.runtime-overrides.yaml" \
+      RUNTIME_OVERRIDES_LOAD_INTERVAL=5s \
       go_run ./cmd/weaviate-server \
         --scheme http \
         --host "127.0.0.1" \
@@ -630,6 +649,18 @@ case $CONFIG in
         --write-timeout=600s
     ;;
 
+  local-minio)
+    docker run \
+    -p 9000:9000 \
+    -p 9001:9001 \
+    --user $(id -u):$(id -g) \
+    --name minio1 \
+    -e "MINIO_ROOT_USER=aws_access_key" \
+    -e "MINIO_ROOT_PASSWORD=aws_secret_key" \
+    -v ${HOME}/minio/data:/data \
+    quay.io/minio/minio server /data --console-address ":9001"
+    ;;
+
   local-node-with-offload)
       CONTEXTIONARY_URL=localhost:9999 \
       AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true \
@@ -647,6 +678,7 @@ case $CONFIG in
       CLUSTER_GOSSIP_BIND_PORT="7100" \
       CLUSTER_DATA_BIND_PORT="7101" \
       RAFT_BOOTSTRAP_EXPECT=1 \
+      OFFLOAD_S3_BUCKET_AUTO_CREATE=true \
       OFFLOAD_S3_ENDPOINT="http://localhost:9000"\
       OFFLOAD_S3_BUCKET_AUTO_CREATE=true \
       AWS_ACCESS_KEY_ID="aws_access_key"\
@@ -668,6 +700,7 @@ case $CONFIG in
       BACKUP_S3_USE_SSL="false" \
       BACKUP_S3_ENDPOINT="localhost:9000" \
       PROMETHEUS_MONITORING_PORT="2112" \
+      PROMETHEUS_MONITORING_METRIC_NAMESPACE="weaviate" \
       CLUSTER_IN_LOCALHOST=true \
       CLUSTER_GOSSIP_BIND_PORT="7100" \
       CLUSTER_DATA_BIND_PORT="7101" \
@@ -684,11 +717,10 @@ case $CONFIG in
         --write-timeout=600s
     ;;
 
-  local-offload-s3)
+  first-s3)
       CONTEXTIONARY_URL=localhost:9999 \
       AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true \
       PERSISTENCE_DATA_PATH="./${PERSISTENCE_DATA_PATH}-weaviate-0" \
-      BACKUP_FILESYSTEM_PATH="${PWD}/backups-weaviate-0" \
       DEFAULT_VECTORIZER_MODULE=text2vec-contextionary \
       ENABLE_MODULES="text2vec-contextionary,backup-s3,offload-s3" \
       BACKUP_S3_BUCKET="weaviate-backups" \
@@ -699,6 +731,7 @@ case $CONFIG in
       CLUSTER_DATA_BIND_PORT="7101" \
       RAFT_JOIN="weaviate-0:8300,weaviate-1:8302,weaviate-2:8304" \
       RAFT_BOOTSTRAP_EXPECT=3 \
+      OFFLOAD_S3_BUCKET_AUTO_CREATE=true \
       OFFLOAD_S3_ENDPOINT="http://localhost:9000"\
       AWS_ACCESS_KEY_ID="aws_access_key"\
       AWS_SECRET_KEY="aws_secret_key"\
@@ -710,12 +743,11 @@ case $CONFIG in
         --write-timeout=600s
     ;;
 
-  second-offload-s3)
+  second-s3)
       GRPC_PORT=50052 \
       CONTEXTIONARY_URL=localhost:9999 \
       AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true \
       PERSISTENCE_DATA_PATH="./${PERSISTENCE_DATA_PATH}-weaviate-1" \
-      BACKUP_FILESYSTEM_PATH="${PWD}/backups-weaviate-1" \
       BACKUP_S3_BUCKET="weaviate-backups" \
       BACKUP_S3_USE_SSL="false" \
       BACKUP_S3_ENDPOINT="localhost:9000" \
@@ -725,10 +757,12 @@ case $CONFIG in
       CLUSTER_DATA_BIND_PORT="7103" \
       CLUSTER_JOIN="localhost:7100" \
       PROMETHEUS_MONITORING_PORT="2113" \
+      PROMETHEUS_MONITORING_METRIC_NAMESPACE="weaviate" \
       RAFT_PORT="8302" \
       RAFT_INTERNAL_RPC_PORT="8303" \
       RAFT_JOIN="weaviate-0:8300,weaviate-1:8302,weaviate-2:8304" \
       RAFT_BOOTSTRAP_EXPECT=3 \
+      OFFLOAD_S3_BUCKET_AUTO_CREATE=true \
       OFFLOAD_S3_ENDPOINT="http://localhost:9000"\
       AWS_ACCESS_KEY_ID="aws_access_key"\
       AWS_SECRET_KEY="aws_secret_key"\
@@ -742,12 +776,11 @@ case $CONFIG in
         --write-timeout=600s
     ;;
 
-  third-offload-s3)
+  third-s3)
         GRPC_PORT=50053 \
         CONTEXTIONARY_URL=localhost:9999 \
         AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true \
         PERSISTENCE_DATA_PATH="./${PERSISTENCE_DATA_PATH}-weaviate-2" \
-        BACKUP_FILESYSTEM_PATH="${PWD}/backups-weaviate-2" \
         BACKUP_S3_BUCKET="weaviate-backups" \
         BACKUP_S3_USE_SSL="false" \
         BACKUP_S3_ENDPOINT="localhost:9000" \
@@ -757,10 +790,12 @@ case $CONFIG in
         CLUSTER_DATA_BIND_PORT="7105" \
         CLUSTER_JOIN="localhost:7100" \
         PROMETHEUS_MONITORING_PORT="2114" \
+	PROMETHEUS_MONITORING_METRIC_NAMESPACE="weaviate" \
         RAFT_PORT="8304" \
         RAFT_INTERNAL_RPC_PORT="8305" \
         RAFT_JOIN="weaviate-0:8300,weaviate-1:8302,weaviate-2:8304" \
         RAFT_BOOTSTRAP_EXPECT=3 \
+        OFFLOAD_S3_BUCKET_AUTO_CREATE=true \
         DEFAULT_VECTORIZER_MODULE=text2vec-contextionary \
         ENABLE_MODULES="text2vec-contextionary,backup-s3,offload-s3" \
         OFFLOAD_S3_ENDPOINT="http://localhost:9000"\
@@ -858,6 +893,87 @@ case $CONFIG in
         --read-timeout=600s \
         --write-timeout=600s
       ;;
+create-gcs-bucket)
+      echo "make sure that you ran docker-compose up backup-gcs"
+      curl -X POST "http://localhost:9090/storage/v1/b" \
+      -H "Content-Type: application/json" \
+      -d '{"name": "weaviate-usage"}'      
+      curl -X POST "http://localhost:9090/storage/v1/b" \
+      -H "Content-Type: application/json" \
+      -d '{"name": "weaviate-backups"}'
+      ;;
+
+local-usage-gcs)
+      CONTEXTIONARY_URL=localhost:9999 \
+      LOG_LEVEL=debug \
+      AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true \
+      DEFAULT_VECTORIZER_MODULE=text2vec-contextionary \
+      STORAGE_EMULATOR_HOST=localhost:9090 \
+      BACKUP_GCS_ENDPOINT=localhost:9090 \
+      BACKUP_GCS_BUCKET=weaviate-backups \
+      USAGE_GCS_BUCKET=weaviate-usage \
+      USAGE_GCS_PREFIX=billing-usage \
+      TRACK_VECTOR_DIMENSIONS=false \
+      USAGE_SCRAPE_INTERVAL=1s \
+      USAGE_POLICY_VERSION=2025-06-01 \
+      RUNTIME_OVERRIDES_LOAD_INTERVAL=3s \
+      ENABLE_MODULES="text2vec-contextionary,backup-gcs,usage-gcs" \
+      CLUSTER_IN_LOCALHOST=true \
+      CLUSTER_GOSSIP_BIND_PORT="7100" \
+      CLUSTER_DATA_BIND_PORT="7101" \
+      RUNTIME_OVERRIDES_ENABLED=true \
+      RUNTIME_OVERRIDES_PATH="${PWD}/tools/dev/config.runtime-overrides.yaml" \
+      RUNTIME_OVERRIDES_LOAD_INTERVAL=30s \
+      go_run ./cmd/weaviate-server \
+        --scheme http \
+        --host "127.0.0.1" \
+        --port 8080 \
+        --read-timeout=600s \
+        --write-timeout=600s
+      ;;
+
+create-s3-bucket)
+      echo "make sure that you ran docker-compose up backup-s3 or have MinIO running on port 9000"
+      AWS_ACCESS_KEY_ID=aws_access_key \
+      AWS_SECRET_ACCESS_KEY=aws_secret_key \
+      aws --endpoint-url=http://localhost:9000 s3 mb s3://weaviate-usage
+      AWS_ACCESS_KEY_ID=aws_access_key \
+      AWS_SECRET_ACCESS_KEY=aws_secret_key \
+      aws --endpoint-url=http://localhost:9000 s3 mb s3://weaviate-backups
+      ;;
+
+local-usage-s3)
+      CONTEXTIONARY_URL=localhost:9999 \
+      LOG_LEVEL=debug \
+      AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true \
+      DEFAULT_VECTORIZER_MODULE=text2vec-contextionary \
+      AWS_ACCESS_KEY_ID=aws_access_key \
+      AWS_SECRET_ACCESS_KEY=aws_secret_key \
+      AWS_REGION=us-east-1 \
+      AWS_ENDPOINT=http://localhost:9000 \
+      BACKUP_S3_ENDPOINT=localhost:9000 \
+      BACKUP_S3_BUCKET=weaviate-backups \
+      BACKUP_S3_USE_SSL=false \
+      TRACK_VECTOR_DIMENSIONS=false \
+      USAGE_S3_BUCKET=weaviate-usage \
+      USAGE_S3_PREFIX=billing-usage \
+      USAGE_SCRAPE_INTERVAL=1s \
+      USAGE_POLICY_VERSION=2025-06-01 \
+      RUNTIME_OVERRIDES_LOAD_INTERVAL=3s \
+      ENABLE_MODULES="text2vec-contextionary,backup-s3,usage-s3" \
+      CLUSTER_IN_LOCALHOST=true \
+      CLUSTER_GOSSIP_BIND_PORT="7100" \
+      CLUSTER_DATA_BIND_PORT="7101" \
+      RUNTIME_OVERRIDES_ENABLED=true \
+      RUNTIME_OVERRIDES_PATH="${PWD}/tools/dev/config.runtime-overrides.yaml" \
+      RUNTIME_OVERRIDES_LOAD_INTERVAL=30s \
+      go_run ./cmd/weaviate-server \
+        --scheme http \
+        --host "127.0.0.1" \
+        --port 8080 \
+        --read-timeout=600s \
+        --write-timeout=600s
+      ;;
 
   local-cohere)
       AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true \
@@ -889,6 +1005,17 @@ case $CONFIG in
       AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true \
       DEFAULT_VECTORIZER_MODULE=text2vec-voyageai \
       ENABLE_MODULES="text2vec-voyageai" \
+      go_run ./cmd/weaviate-server \
+        --scheme http \
+        --host "127.0.0.1" \
+        --port 8080 \
+        --read-timeout=600s \
+        --write-timeout=600s
+    ;;
+  local-morph)
+      AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true \
+      DEFAULT_VECTORIZER_MODULE=text2vec-morph \
+      ENABLE_MODULES="text2vec-morph" \
       go_run ./cmd/weaviate-server \
         --scheme http \
         --host "127.0.0.1" \
@@ -936,7 +1063,6 @@ case $CONFIG in
         --read-timeout=600s \
         --write-timeout=600s
     ;;
-
   local-bigram)
       AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true \
       DEFAULT_VECTORIZER_MODULE=text2vec-bigram \
@@ -952,6 +1078,101 @@ case $CONFIG in
         --port 8080 \
         --read-timeout=600s \
         --write-timeout=600s
+    ;;
+  local-model2vec)
+      CONTEXTIONARY_URL=localhost:9999 \
+      AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true \
+      DEFAULT_VECTORIZER_MODULE=text2vec-model2vec \
+      MODEL2VEC_INFERENCE_API="http://localhost:8012" \
+      ENABLE_MODULES="text2vec-model2vec" \
+      go_run ./cmd/weaviate-server \
+        --scheme http \
+        --host "127.0.0.1" \
+        --port 8080 \
+        --read-timeout=600s \
+        --write-timeout=600s
+    ;;
+  local-prometheus)
+    echo "Starting monitoring setup..."
+
+    cleanup() {
+      echo "Cleaning up existing containers and volumes..."
+      docker stop prometheus grafana 2>/dev/null || true
+      docker rm -f prometheus grafana 2>/dev/null || true
+      docker volume rm grafana_data 2>/dev/null || true
+      docker network rm monitoring 2>/dev/null || true
+      echo "Cleanup complete."
+    }
+
+    cleanup
+
+    echo "Creating new setup..."
+
+    docker network create monitoring 2>/dev/null || true
+
+
+    echo "Starting Prometheus..."
+    docker run -d \
+      --name prometheus \
+      --network monitoring \
+      -p 9090:9090 \
+      --add-host=host.docker.internal:host-gateway \
+      -v "$(pwd)/tools/dev/prometheus_config/prometheus.yml:/etc/prometheus/prometheus.yml" \
+      prom/prometheus
+
+
+    echo "Starting Grafana..."
+    docker run -d \
+      --name grafana \
+      --network monitoring \
+      -p 3000:3000 \
+      -e "GF_SECURITY_ADMIN_PASSWORD=admin" \
+      -e "GF_LOG_LEVEL=debug" \
+      -v "$(pwd)/tools/dev/grafana/datasources:/etc/grafana/provisioning/datasources" \
+      -v "$(pwd)/tools/dev/grafana/dashboards/dashboard.yml:/etc/grafana/provisioning/dashboards/dashboard.yml" \
+      -v "$(pwd)/tools/dev/grafana/dashboards:/etc/grafana/dashboards" \
+      grafana/grafana
+
+    echo "Waiting for services to start..."
+    sleep 5
+
+    if docker ps | grep -q prometheus; then
+      echo "Prometheus is running"
+      echo "Checking Prometheus targets..."
+      curl -s http://localhost:9090/api/v1/targets | jq '.data.activeTargets[] | {job:.job, state:.health}'
+    else
+      echo "Error: Prometheus failed to start"
+      docker logs prometheus
+    fi
+
+    if docker ps | grep -q grafana; then
+      echo "Grafana is running"
+      echo "Checking Grafana logs..."
+      docker logs grafana
+    else
+      echo "Error: Grafana failed to start"
+      docker logs grafana
+    fi
+
+    echo "Setup complete! Services are available at:"
+    echo "Prometheus: http://localhost:9090"
+    echo "Grafana: http://localhost:3000 (admin/admin)"
+    echo "Dashboards should be available at:"
+    echo "- Overview: http://localhost:3000/d/weaviate-overview/weaviate-overview"
+    ;;
+  local-contextualai)
+    echo "Starting Weaviate with Contextual AI modules..."
+    echo "Make sure to set CONTEXTUAL_API_KEY environment variable"
+    
+    AUTHENTICATION_ANONYMOUS_ACCESS_ENABLED=true \
+    ENABLE_API_BASED_MODULES=true \
+    RAFT_BOOTSTRAP_TIMEOUT=300 \
+    go_run ./cmd/weaviate-server \
+      --scheme http \
+      --host "127.0.0.1" \
+      --port 8080 \
+      --read-timeout=600s \
+      --write-timeout=600s
     ;;
   *)
     echo "Invalid config" 2>&1

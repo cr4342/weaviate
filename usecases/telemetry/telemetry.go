@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -24,13 +24,12 @@ import (
 	"strings"
 	"time"
 
-	enterrors "github.com/weaviate/weaviate/entities/errors"
-	"github.com/weaviate/weaviate/entities/schema"
-
 	"github.com/go-openapi/strfmt"
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus"
+	enterrors "github.com/weaviate/weaviate/entities/errors"
 	"github.com/weaviate/weaviate/entities/models"
+	"github.com/weaviate/weaviate/entities/schema"
 	"github.com/weaviate/weaviate/entities/verbosity"
 	"github.com/weaviate/weaviate/usecases/config"
 )
@@ -42,7 +41,7 @@ const (
 )
 
 type nodesStatusGetter interface {
-	LocalNodeStatus(ctx context.Context, className, output string) *models.NodeStatus
+	LocalNodeStatus(ctx context.Context, className, shardName, output string) *models.NodeStatus
 }
 
 type schemaManager interface {
@@ -189,14 +188,20 @@ func (tel *Telemeter) buildPayload(ctx context.Context, payloadType string) (*Pa
 		}
 	}
 
+	cols, err := tel.getCollectionsCount(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("get collections count: %w", err)
+	}
+
 	return &Payload{
-		MachineID:   tel.machineID,
-		Type:        payloadType,
-		Version:     config.ServerVersion,
-		NumObjects:  objs,
-		OS:          runtime.GOOS,
-		Arch:        runtime.GOARCH,
-		UsedModules: usedMods,
+		MachineID:        tel.machineID,
+		Type:             payloadType,
+		Version:          config.ServerVersion,
+		ObjectsCount:     objs,
+		OS:               runtime.GOOS,
+		Arch:             runtime.GOARCH,
+		UsedModules:      usedMods,
+		CollectionsCount: cols,
 	}, nil
 }
 
@@ -244,9 +249,17 @@ func (tel *Telemeter) determineModule(name string, cfg interface{}) string {
 }
 
 func (tel *Telemeter) getObjectCount(ctx context.Context) (int64, error) {
-	status := tel.nodesStatusGetter.LocalNodeStatus(ctx, "", verbosity.OutputVerbose)
+	status := tel.nodesStatusGetter.LocalNodeStatus(ctx, "", "", verbosity.OutputVerbose)
 	if status == nil || status.Stats == nil {
 		return 0, fmt.Errorf("received nil node stats")
 	}
 	return status.Stats.ObjectCount, nil
+}
+
+func (tel *Telemeter) getCollectionsCount(context.Context) (int, error) {
+	sch := tel.schemaManager.GetSchemaSkipAuth()
+	if sch.Objects == nil {
+		return 0, nil
+	}
+	return len(sch.Objects.Classes), nil
 }

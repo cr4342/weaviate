@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -18,7 +18,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	wvt "github.com/weaviate/weaviate-go-client/v4/weaviate"
+	wvt "github.com/weaviate/weaviate-go-client/v5/weaviate"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema"
 )
@@ -62,90 +62,6 @@ func testSchemaValidation(host string) func(t *testing.T) {
 			assert.ErrorContains(t, err, "vectorizer: no module with name \\\"non_existent_vectorizer_module\\\" present")
 		})
 
-		t.Run("VectorConfig and Vectorizer", func(t *testing.T) {
-			cleanup()
-			className := "NamedVector"
-			class := &models.Class{
-				Class: className,
-				Properties: []*models.Property{
-					{
-						Name: "text", DataType: []string{schema.DataTypeText.String()},
-					},
-				},
-				VectorConfig: map[string]models.VectorConfig{
-					"named": {
-						Vectorizer: map[string]interface{}{
-							text2vecContextionary: map[string]interface{}{
-								"vectorizeClassName": false,
-							},
-						},
-						VectorIndexType: "hnsw",
-					},
-				},
-				Vectorizer: text2vecContextionary,
-			}
-
-			err := client.Schema().ClassCreator().WithClass(class).Do(ctx)
-			require.Error(t, err)
-			assert.ErrorContains(t, err, "class.vectorizer \\\"text2vec-contextionary\\\" can not be set if class.vectorConfig")
-		})
-
-		t.Run("VectorConfig and Vector index type", func(t *testing.T) {
-			cleanup()
-			className := "NamedVector"
-			class := &models.Class{
-				Class: className,
-				Properties: []*models.Property{
-					{
-						Name: "text", DataType: []string{schema.DataTypeText.String()},
-					},
-				},
-				VectorConfig: map[string]models.VectorConfig{
-					"wrong": {
-						Vectorizer: map[string]interface{}{
-							text2vecContextionary: map[string]interface{}{
-								"vectorizeClassName": false,
-							},
-						},
-						VectorIndexType: "hnsw",
-					},
-				},
-				VectorIndexType: "hnsw",
-			}
-
-			err := client.Schema().ClassCreator().WithClass(class).Do(ctx)
-			require.Error(t, err)
-			assert.ErrorContains(t, err, "class.vectorIndexType \\\"hnsw\\\" can not be set if class.vectorConfig")
-		})
-
-		t.Run("VectorConfig and VectorIndexConfig", func(t *testing.T) {
-			cleanup()
-			className := "NamedVector"
-			class := &models.Class{
-				Class: className,
-				Properties: []*models.Property{
-					{
-						Name: "text", DataType: []string{schema.DataTypeText.String()},
-					},
-				},
-				VectorConfig: map[string]models.VectorConfig{
-					"wrong": {
-						Vectorizer: map[string]interface{}{
-							text2vecContextionary: map[string]interface{}{
-								"vectorizeClassName": false,
-							},
-						},
-						VectorIndexType: "hnsw",
-					},
-				},
-				VectorIndexConfig: map[string]interface{}{},
-			}
-
-			err := client.Schema().ClassCreator().WithClass(class).Do(ctx)
-			require.Error(t, err)
-			assert.ErrorContains(t, err, "class.vectorIndexConfig can not be set if class.vectorConfig is configured")
-		})
-
 		t.Run("properties check", func(t *testing.T) {
 			cleanup()
 			className := "NamedVector"
@@ -157,9 +73,9 @@ func testSchemaValidation(host string) func(t *testing.T) {
 					},
 				},
 				VectorConfig: map[string]models.VectorConfig{
-					c11y: {
+					m2vec: {
 						Vectorizer: map[string]interface{}{
-							text2vecContextionary: map[string]interface{}{
+							text2vecModel2Vec: map[string]interface{}{
 								"vectorizeClassName": false,
 								"properties":         []interface{}{"text", 1111},
 							},
@@ -200,7 +116,7 @@ func testSchemaValidation(host string) func(t *testing.T) {
 					VectorConfig: map[string]models.VectorConfig{
 						tt.targetVectorName: {
 							Vectorizer: map[string]interface{}{
-								text2vecContextionary: map[string]interface{}{
+								text2vecModel2Vec: map[string]interface{}{
 									"vectorizeClassName": false,
 								},
 							},
@@ -229,7 +145,7 @@ func testSchemaValidation(host string) func(t *testing.T) {
 				VectorConfig: map[string]models.VectorConfig{
 					oneTargetVector: {
 						Vectorizer: map[string]interface{}{
-							text2vecContextionary: map[string]interface{}{
+							text2vecModel2Vec: map[string]interface{}{
 								"vectorizeClassName": false,
 							},
 						},
@@ -271,15 +187,15 @@ func testSchemaValidation(host string) func(t *testing.T) {
 				},
 				ModuleConfig: map[string]interface{}{
 					"generative-openai": map[string]interface{}{
-						"model": "wrong-model",
+						"temperature": 2.0,
 					},
 				},
-				Vectorizer:      text2vecContextionary,
+				Vectorizer:      text2vecModel2Vec,
 				VectorIndexType: "hnsw",
 			}
 			err := client.Schema().ClassCreator().WithClass(class).Do(ctx)
 			require.Error(t, err)
-			assert.ErrorContains(t, err, "wrong OpenAI model name")
+			assert.ErrorContains(t, err, "Wrong temperature configuration")
 		})
 
 		t.Run("generative module wrong configuration - multiple vectors", func(t *testing.T) {
@@ -292,9 +208,9 @@ func testSchemaValidation(host string) func(t *testing.T) {
 					},
 				},
 				VectorConfig: map[string]models.VectorConfig{
-					c11y: {
+					m2vec: {
 						Vectorizer: map[string]interface{}{
-							text2vecContextionary: map[string]interface{}{
+							text2vecModel2Vec: map[string]interface{}{
 								"vectorizeClassName": false,
 							},
 						},
@@ -311,13 +227,13 @@ func testSchemaValidation(host string) func(t *testing.T) {
 				},
 				ModuleConfig: map[string]interface{}{
 					"generative-openai": map[string]interface{}{
-						"model": "wrong-model",
+						"temperature": 2.0,
 					},
 				},
 			}
 			err := client.Schema().ClassCreator().WithClass(class).Do(ctx)
 			require.Error(t, err)
-			assert.ErrorContains(t, err, "wrong OpenAI model name")
+			assert.ErrorContains(t, err, "Wrong temperature configuration")
 		})
 
 		t.Run("generative module proper configuration - multiple vectors", func(t *testing.T) {
@@ -330,9 +246,9 @@ func testSchemaValidation(host string) func(t *testing.T) {
 					},
 				},
 				VectorConfig: map[string]models.VectorConfig{
-					c11y: {
+					m2vec: {
 						Vectorizer: map[string]interface{}{
-							text2vecContextionary: map[string]interface{}{
+							text2vecModel2Vec: map[string]interface{}{
 								"vectorizeClassName": false,
 							},
 						},

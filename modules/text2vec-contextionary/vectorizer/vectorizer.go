@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -17,10 +17,12 @@ package vectorizer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/fatih/camelcase"
+
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/moduletools"
 	txt2vecmodels "github.com/weaviate/weaviate/modules/text2vec-contextionary/additional/models"
@@ -96,13 +98,17 @@ func (v *Vectorizer) object(ctx context.Context, object *models.Object, override
 	cfg moduletools.ClassConfig,
 ) ([]float32, []txt2vecmodels.InterpretationSource, error) {
 	icheck := NewIndexChecker(cfg)
-	corpi := v.objectVectorizer.Texts(ctx, object, icheck)
+	corpi, isEmpty := v.objectVectorizer.Texts(ctx, object, icheck)
+	if isEmpty {
+		// don't vectorize empty text
+		return nil, nil, nil
+	}
 
 	vector, ie, err := v.client.VectorForCorpi(ctx, []string{corpi}, overrides)
 	if err != nil {
-		switch err.(type) {
-		case ErrNoUsableWords:
-			return nil, nil, fmt.Errorf("The object is invalid, as weaviate could not extract "+
+		switch {
+		case errors.As(err, &ErrNoUsableWords{}):
+			return nil, nil, fmt.Errorf("the object is invalid, as weaviate could not extract "+
 				"any contextionary-valid words from it. This is the case when you have "+
 				"set the options 'vectorizeClassName: false' and 'vectorizePropertyName: false' in this class' schema definition "+
 				"and not a single property's value "+
@@ -125,7 +131,7 @@ func (v *Vectorizer) object(ctx context.Context, object *models.Object, override
 				"\n\nTo learn more about the contextionary and how it behaves, check out: https://www.semi.technology/documentation/weaviate/current/contextionary.html"+
 				"\n\nOriginal error: %v", corpi, err)
 		default:
-			return nil, nil, fmt.Errorf("vectorizing object with corpus '%+v': %v", corpi, err)
+			return nil, nil, fmt.Errorf("vectorizing object with corpus '%+v': %w", corpi, err)
 		}
 	}
 
@@ -143,7 +149,7 @@ func (v *Vectorizer) Corpi(ctx context.Context, corpi []string,
 
 	vector, _, err := v.client.VectorForCorpi(ctx, corpiTmp, nil)
 	if err != nil {
-		return nil, fmt.Errorf("vectorizing corpus '%+v': %v", corpiTmp, err)
+		return nil, fmt.Errorf("vectorizing corpus '%+v': %w", corpiTmp, err)
 	}
 
 	return vector, nil

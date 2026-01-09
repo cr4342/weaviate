@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -141,6 +141,10 @@ func (ht *CompactHashTree) Clone() AggregatedHashTree {
 }
 
 func requiredHeight(n uint64) int {
+	if n == 1 {
+		return 0
+	}
+
 	h := 1
 
 	for n = n - 1; n > 0; h++ {

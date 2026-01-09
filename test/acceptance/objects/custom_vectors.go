@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,10 +14,10 @@ package test
 import (
 	"testing"
 
-	"github.com/davecgh/go-spew/spew"
 	"github.com/go-openapi/strfmt"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
 	"github.com/weaviate/weaviate/client/objects"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/test/helper"
@@ -73,9 +73,6 @@ func customVectors(t *testing.T) {
 			Vector:     []float32{0.4, 0.3},
 		})
 		_, err := helper.Client(t).Objects.ObjectsPatch(params, nil)
-		if err != nil {
-			spew.Dump(err.(*objects.ObjectsPatchInternalServerError).Payload.Error[0])
-		}
 		require.Nil(t, err, "patch should succeed")
 	})
 

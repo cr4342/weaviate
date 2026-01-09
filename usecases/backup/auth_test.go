@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -23,12 +23,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+
 	"github.com/weaviate/weaviate/entities/backup"
 	"github.com/weaviate/weaviate/entities/models"
-	cmocks "github.com/weaviate/weaviate/entities/modulecapabilities/mocks"
+	"github.com/weaviate/weaviate/entities/modulecapabilities"
 	"github.com/weaviate/weaviate/usecases/auth/authorization"
-	authZMocks "github.com/weaviate/weaviate/usecases/auth/authorization/mocks"
-	bmocks "github.com/weaviate/weaviate/usecases/backup/mocks"
 )
 
 // A component-test like test suite that makes sure that every available UC is
@@ -61,7 +60,7 @@ func Test_Authorization(t *testing.T) {
 		},
 		{
 			methodName:       "Restore",
-			additionalArgs:   []interface{}{req},
+			additionalArgs:   []interface{}{req, false},
 			expectedVerb:     authorization.CREATE,
 			expectedResource: authorization.Backups("ABC")[0],
 			classes:          []string{"ABC"},
@@ -81,7 +80,7 @@ func Test_Authorization(t *testing.T) {
 		},
 		{
 			methodName:     "List",
-			additionalArgs: []interface{}{"filesystem"},
+			additionalArgs: []interface{}{"filesystem", func(s string) *string { return &s }("desc")},
 			classes:        []string{"ABC"},
 			ignoreAuthZ:    true,
 		},
@@ -107,16 +106,16 @@ func Test_Authorization(t *testing.T) {
 		logger, _ := test.NewNullLogger()
 		for _, test := range tests {
 			t.Run(test.methodName, func(t *testing.T) {
-				authorizer := authZMocks.NewAuthorizer(t)
-				selector := bmocks.NewSelector(t)
-				backupProvider := bmocks.NewBackupBackendProvider(t)
-				nodeResolver := bmocks.NewNodeResolver(t)
-				modulecapabilities := cmocks.NewBackupBackend(t)
+				authorizer := authorization.NewMockAuthorizer(t)
+				selector := NewMockSelector(t)
+				backupProvider := NewMockBackupBackendProvider(t)
+				nodeResolver := NewMockNodeResolver(t)
+				modcapabilities := modulecapabilities.NewMockBackupBackend(t)
 
-				backupProvider.On("BackupBackend", mock.Anything).Return(modulecapabilities, nil).Maybe()
+				backupProvider.On("BackupBackend", mock.Anything).Return(modcapabilities, nil).Maybe()
 
-				modulecapabilities.On("IsExternal").Return(false).Maybe()
-				modulecapabilities.On("HomeDir", mock.Anything, mock.Anything, mock.Anything).Return("/").Maybe()
+				modcapabilities.On("IsExternal").Return(false).Maybe()
+				modcapabilities.On("HomeDir", mock.Anything, mock.Anything, mock.Anything).Return("/").Maybe()
 
 				d, err := json.Marshal(backup.DistributedBackupDescriptor{
 					StartedAt: time.Now(),
@@ -126,11 +125,12 @@ func Test_Authorization(t *testing.T) {
 							Status:  backup.Success,
 						},
 					},
-					Status:        backup.Success,
-					ID:            "123",
-					Version:       "2.1",
-					ServerVersion: "x.x.x",
-					Error:         "",
+					Status:          backup.Success,
+					ID:              "123",
+					Version:         "2.1",
+					ServerVersion:   "x.x.x",
+					Error:           "",
+					CompressionType: backup.CompressionZSTD,
 				})
 				require.Nil(t, err)
 				var dd backup.DistributedBackupDescriptor
@@ -144,10 +144,15 @@ func Test_Authorization(t *testing.T) {
 					notFound = nil
 				}
 
-				modulecapabilities.On("GetObject", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(d, notFound).Maybe()
-				modulecapabilities.On("PutObject", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+				modcapabilities.On("GetObject", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(d, notFound).Maybe()
+				modcapabilities.On("PutObject", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 
-				modulecapabilities.On("Initialize", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+				modcapabilities.On("Initialize", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
+
+				// AllBackups mock expectation for List method
+				if test.methodName == "List" {
+					modcapabilities.On("AllBackups", mock.Anything).Return([]*backup.DistributedBackupDescriptor{&dd}, nil)
+				}
 
 				nodeResolver.On("NodeCount").Return(1).Maybe()
 				nodeResolver.On("LeaderID").Return("node-0").Maybe()
@@ -162,7 +167,7 @@ func Test_Authorization(t *testing.T) {
 				require.NotNil(t, s)
 
 				if !test.ignoreAuthZ {
-					authorizer.On("Authorize", mock.Anything, test.expectedVerb, test.expectedResource).Return(nil)
+					authorizer.On("Authorize", mock.Anything, mock.Anything, test.expectedVerb, test.expectedResource).Return(nil)
 				}
 
 				args := append([]interface{}{context.Background(), &models.Principal{}}, test.additionalArgs...)
@@ -184,7 +189,7 @@ func callFuncByName(manager interface{}, funcName string, params ...interface{})
 		in[i] = reflect.ValueOf(param)
 	}
 	out = m.Call(in)
-	return
+	return out, err
 }
 
 func allExportedMethods(subject interface{}) []string {

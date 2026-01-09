@@ -4,20 +4,22 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
 
-package test
+package authz
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+
 	"github.com/weaviate/weaviate/client/authz"
 	gql "github.com/weaviate/weaviate/client/graphql"
 	"github.com/weaviate/weaviate/entities/models"
@@ -41,8 +43,9 @@ func TestAuthZGraphQLSingleTenancy(t *testing.T) {
 		New().
 		WithWeaviate().
 		WithApiKey().WithUserApiKey(adminUser, adminKey).WithUserApiKey(customUser, customKey).
-		WithRBAC().WithRbacAdmins(adminUser).
+		WithRBAC().WithRbacRoots(adminUser).
 		WithText2VecContextionary().
+		WithWeaviateEnv("API_BASED_MODULES_DISABLED", "true").
 		Start(ctx)
 
 	require.Nil(t, err)
@@ -82,23 +85,23 @@ func TestAuthZGraphQLSingleTenancy(t *testing.T) {
 	t.Run("fail with 403 to query with Get due to lack of read all collections permission", func(t *testing.T) {
 		_, err := queryGQL(t, "{ Get { Books { title } } }", customKey)
 		require.NotNil(t, err)
-		_, forbidden := err.(*gql.GraphqlPostForbidden)
-		require.True(t, forbidden)
+		var cErr *gql.GraphqlPostForbidden
+		require.True(t, errors.As(err, &cErr))
 	})
 
 	t.Run("fail with 403 to query with Aggregate due to lack of read all collections permission", func(t *testing.T) {
 		_, err := queryGQL(t, "{ Aggregate { Books { meta { count } } } }", customKey)
 		require.NotNil(t, err)
-		_, forbidden := err.(*gql.GraphqlPostForbidden)
-		require.True(t, forbidden)
+		var cErr *gql.GraphqlPostForbidden
+		require.True(t, errors.As(err, &cErr))
 	})
 
 	t.Run("fail with 403 to query with Explore due to lack of read all collections permission", func(t *testing.T) {
 		query := fmt.Sprintf("{ Explore(nearObject:{id:%s}) { className }}", books.Objects()[0].ID)
 		_, err = queryGQL(t, query, customKey)
 		require.NotNil(t, err)
-		_, forbidden := err.(*gql.GraphqlPostForbidden)
-		require.True(t, forbidden)
+		var cErr *gql.GraphqlPostForbidden
+		require.True(t, errors.As(err, &cErr))
 	})
 
 	t.Run("add the read all collections permission to the role", func(t *testing.T) {
@@ -158,7 +161,7 @@ func TestAuthZGraphQLSingleTenancy(t *testing.T) {
 		_, err := helper.Client(t).Authz.AddPermissions(authz.NewAddPermissionsParams().WithID(readBooksRole).WithBody(authz.AddPermissionsBody{
 			Permissions: []*models.Permission{{
 				Action: String(authorization.ReadData),
-				Data:   &models.PermissionData{},
+				Data:   &models.PermissionData{Collection: String("*")},
 			}},
 		}), helper.CreateAuth(adminKey))
 		require.Nil(t, err)
@@ -184,7 +187,7 @@ func TestAuthZGraphQLMultiTenancy(t *testing.T) {
 		New().
 		WithWeaviate().
 		WithApiKey().WithUserApiKey(adminUser, adminKey).WithUserApiKey(customUser, customKey).
-		WithRBAC().WithRbacAdmins(adminUser).
+		WithRBAC().WithRbacRoots(adminUser).
 		WithText2VecContextionary().
 		Start(ctx)
 
@@ -233,16 +236,16 @@ func TestAuthZGraphQLMultiTenancy(t *testing.T) {
 		query := fmt.Sprintf(`{ Get { %s(tenant:"%s") { title } } }`, class.Class, customUser)
 		_, err := queryGQL(t, query, customKey)
 		require.NotNil(t, err)
-		_, forbidden := err.(*gql.GraphqlPostForbidden)
-		require.True(t, forbidden)
+		var cErr *gql.GraphqlPostForbidden
+		require.True(t, errors.As(err, &cErr))
 	})
 
 	t.Run("fail with 403 to query with Aggregate due to lack of read all collections permission", func(t *testing.T) {
 		query := fmt.Sprintf(`{ Aggregate { %s(tenant:"%s") { meta { count } } } }`, class.Class, customUser)
 		_, err = queryGQL(t, query, customKey)
 		require.NotNil(t, err)
-		_, forbidden := err.(*gql.GraphqlPostForbidden)
-		require.True(t, forbidden)
+		var cErr *gql.GraphqlPostForbidden
+		require.True(t, errors.As(err, &cErr))
 	})
 
 	t.Run("add the read all collections permission to the role", func(t *testing.T) {

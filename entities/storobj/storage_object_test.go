@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -12,6 +12,7 @@
 package storobj
 
 import (
+	"context"
 	cryptorand "crypto/rand"
 	"encoding/binary"
 	"fmt"
@@ -58,10 +59,11 @@ func TestStorageObjectMarshalling(t *testing.T) {
 			},
 		},
 		[]float32{1, 2, 0.7},
-		models.Vectors{
+		map[string][]float32{
 			"vector1": {1, 2, 3},
 			"vector2": {4, 5, 6},
 		},
+		nil,
 	)
 	before.DocID = 7
 
@@ -99,7 +101,7 @@ func TestStorageObjectMarshalling(t *testing.T) {
 }
 
 func TestStorageObjectMarshallingMultiVector(t *testing.T) {
-	before := FromObjectMulti(
+	before := FromObject(
 		&models.Object{
 			Class:              "MyFavoriteClass",
 			CreationTimeUnix:   123456,
@@ -125,7 +127,7 @@ func TestStorageObjectMarshallingMultiVector(t *testing.T) {
 			},
 		},
 		[]float32{1, 2, 0.7},
-		models.Vectors{
+		map[string][]float32{
 			"vector1": {1, 2, 3},
 			"vector2": {4, 5, 6},
 		},
@@ -172,7 +174,7 @@ func TestStorageObjectMarshallingMultiVector(t *testing.T) {
 
 func TestStorageObjectUnMarshallingMultiVector(t *testing.T) {
 	t.Run("all vectors stored", func(t *testing.T) {
-		before := FromObjectMulti(
+		before := FromObject(
 			&models.Object{
 				Class:              "MyFavoriteClass",
 				CreationTimeUnix:   123456,
@@ -198,7 +200,7 @@ func TestStorageObjectUnMarshallingMultiVector(t *testing.T) {
 				},
 			},
 			[]float32{1, 2, 0.7},
-			models.Vectors{
+			map[string][]float32{
 				"vector1": {1, 2, 3},
 				"vector2": {4, 5, 6},
 			},
@@ -238,10 +240,42 @@ func TestStorageObjectUnMarshallingMultiVector(t *testing.T) {
 			assert.ElementsMatch(t, after.MultiVectors["vector4"], before.MultiVectors["vector4"])
 			assert.ElementsMatch(t, after.MultiVectors["vector5"], before.MultiVectors["vector5"])
 		})
+
+		t.Run("check multi vectors optional", func(t *testing.T) {
+			t.Run("FromBinaryOptional: empty additional", func(t *testing.T) {
+				afterMultiVectorsOptional, err := FromBinaryOptional(asBinary, additional.Properties{}, nil)
+				require.Nil(t, err)
+				require.Nil(t, afterMultiVectorsOptional.MultiVectors)
+			})
+
+			t.Run("FromBinaryOptional: multi vector in additional", func(t *testing.T) {
+				afterMultiVectorsOptional, err := FromBinaryOptional(asBinary, additional.Properties{
+					Vectors: []string{"vector4"},
+				}, nil)
+				require.Nil(t, err)
+				require.NotEmpty(t, afterMultiVectorsOptional.MultiVectors)
+				require.Len(t, afterMultiVectorsOptional.MultiVectors, 1)
+				require.Equal(t, before.MultiVectors["vector4"], afterMultiVectorsOptional.MultiVectors["vector4"])
+			})
+
+			t.Run("FromBinaryOptional: named vector and multi vector in additional", func(t *testing.T) {
+				afterMultiVectorsOptional, err := FromBinaryOptional(asBinary, additional.Properties{
+					Vectors: []string{"vector2", "vector4"},
+				}, nil)
+				require.Nil(t, err)
+				require.NotEmpty(t, afterMultiVectorsOptional.Vectors)
+				require.NotEmpty(t, afterMultiVectorsOptional.MultiVectors)
+				require.Len(t, afterMultiVectorsOptional.Vectors, 2)
+				require.Len(t, afterMultiVectorsOptional.MultiVectors, 1)
+				require.Equal(t, before.Vectors["vector1"], afterMultiVectorsOptional.Vectors["vector1"])
+				require.Equal(t, before.Vectors["vector2"], afterMultiVectorsOptional.Vectors["vector2"])
+				require.Equal(t, before.MultiVectors["vector4"], afterMultiVectorsOptional.MultiVectors["vector4"])
+			})
+		})
 	})
 
 	t.Run("only vectors and multivectors", func(t *testing.T) {
-		before := FromObjectMulti(
+		before := FromObject(
 			&models.Object{
 				Class:              "MyFavoriteClass",
 				CreationTimeUnix:   123456,
@@ -267,7 +301,7 @@ func TestStorageObjectUnMarshallingMultiVector(t *testing.T) {
 				},
 			},
 			nil,
-			models.Vectors{
+			map[string][]float32{
 				"vector1": {1, 2, 3},
 				"vector2": {4, 5, 6},
 			},
@@ -305,7 +339,7 @@ func TestStorageObjectUnMarshallingMultiVector(t *testing.T) {
 	})
 
 	t.Run("only multi vectors", func(t *testing.T) {
-		before := FromObjectMulti(
+		before := FromObject(
 			&models.Object{
 				Class:              "MyFavoriteClass",
 				CreationTimeUnix:   123456,
@@ -376,6 +410,7 @@ func TestFilteringNilProperty(t *testing.T) {
 		},
 		[]float32{1, 2, 0.7},
 		nil,
+		nil,
 	)
 	props := object.Properties()
 	propsTyped, ok := props.(map[string]interface{})
@@ -414,11 +449,12 @@ func TestStorageObjectUnmarshallingSpecificProps(t *testing.T) {
 			},
 		},
 		[]float32{1, 2, 0.7},
-		models.Vectors{
+		map[string][]float32{
 			"vector1": {1, 2, 3},
 			"vector2": {4, 5, 6},
 			"vector3": {7, 8, 9},
 		},
+		nil,
 	)
 	before.DocID = 7
 
@@ -494,7 +530,7 @@ func TestNewStorageObject(t *testing.T) {
 					Properties: map[string]interface{}{
 						"foo": "bar",
 					},
-				}, nil, nil)
+				}, nil, nil, nil)
 				alt.DocID = 13
 
 				assert.Equal(t, so, alt)
@@ -548,7 +584,7 @@ func TestNewStorageObject(t *testing.T) {
 					Properties: map[string]interface{}{
 						"foo": "bar",
 					},
-				}, nil, nil)
+				}, nil, nil, nil)
 				alt.DocID = 13
 
 				assert.Equal(t, so, alt)
@@ -584,11 +620,12 @@ func TestStorageArrayObjectMarshalling(t *testing.T) {
 			},
 		},
 		[]float32{1, 2, 0.7},
-		models.Vectors{
+		map[string][]float32{
 			"vector1": {1, 2, 3},
 			"vector2": {4, 5, 6},
 			"vector3": {7, 8, 9},
 		},
+		nil,
 	)
 	before.DocID = 7
 
@@ -671,16 +708,15 @@ func TestExtractionOfSingleProperties(t *testing.T) {
 		},
 		[]float32{1, 2, 0.7},
 		nil,
+		nil,
 	)
 
 	before.DocID = 7
 	byteObject, err := before.MarshalBinary()
 	require.Nil(t, err)
 
-	var propertyNames []string
 	var propStrings [][]string
 	for key := range properties {
-		propertyNames = append(propertyNames, key)
 		propStrings = append(propStrings, []string{key})
 	}
 
@@ -688,11 +724,10 @@ func TestExtractionOfSingleProperties(t *testing.T) {
 
 	// test with reused property map
 	for i := 0; i < 2; i++ {
-		require.Nil(t, UnmarshalPropertiesFromObject(byteObject, &extractedProperties, propertyNames, propStrings))
+		require.Nil(t, UnmarshalPropertiesFromObject(byteObject, extractedProperties, propStrings))
 		for key := range expected {
 			require.Equal(t, expected[key], extractedProperties[key])
 		}
-
 	}
 }
 
@@ -745,11 +780,12 @@ func TestStorageObjectMarshallingWithGroup(t *testing.T) {
 			},
 		},
 		[]float32{1, 2, 0.7},
-		models.Vectors{
+		map[string][]float32{
 			"vector1": {1, 2, 3},
 			"vector2": {4, 5, 6},
 			"vector3": {7, 8, 9},
 		},
+		nil,
 	)
 	before.DocID = 7
 
@@ -834,6 +870,7 @@ func TestStorageMaxVectorDimensionsObjectMarshalling(t *testing.T) {
 					},
 					vector,
 					nil,
+					nil,
 				)
 				before.DocID = 7
 
@@ -869,6 +906,7 @@ func TestStorageMaxVectorDimensionsObjectMarshalling(t *testing.T) {
 					},
 					vector,
 					nil,
+					nil,
 				)
 				before.DocID = 7
 
@@ -898,6 +936,7 @@ func TestStorageMaxVectorDimensionsObjectMarshalling(t *testing.T) {
 					before.Object.Additional = nil
 					before.Vector = vector
 					before.VectorLen = int(vectorLength)
+
 					assert.Equal(t, before, after)
 
 					assert.Equal(t, before.DocID, after.DocID)
@@ -910,7 +949,7 @@ func TestStorageMaxVectorDimensionsObjectMarshalling(t *testing.T) {
 
 				t.Run("with explicit properties", func(t *testing.T) {
 					after, err := FromBinaryOptional(asBinary, additional.Properties{},
-						&PropertyExtraction{PropStrings: []string{"name"}, PropStringsList: [][]string{{"name"}}},
+						&PropertyExtraction{PropertyPaths: [][]string{{"name"}}},
 					)
 					require.Nil(t, err)
 
@@ -924,7 +963,7 @@ func TestStorageMaxVectorDimensionsObjectMarshalling(t *testing.T) {
 						NoProps:      true,
 						ModuleParams: map[string]interface{}{"foo": "bar"}, // this causes the property extraction code to run
 					},
-						&PropertyExtraction{PropStrings: nil, PropStringsList: nil},
+						&PropertyExtraction{PropertyPaths: nil},
 					)
 					require.Nil(t, err)
 
@@ -989,11 +1028,12 @@ func TestVectorFromBinary(t *testing.T) {
 			},
 		},
 		[]float32{1, 2, 0.7},
-		models.Vectors{
+		map[string][]float32{
 			"vector1": vector1,
 			"vector2": vector2,
 			"vector3": vector3,
 		},
+		nil,
 	)
 	before.DocID = 7
 
@@ -1018,7 +1058,7 @@ func TestMultiVectorFromBinary(t *testing.T) {
 	vector2 := [][]float32{{4, 5, 6}, {7, 8, 9}}
 	vector3 := [][]float32{{7, 8, 9}, {10, 11, 12}, {13, 14, 15}}
 	vector4 := []float32{1, 2, 3}
-	before := FromObjectMulti(
+	before := FromObject(
 		&models.Object{
 			Class:              "MyFavoriteClass",
 			CreationTimeUnix:   123456,
@@ -1066,7 +1106,7 @@ func TestMultiVectorFromBinary(t *testing.T) {
 			},
 		},
 		[]float32{1, 2, 0.7},
-		models.Vectors{
+		map[string][]float32{
 			"vector4": vector4,
 		},
 		map[string][][]float32{
@@ -1111,6 +1151,7 @@ func TestStorageInvalidObjectMarshalling(t *testing.T) {
 			},
 			nil,
 			nil,
+			nil,
 		)
 
 		_, err := invalidObj.MarshalBinary()
@@ -1127,6 +1168,7 @@ func TestStorageInvalidObjectMarshalling(t *testing.T) {
 			},
 			make([]float32, maxVectorLength+1),
 			nil,
+			nil,
 		)
 
 		_, err := invalidObj.MarshalBinary()
@@ -1142,9 +1184,10 @@ func TestStorageInvalidObjectMarshalling(t *testing.T) {
 				ID:                 strfmt.UUID("73f2eb5f-5abf-447a-81ca-74b1dd168247"),
 			},
 			nil,
-			models.Vectors{
-				"vector1": make(models.Vector, maxVectorLength+1),
+			map[string][]float32{
+				"vector1": make([]float32, maxVectorLength+1),
 			},
+			nil,
 		)
 
 		_, err := invalidObj.MarshalBinary()
@@ -1191,7 +1234,7 @@ func TestMemoryReuse(t *testing.T) {
 			ID:         strfmt.UUID(fmt.Sprintf("73f4eb5f-5abf-447a-81ca-74b1dd16824%v", i)),
 			Properties: prop,
 		}
-		before := FromObject(&obj, nil, nil)
+		before := FromObject(&obj, nil, nil, nil)
 		asBinary, err := before.MarshalBinary()
 		require.Nil(t, err)
 		if len(asBinary) > largestSize {
@@ -1208,22 +1251,19 @@ func TestMemoryReuse(t *testing.T) {
 			Properties: beforeProp,
 		}
 
-		propStrings := make([]string, 0, len(beforeProp))
-		propStringsList := make([][]string, 0, len(beforeProp))
-
+		propertyPaths := make([][]string, 0, len(beforeProp))
 		for j := range beforeProp {
-			propStrings = append(propStrings, j)
-			propStringsList = append(propStringsList, []string{j})
+			propertyPaths = append(propertyPaths, []string{j})
 		}
 
-		before := FromObject(&obj, nil, nil)
+		before := FromObject(&obj, nil, nil, nil)
 		asBinary, err := before.MarshalBinary()
 		require.Nil(t, err)
 		reuseableBuff = reuseableBuff[:len(asBinary)]
 		copy(reuseableBuff, asBinary)
 
 		afterProp := map[string]interface{}{}
-		require.Nil(t, UnmarshalProperties(reuseableBuff, &afterProp, propStrings, propStringsList))
+		require.Nil(t, UnmarshalProperties(reuseableBuff, afterProp, propertyPaths))
 		afterProps = append(afterProps, afterProp)
 	}
 
@@ -1261,19 +1301,19 @@ func benchmarkExtraction(b *testing.B, propStrings []string) {
 		},
 		nil,
 		nil,
+		nil,
 	)
 	before.DocID = 7
 	var props *PropertyExtraction
 
 	if len(propStrings) > 0 {
-		propStringsList := make([][]string, len(propStrings))
+		propertyPaths := make([][]string, len(propStrings))
 		for i, prop := range propStrings {
-			propStringsList[i] = []string{prop}
+			propertyPaths[i] = []string{prop}
 		}
 
 		props = &PropertyExtraction{
-			PropStrings:     propStrings,
-			PropStringsList: propStringsList,
+			PropertyPaths: propertyPaths,
 		}
 	}
 
@@ -1369,6 +1409,98 @@ func TestSkipMissingObjects(t *testing.T) {
 	}
 }
 
+func TestIterateThroughVectorDimensions(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		object Object
+
+		expect map[string]int
+	}{
+		{
+			name:   "empty",
+			object: Object{},
+			expect: map[string]int{},
+		},
+		{
+			name: "legacy",
+			object: Object{
+				Vector: make([]float32, 100),
+			},
+			expect: map[string]int{
+				"": 100,
+			},
+		},
+		{
+			name: "named",
+			object: Object{
+				Vectors: map[string][]float32{
+					"vec1": make([]float32, 100),
+					"vec2": make([]float32, 200),
+				},
+			},
+			expect: map[string]int{
+				"vec1": 100,
+				"vec2": 200,
+			},
+		},
+		{
+			name: "multi",
+			object: Object{
+				MultiVectors: map[string][][]float32{
+					"vec1": {
+						make([]float32, 100),
+						make([]float32, 200),
+						make([]float32, 300),
+					},
+					"vec2": {
+						make([]float32, 400),
+						make([]float32, 500),
+					},
+				},
+			},
+			expect: map[string]int{
+				"vec1": 600,
+				"vec2": 900,
+			},
+		},
+		{
+			name: "mixed",
+			object: Object{
+				Vector: make([]float32, 100),
+				Vectors: map[string][]float32{
+					"vec1": make([]float32, 200),
+					"vec2": make([]float32, 300),
+				},
+				MultiVectors: map[string][][]float32{
+					"vec3": {
+						make([]float32, 400),
+					},
+					"vec4": {
+						make([]float32, 500),
+					},
+				},
+			},
+			expect: map[string]int{
+				"":     100,
+				"vec1": 200,
+				"vec2": 300,
+				"vec3": 400,
+				"vec4": 500,
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			captured := map[string]int{}
+			err := tt.object.IterateThroughVectorDimensions(func(targetVector string, dims int) error {
+				captured[targetVector] += dims
+				return nil
+			})
+			require.NoError(t, err)
+			require.Equal(t, tt.expect, captured)
+		})
+	}
+}
+
 func BenchmarkObjectsByDocID(b *testing.B) {
 	bucket := genFakeBucket(b, 10000)
 	logger, _ := test.NewNullLogger()
@@ -1456,11 +1588,11 @@ type fakeBucket struct {
 	objects map[uint64][]byte
 }
 
-func (f *fakeBucket) GetBySecondary(_ int, _ []byte) ([]byte, error) {
+func (f *fakeBucket) GetBySecondary(_ context.Context, _ int, _ []byte) ([]byte, error) {
 	panic("not implemented")
 }
 
-func (f *fakeBucket) GetBySecondaryWithBuffer(indexID int, docIDBytes []byte, lsmBuf []byte) ([]byte, []byte, error) {
+func (f *fakeBucket) GetBySecondaryWithBuffer(ctx context.Context, indexID int, docIDBytes []byte, lsmBuf []byte) ([]byte, []byte, error) {
 	docID := binary.LittleEndian.Uint64(docIDBytes)
 	objBytes, ok := f.objects[docID]
 	if !ok {

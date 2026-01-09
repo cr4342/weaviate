@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -23,6 +23,7 @@ import (
 	"github.com/weaviate/weaviate/adapters/repos/db/lsmkv"
 	"github.com/weaviate/weaviate/adapters/repos/db/roaringset"
 	"github.com/weaviate/weaviate/entities/aggregation"
+	"github.com/weaviate/weaviate/entities/dto"
 	"github.com/weaviate/weaviate/entities/schema"
 	"github.com/weaviate/weaviate/usecases/modules"
 	schemaUC "github.com/weaviate/weaviate/usecases/schema"
@@ -32,6 +33,12 @@ type vectorIndex interface {
 	SearchByVectorDistance(ctx context.Context, vector []float32, targetDistance float32, maxLimit int64,
 		allowList helpers.AllowList) ([]uint64, []float32, error)
 	SearchByVector(ctx context.Context, vector []float32, k int, allowList helpers.AllowList) ([]uint64, []float32, error)
+}
+
+type vectorIndexMulti interface {
+	SearchByMultiVectorDistance(ctx context.Context, vector [][]float32, targetDistance float32,
+		maxLimit int64, allowList helpers.AllowList) ([]uint64, []float32, error)
+	SearchByMultiVector(ctx context.Context, vector [][]float32, k int, allowList helpers.AllowList) ([]uint64, []float32, error)
 }
 
 type Aggregator struct {
@@ -49,6 +56,7 @@ type Aggregator struct {
 	nestedCrossRefLimit    int64
 	bitmapFactory          *roaringset.BitmapFactory
 	modules                *modules.Provider
+	defaultLimit           int64
 }
 
 func New(store *lsmkv.Store, params aggregation.Params,
@@ -59,7 +67,7 @@ func New(store *lsmkv.Store, params aggregation.Params,
 	isFallbackToSearchable inverted.IsFallbackToSearchable,
 	tenant string, nestedCrossRefLimit int64,
 	bitmapFactory *roaringset.BitmapFactory,
-	modules *modules.Provider,
+	modules *modules.Provider, defaultLimit int64,
 ) *Aggregator {
 	return &Aggregator{
 		logger:                 logger,
@@ -76,6 +84,7 @@ func New(store *lsmkv.Store, params aggregation.Params,
 		nestedCrossRefLimit:    nestedCrossRefLimit,
 		bitmapFactory:          bitmapFactory,
 		modules:                modules,
+		defaultLimit:           defaultLimit,
 	}
 }
 
@@ -88,7 +97,12 @@ func (a *Aggregator) Do(ctx context.Context) (*aggregation.Result, error) {
 		return newGroupedAggregator(a).Do(ctx)
 	}
 
-	if a.params.Filters != nil || len(a.params.SearchVector) > 0 || a.params.Hybrid != nil {
+	isVectorEmpty, err := dto.IsVectorEmpty(a.params.SearchVector)
+	if err != nil {
+		return nil, fmt.Errorf("aggregator: %w", err)
+	}
+
+	if a.params.Filters != nil || !isVectorEmpty || a.params.Hybrid != nil {
 		return newFilteredAggregator(a).Do(ctx)
 	}
 

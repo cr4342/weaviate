@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -22,9 +22,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	wvt "github.com/weaviate/weaviate-go-client/v4/weaviate"
-	"github.com/weaviate/weaviate-go-client/v4/weaviate/filters"
-	"github.com/weaviate/weaviate-go-client/v4/weaviate/graphql"
+	wvt "github.com/weaviate/weaviate-go-client/v5/weaviate"
+	"github.com/weaviate/weaviate-go-client/v5/weaviate/filters"
+	"github.com/weaviate/weaviate-go-client/v5/weaviate/graphql"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema"
 	"github.com/weaviate/weaviate/entities/vectorindex/hnsw"
@@ -32,27 +32,28 @@ import (
 
 var (
 	className                           = "NamedVectors"
-	c11y                                = "c11y"
-	c11y_pq                             = "c11y_pq"
-	c11y_flat                           = "c11y_flat"
-	c11y_bq                             = "c11y_bq"
-	c11y_pq_very_long_230_chars         = "c11y_pq______bq_b9mgu3N7rCUWufddpfCqaVvr4IUjB9xpMBrmiQFIqyuUxKx5s8wCTD7iWb5gPkwNhECumphBMWXD67G9gvN4CQkylG3bDrR8p9sK02RLOGvE96jcaSKjpZrIRvjJuQliGf8BMNmzXEqH39UWGGt4zPNnZNvdPP6pIzxWG5zNpymGmJJLCHk6yP1eO3QgSdXMt0arzfcrAA1L9uZNIVT7tM"
-	contextionary                       = "contextionary"
+	m2vec                               = "m2vec"
+	m2vec_pq                            = "m2vec_pq"
+	m2vec_flat                          = "m2vec_flat"
+	m2vec_bq                            = "m2vec_bq"
+	m2vec_pq_very_long_230_chars        = "m2vec_pq_____bq_b9mgu3N7rCUWufddpfCqaVvr4IUjB9xpMBrmiQFIqyuUxKx5s8wCTD7iWb5gPkwNhECumphBMWXD67G9gvN4CQkylG3bDrR8p9sK02RLOGvE96jcaSKjpZrIRvjJuQliGf8BMNmzXEqH39UWGGt4zPNnZNvdPP6pIzxWG5zNpymGmJJLCHk6yP1eO3QgSdXMt0arzfcrAA1L9uZNIVT7tM"
+	model2vec                           = "model2vec"
 	transformers                        = "transformers"
 	transformers_flat                   = "transformers_flat"
 	transformers_pq                     = "transformers_pq"
 	transformers_bq                     = "transformers_bq"
 	transformers_bq_very_long_230_chars = "transformers_bq_b9mgu3N7rCUWufddpfCqaVvr4IUjB9xpMBrmiQFIqyuUxKx5s8wCTD7iWb5gPkwNhECumphBMWXD67G9gvN4CQkylG3bDrR8p9sK02RLOGvE96jcaSKjpZrIRvjJuQliGf8BMNmzXEqH39UWGGt4zPNnZNvdPP6pIzxWG5zNpymGmJJLCHk6yP1eO3QgSdXMt0arzfcrAA1L9uZNIVT7tM"
-	text2vecContextionary               = "text2vec-contextionary"
+	text2vecModel2Vec                   = "text2vec-model2vec"
 	text2vecTransformers                = "text2vec-transformers"
 	id1                                 = "00000000-0000-0000-0000-000000000001"
 	id2                                 = "00000000-0000-0000-0000-000000000002"
+	id3                                 = "00000000-0000-0000-0000-000000000003"
 )
 
 var targetVectors = []string{
-	c11y, c11y_flat, c11y_pq, c11y_bq,
+	m2vec, m2vec_flat, m2vec_pq, m2vec_bq,
 	transformers, transformers_flat, transformers_pq, transformers_bq,
-	transformers_bq_very_long_230_chars, c11y_pq_very_long_230_chars,
+	transformers_bq_very_long_230_chars, m2vec_pq_very_long_230_chars,
 }
 
 func createNamedVectorsClass(t *testing.T, client *wvt.Client) {
@@ -65,43 +66,43 @@ func createNamedVectorsClass(t *testing.T, client *wvt.Client) {
 			},
 		},
 		VectorConfig: map[string]models.VectorConfig{
-			c11y: {
+			m2vec: {
 				Vectorizer: map[string]interface{}{
-					text2vecContextionary: map[string]interface{}{
+					text2vecModel2Vec: map[string]interface{}{
 						"vectorizeClassName": false,
 					},
 				},
 				VectorIndexType: "hnsw",
 			},
-			c11y_flat: {
+			m2vec_flat: {
 				Vectorizer: map[string]interface{}{
-					text2vecContextionary: map[string]interface{}{
+					text2vecModel2Vec: map[string]interface{}{
 						"vectorizeClassName": false,
 					},
 				},
 				VectorIndexType: "flat",
 			},
-			c11y_pq: {
+			m2vec_pq: {
 				Vectorizer: map[string]interface{}{
-					text2vecContextionary: map[string]interface{}{
+					text2vecModel2Vec: map[string]interface{}{
 						"vectorizeClassName": false,
 					},
 				},
 				VectorIndexType:   "hnsw",
 				VectorIndexConfig: pqVectorIndexConfig(),
 			},
-			c11y_bq: {
+			m2vec_bq: {
 				Vectorizer: map[string]interface{}{
-					text2vecContextionary: map[string]interface{}{
+					text2vecModel2Vec: map[string]interface{}{
 						"vectorizeClassName": false,
 					},
 				},
 				VectorIndexType:   "flat",
 				VectorIndexConfig: bqFlatIndexConfig(),
 			},
-			c11y_pq_very_long_230_chars: {
+			m2vec_pq_very_long_230_chars: {
 				Vectorizer: map[string]interface{}{
-					text2vecContextionary: map[string]interface{}{
+					text2vecModel2Vec: map[string]interface{}{
 						"vectorizeClassName": false,
 					},
 				},
@@ -167,7 +168,7 @@ func createNamedVectorsClass(t *testing.T, client *wvt.Client) {
 		assert.Equal(t, class.VectorConfig[name].VectorIndexType, cls.VectorConfig[name].VectorIndexType)
 		vectorizerConfig, ok := cls.VectorConfig[name].Vectorizer.(map[string]interface{})
 		require.True(t, ok)
-		vectorizerName := text2vecContextionary
+		vectorizerName := text2vecModel2Vec
 		if strings.HasPrefix(name, "transformers") {
 			vectorizerName = text2vecTransformers
 		}
@@ -215,33 +216,73 @@ func sqVectorIndexConfig() map[string]interface{} {
 	}
 }
 
+func pq(trainingLimit int) map[string]interface{} {
+	return map[string]interface{}{
+		"pq": map[string]interface{}{
+			"enabled":       true,
+			"trainingLimit": trainingLimit,
+		},
+	}
+}
+
+func sq(trainingLimit int) map[string]interface{} {
+	return map[string]interface{}{
+		"pq": map[string]interface{}{
+			"enabled":       true,
+			"trainingLimit": trainingLimit,
+			"cache":         true,
+		},
+	}
+}
+
+func rq(bits int) map[string]interface{} {
+	return map[string]interface{}{
+		"rq": map[string]interface{}{
+			"enabled": true,
+			"bits":    bits,
+		},
+	}
+}
+
+func bq(multiVector bool) map[string]interface{} {
+	bq := map[string]interface{}{
+		"bq": map[string]interface{}{
+			"enabled": true,
+		},
+	}
+	if multiVector {
+		bq["multivector"] = map[string]interface{}{"enabled": true}
+	}
+	return bq
+}
+
 func getVectorsWithNearText(t *testing.T, client *wvt.Client,
 	className, id string, nearText *graphql.NearTextArgumentBuilder, targetVectors ...string,
-) map[string][]float32 {
+) map[string]models.Vector {
 	return getVectorsWithNearArgs(t, client, className, id, nearText, nil, nil, nil, false, targetVectors...)
 }
 
 func getVectorsWithNearTextWithCertainty(t *testing.T, client *wvt.Client,
 	className, id string, nearText *graphql.NearTextArgumentBuilder, targetVectors ...string,
-) map[string][]float32 {
+) map[string]models.Vector {
 	return getVectorsWithNearArgs(t, client, className, id, nearText, nil, nil, nil, true, targetVectors...)
 }
 
 func getVectorsWithNearVector(t *testing.T, client *wvt.Client,
 	className, id string, nearVector *graphql.NearVectorArgumentBuilder, targetVectors ...string,
-) map[string][]float32 {
+) map[string]models.Vector {
 	return getVectorsWithNearArgs(t, client, className, id, nil, nearVector, nil, nil, false, targetVectors...)
 }
 
 func getVectorsWithNearVectorWithCertainty(t *testing.T, client *wvt.Client,
 	className, id string, nearVector *graphql.NearVectorArgumentBuilder, targetVectors ...string,
-) map[string][]float32 {
+) map[string]models.Vector {
 	return getVectorsWithNearArgs(t, client, className, id, nil, nearVector, nil, nil, true, targetVectors...)
 }
 
 func getVectorsWithNearObjectWithCertainty(t *testing.T, client *wvt.Client,
 	className, id string, nearObject *graphql.NearObjectArgumentBuilder, targetVectors ...string,
-) map[string][]float32 {
+) map[string]models.Vector {
 	return getVectorsWithNearArgs(t, client, className, id, nil, nil, nearObject, nil, true, targetVectors...)
 }
 
@@ -253,7 +294,7 @@ func getVectorsWithNearArgs(t *testing.T, client *wvt.Client,
 	hybrid *graphql.HybridArgumentBuilder,
 	withCertainty bool,
 	targetVectors ...string,
-) map[string][]float32 {
+) map[string]models.Vector {
 	where := filters.Where().
 		WithPath([]string{"id"}).
 		WithOperator(filters.Equal).
@@ -262,9 +303,30 @@ func getVectorsWithNearArgs(t *testing.T, client *wvt.Client,
 		Name: "_additional",
 		Fields: []graphql.Field{
 			{Name: "id"},
-			{Name: fmt.Sprintf("vectors{%s}", strings.Join(targetVectors, " "))},
 		},
 	}
+
+	var (
+		requireLegacyVector   bool
+		filteredTargetVectors []string
+	)
+	for _, targetVector := range targetVectors {
+		if targetVector == "" {
+			requireLegacyVector = true
+		} else {
+			filteredTargetVectors = append(filteredTargetVectors, targetVector)
+		}
+	}
+
+	if requireLegacyVector {
+		field.Fields = append(field.Fields, graphql.Field{Name: "vector"})
+	}
+
+	if len(filteredTargetVectors) > 0 {
+		vectors := fmt.Sprintf("vectors{%s}", strings.Join(filteredTargetVectors, " "))
+		field.Fields = append(field.Fields, graphql.Field{Name: vectors})
+	}
+
 	if withCertainty {
 		field.Fields = append(field.Fields, graphql.Field{Name: "certainty"})
 	}
@@ -307,29 +369,29 @@ func getVectorsWithNearArgs(t *testing.T, client *wvt.Client,
 
 func getVectors(t *testing.T, client *wvt.Client,
 	className, id string, targetVectors ...string,
-) map[string][]float32 {
+) map[string]models.Vector {
 	return getVectorsWithNearText(t, client, className, id, nil, targetVectors...)
 }
 
-func checkTargetVectors(t *testing.T, resultVectors map[string][]float32) {
-	require.NotEmpty(t, resultVectors[c11y])
-	require.NotEmpty(t, resultVectors[c11y_flat])
-	require.NotEmpty(t, resultVectors[c11y_pq])
-	require.NotEmpty(t, resultVectors[c11y_bq])
+func checkTargetVectors(t *testing.T, resultVectors map[string]models.Vector) {
+	require.NotEmpty(t, resultVectors[m2vec])
+	require.NotEmpty(t, resultVectors[m2vec_flat])
+	require.NotEmpty(t, resultVectors[m2vec_pq])
+	require.NotEmpty(t, resultVectors[m2vec_bq])
 	require.NotEmpty(t, resultVectors[transformers])
 	require.NotEmpty(t, resultVectors[transformers_flat])
 	require.NotEmpty(t, resultVectors[transformers_pq])
 	require.NotEmpty(t, resultVectors[transformers_bq])
-	assert.Equal(t, resultVectors[c11y], resultVectors[c11y_flat])
-	assert.Equal(t, resultVectors[c11y_flat], resultVectors[c11y_pq])
-	assert.Equal(t, resultVectors[c11y_pq], resultVectors[c11y_bq])
+	assert.Equal(t, resultVectors[m2vec], resultVectors[m2vec_flat])
+	assert.Equal(t, resultVectors[m2vec_flat], resultVectors[m2vec_pq])
+	assert.Equal(t, resultVectors[m2vec_pq], resultVectors[m2vec_bq])
 	assert.Equal(t, resultVectors[transformers], resultVectors[transformers_flat])
 	assert.Equal(t, resultVectors[transformers_flat], resultVectors[transformers_pq])
 	assert.Equal(t, resultVectors[transformers_pq], resultVectors[transformers_bq])
-	assert.NotEqual(t, resultVectors[c11y], resultVectors[transformers])
-	assert.NotEqual(t, resultVectors[c11y_flat], resultVectors[transformers_flat])
-	assert.NotEqual(t, resultVectors[c11y_pq], resultVectors[transformers_pq])
-	assert.NotEqual(t, resultVectors[c11y_bq], resultVectors[transformers_bq])
+	assert.NotEqual(t, resultVectors[m2vec], resultVectors[transformers])
+	assert.NotEqual(t, resultVectors[m2vec_flat], resultVectors[transformers_flat])
+	assert.NotEqual(t, resultVectors[m2vec_pq], resultVectors[transformers_pq])
+	assert.NotEqual(t, resultVectors[m2vec_bq], resultVectors[transformers_bq])
 }
 
 func testAllObjectsIndexed(t *testing.T, client *wvt.Client, className string) {

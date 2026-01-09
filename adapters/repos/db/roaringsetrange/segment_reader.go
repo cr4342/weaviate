@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -23,58 +23,64 @@ import (
 )
 
 type SegmentReader struct {
-	cursor    SegmentCursor
-	sroarBufs [][]uint16
+	cursor      SegmentCursor
+	concurrency int
 }
 
 func NewSegmentReader(cursor *GaplessSegmentCursor) *SegmentReader {
 	return NewSegmentReaderConcurrent(cursor, 1)
 }
 
+// TODO aliszka:roaringrange add buf pool?
 func NewSegmentReaderConcurrent(cursor *GaplessSegmentCursor, concurrency int) *SegmentReader {
-	sroarBufs := make([][]uint16, concurrency)
-	for i := range sroarBufs {
-		sroarBufs[i] = make([]uint16, 4100) // sroar.maxContainerSize
-	}
-
 	return &SegmentReader{
-		cursor:    cursor,
-		sroarBufs: sroarBufs,
+		cursor:      cursor,
+		concurrency: concurrency,
 	}
 }
 
 func (r *SegmentReader) Read(ctx context.Context, value uint64, operator filters.Operator,
-) (roaringset.BitmapLayer, error) {
+) (roaringset.BitmapLayer, func(), error) {
 	if err := ctx.Err(); err != nil {
-		return roaringset.BitmapLayer{}, err
+		return roaringset.BitmapLayer{}, noopRelease, err
 	}
 
 	switch operator {
 	case filters.OperatorEqual:
-		return r.readEqual(ctx, value)
+		bm, err := r.readEqual(ctx, value)
+		return bm, noopRelease, err
 
 	case filters.OperatorNotEqual:
-		return r.readNotEqual(ctx, value)
+		bm, err := r.readNotEqual(ctx, value)
+		return bm, noopRelease, err
 
 	case filters.OperatorLessThan:
-		return r.readLessThan(ctx, value)
+		bm, err := r.readLessThan(ctx, value)
+		return bm, noopRelease, err
 
 	case filters.OperatorLessThanEqual:
-		return r.readLessThanEqual(ctx, value)
+		bm, err := r.readLessThanEqual(ctx, value)
+		return bm, noopRelease, err
 
 	case filters.OperatorGreaterThan:
-		return r.readGreaterThan(ctx, value)
+		bm, err := r.readGreaterThan(ctx, value)
+		return bm, noopRelease, err
 
 	case filters.OperatorGreaterThanEqual:
-		return r.readGreaterThanEqual(ctx, value)
+		bm, err := r.readGreaterThanEqual(ctx, value)
+		return bm, noopRelease, err
 
 	default:
-		return roaringset.BitmapLayer{}, fmt.Errorf("operator %v not supported for segments of strategy %q",
-			operator.Name(), "roaringsetrange") // TODO move strategies to separate package?
+		// TODO move strategies to separate package?
+		return roaringset.BitmapLayer{}, noopRelease,
+			fmt.Errorf("operator %v not supported for segments of strategy %q", operator.Name(), "roaringsetrange")
 	}
 }
 
 func (r *SegmentReader) firstLayer() (roaringset.BitmapLayer, bool) {
+	// bitmaps' cloning is necessary for both types of cursors: mmap and pread
+	// (pread cursor use buffers to read entire nodes from file, therefore nodes already read
+	// are later overwritten with nodes being read later)
 	_, layer, ok := r.cursor.First()
 	if !ok {
 		return roaringset.BitmapLayer{
@@ -147,7 +153,7 @@ func (r *SegmentReader) readNotEqual(ctx context.Context, value uint64,
 		return roaringset.BitmapLayer{}, err
 	}
 
-	neq.AndNotToSuperset(eq, r.sroarBufs...)
+	neq.AndNotConc(eq, r.concurrency)
 	return roaringset.BitmapLayer{
 		Additions: neq,
 		Deletions: firstLayer.Deletions,
@@ -175,7 +181,7 @@ func (r *SegmentReader) readLessThan(ctx context.Context, value uint64,
 		return roaringset.BitmapLayer{}, err
 	}
 
-	lt.AndNotToSuperset(gte, r.sroarBufs...)
+	lt.AndNotConc(gte, r.concurrency)
 	return roaringset.BitmapLayer{
 		Additions: lt,
 		Deletions: firstLayer.Deletions,
@@ -200,7 +206,7 @@ func (r *SegmentReader) readLessThanEqual(ctx context.Context, value uint64,
 		return roaringset.BitmapLayer{}, err
 	}
 
-	lte.AndNotToSuperset(gte1, r.sroarBufs...)
+	lte.AndNotConc(gte1, r.concurrency)
 	return roaringset.BitmapLayer{
 		Additions: lte,
 		Deletions: firstLayer.Deletions,
@@ -240,6 +246,11 @@ func (r *SegmentReader) readGreaterThanEqual(ctx context.Context, value uint64,
 		return firstLayer, nil
 	}
 
+	if value == 0 {
+		// all values are >= 0
+		return firstLayer, nil
+	}
+
 	gte, err := r.mergeGreaterThanEqual(ctx, value, firstLayer.Additions)
 	if err != nil {
 		return roaringset.BitmapLayer{}, err
@@ -274,9 +285,9 @@ func (r *SegmentReader) mergeGreaterThanEqual(ctx context.Context, value uint64,
 
 		if value&(1<<(bit-1)) != 0 {
 			ANDed = true
-			result.AndToSuperset(layer.Additions, r.sroarBufs...)
+			result.AndConc(layer.Additions, r.concurrency)
 		} else if ANDed {
-			result.OrToSuperset(layer.Additions, r.sroarBufs...)
+			result.OrConc(layer.Additions, r.concurrency)
 		}
 	}
 
@@ -314,20 +325,20 @@ func (r *SegmentReader) mergeBetween(ctx context.Context, valueMinInc, valueMaxE
 
 		if valueMinInc&b != 0 {
 			ANDedMin = true
-			resultMin.AndToSuperset(layer.Additions, r.sroarBufs...)
+			resultMin.AndConc(layer.Additions, r.concurrency)
 		} else if ANDedMin {
-			resultMin.OrToSuperset(layer.Additions, r.sroarBufs...)
+			resultMin.OrConc(layer.Additions, r.concurrency)
 		}
 
 		if valueMaxExc&b != 0 {
 			ANDedMax = true
-			resultMax.AndToSuperset(layer.Additions, r.sroarBufs...)
+			resultMax.AndConc(layer.Additions, r.concurrency)
 		} else if ANDedMax {
-			resultMax.OrToSuperset(layer.Additions, r.sroarBufs...)
+			resultMax.OrConc(layer.Additions, r.concurrency)
 		}
 	}
 
-	resultMin.AndNotToSuperset(resultMax, r.sroarBufs...)
+	resultMin.AndNotConc(resultMax, r.concurrency)
 
 	return resultMin, nil
 }

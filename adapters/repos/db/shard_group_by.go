@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -88,22 +88,19 @@ func (g *grouper) Do(ctx context.Context) ([]*storobj.Object, []float32, error) 
 	docIDObject := map[uint64]*storobj.Object{}
 	docIDDistance := map[uint64]float32{}
 
-	propStrings := make([]string, len(g.properties))
-	propStringsList := make([][]string, len(g.properties))
+	propertyPaths := make([][]string, len(g.properties))
 	for j := range g.properties {
-		propStrings[j] = g.properties[j]
-		propStringsList[j] = []string{g.properties[j]}
+		propertyPaths[j] = []string{g.properties[j]}
 	}
 
 	props := &storobj.PropertyExtraction{
-		PropStrings:     propStrings,
-		PropStringsList: propStringsList,
+		PropertyPaths: propertyPaths,
 	}
 
 DOCS_LOOP:
 	for i, docID := range g.ids {
 		binary.LittleEndian.PutUint64(docIDBytes, docID)
-		objData, err := g.objBucket.GetBySecondary(0, docIDBytes)
+		objData, err := g.objBucket.GetBySecondary(ctx, 0, docIDBytes)
 		if err != nil {
 			return nil, nil, fmt.Errorf("%w: could not get obj by doc id %d", err, docID)
 		}
@@ -170,7 +167,9 @@ DOCS_LOOP:
 				ID:       docIDObject[docID].ID(),
 				Distance: docIDDistance[docID],
 				Vector:   docIDObject[docID].Vector,
+				Vectors:  docIDObject[docID].GetVectors(),
 			}
+
 			hits[j] = props
 		}
 		group := &additional.Group{
@@ -214,7 +213,7 @@ func (g *grouper) getUnmarshalled(docID uint64,
 		// and we need to unmarshall it again so that a group won't get overridden
 		docIDBytes := make([]byte, 8)
 		binary.LittleEndian.PutUint64(docIDBytes, docID)
-		objData, err := g.objBucket.GetBySecondary(0, docIDBytes)
+		objData, err := g.objBucket.GetBySecondary(context.TODO(), 0, docIDBytes) // TODO: context
 		if err != nil {
 			return nil, fmt.Errorf("%w: could not get obj by doc id %d", err, docID)
 		}

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -118,6 +118,7 @@ func (m *Memtable) roaringSetAddRemoveSlices(key []byte, additions []uint64, del
 	return nil
 }
 
+// returned bitmaps are cloned and safe to mutate
 func (m *Memtable) roaringSetGet(key []byte) (roaringset.BitmapLayer, error) {
 	if err := CheckStrategyRoaringSet(m.strategy); err != nil {
 		return roaringset.BitmapLayer{}, err
@@ -134,7 +135,7 @@ func (m *Memtable) roaringSetAdjustMeta(entriesChanged int) {
 	// estimation is therefore to take the changed entries and multiply them by
 	// 2.
 	m.size += uint64(entriesChanged * 2)
-	m.metrics.size(m.size)
+	m.metrics.observeSize(m.size)
 	m.updateDirtyAt()
 }
 

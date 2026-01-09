@@ -4,20 +4,25 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
 
 package config
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/weaviate/weaviate/usecases/config/runtime"
+)
 
 // Authentication configuration
 type Authentication struct {
 	OIDC            OIDC            `json:"oidc" yaml:"oidc"`
 	AnonymousAccess AnonymousAccess `json:"anonymous_access" yaml:"anonymous_access"`
-	APIKey          APIKey
+	APIKey          StaticAPIKey    // don't change name to not break yaml files
+	DBUsers         DbUsers         `json:"db_users" yaml:"db_users"`
 }
 
 // DefaultAuthentication is the default authentication scheme when no authentication is provided
@@ -39,7 +44,11 @@ func (a Authentication) Validate() error {
 }
 
 func (a Authentication) AnyAuthMethodSelected() bool {
-	return a.AnonymousAccess.Enabled || a.OIDC.Enabled || a.APIKey.Enabled
+	return a.AnonymousAccess.Enabled || a.OIDC.Enabled || a.APIKey.Enabled || a.DBUsers.Enabled
+}
+
+func (a Authentication) AnyApiKeyAvailable() bool {
+	return a.APIKey.Enabled || a.DBUsers.Enabled
 }
 
 // AnonymousAccess considers users without any auth information as
@@ -52,17 +61,23 @@ type AnonymousAccess struct {
 
 // OIDC configures the OIDC middleware
 type OIDC struct {
-	Enabled           bool     `json:"enabled" yaml:"enabled"`
-	Issuer            string   `json:"issuer" yaml:"issuer"`
-	ClientID          string   `json:"client_id" yaml:"client_id"`
-	SkipClientIDCheck bool     `yaml:"skip_client_id_check" json:"skip_client_id_check"`
-	UsernameClaim     string   `yaml:"username_claim" json:"username_claim"`
-	GroupsClaim       string   `yaml:"groups_claim" json:"groups_claim"`
-	Scopes            []string `yaml:"scopes" json:"scopes"`
+	Enabled           bool                            `json:"enabled" yaml:"enabled"`
+	Issuer            *runtime.DynamicValue[string]   `json:"issuer" yaml:"issuer"`
+	ClientID          *runtime.DynamicValue[string]   `json:"client_id" yaml:"client_id"`
+	SkipClientIDCheck *runtime.DynamicValue[bool]     `yaml:"skip_client_id_check" json:"skip_client_id_check"`
+	UsernameClaim     *runtime.DynamicValue[string]   `yaml:"username_claim" json:"username_claim"`
+	GroupsClaim       *runtime.DynamicValue[string]   `yaml:"groups_claim" json:"groups_claim"`
+	Scopes            *runtime.DynamicValue[[]string] `yaml:"scopes" json:"scopes"`
+	Certificate       *runtime.DynamicValue[string]   `yaml:"certificate" json:"certificate"`
+	JWKSUrl           *runtime.DynamicValue[string]   `yaml:"jwks_url" json:"jwks_url"`
 }
 
-type APIKey struct {
+type StaticAPIKey struct {
 	Enabled     bool     `json:"enabled" yaml:"enabled"`
 	Users       []string `json:"users" yaml:"users"`
 	AllowedKeys []string `json:"allowed_keys" yaml:"allowed_keys"`
+}
+
+type DbUsers struct {
+	Enabled bool `json:"enabled" yaml:"enabled"`
 }

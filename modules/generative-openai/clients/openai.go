@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -19,12 +19,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"regexp"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/weaviate/weaviate/usecases/modulecomponents"
+	"github.com/weaviate/weaviate/usecases/modulecomponents/generative"
+	"github.com/weaviate/weaviate/usecases/monitoring"
 
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
@@ -33,8 +34,6 @@ import (
 	"github.com/weaviate/weaviate/modules/generative-openai/config"
 	openaiparams "github.com/weaviate/weaviate/modules/generative-openai/parameters"
 )
-
-var compile, _ = regexp.Compile(`{([\w\s]*?)}`)
 
 func buildUrlFn(isLegacy, isAzure bool, resourceName, deploymentID, baseURL, apiVersion string) (string, error) {
 	if isAzure {
@@ -76,24 +75,28 @@ func New(openAIApiKey, openAIOrganization, azureApiKey string, timeout time.Dura
 	}
 }
 
-func (v *openai) GenerateSingleResult(ctx context.Context, textProperties map[string]string, prompt string, options interface{}, debug bool, cfg moduletools.ClassConfig) (*modulecapabilities.GenerateResponse, error) {
-	forPrompt, err := v.generateForPrompt(textProperties, prompt)
+func (v *openai) GenerateSingleResult(ctx context.Context, properties *modulecapabilities.GenerateProperties, prompt string, options interface{}, debug bool, cfg moduletools.ClassConfig) (*modulecapabilities.GenerateResponse, error) {
+	monitoring.GetMetrics().ModuleExternalRequestSingleCount.WithLabelValues("generate", "openai").Inc()
+	forPrompt, err := generative.MakeSinglePrompt(generative.Text(properties), prompt)
 	if err != nil {
 		return nil, err
 	}
-	return v.Generate(ctx, cfg, forPrompt, options, debug)
+	return v.generate(ctx, cfg, forPrompt, generative.Blobs([]*modulecapabilities.GenerateProperties{properties}), options, debug)
 }
 
-func (v *openai) GenerateAllResults(ctx context.Context, textProperties []map[string]string, task string, options interface{}, debug bool, cfg moduletools.ClassConfig) (*modulecapabilities.GenerateResponse, error) {
-	forTask, err := v.generatePromptForTask(textProperties, task)
+func (v *openai) GenerateAllResults(ctx context.Context, properties []*modulecapabilities.GenerateProperties, task string, options interface{}, debug bool, cfg moduletools.ClassConfig) (*modulecapabilities.GenerateResponse, error) {
+	monitoring.GetMetrics().ModuleExternalRequestBatchCount.WithLabelValues("generate", "openai").Inc()
+	forTask, err := generative.MakeTaskPrompt(generative.Texts(properties), task)
 	if err != nil {
 		return nil, err
 	}
-	return v.Generate(ctx, cfg, forTask, options, debug)
+	return v.generate(ctx, cfg, forTask, generative.Blobs(properties), options, debug)
 }
 
-func (v *openai) Generate(ctx context.Context, cfg moduletools.ClassConfig, prompt string, options interface{}, debug bool) (*modulecapabilities.GenerateResponse, error) {
-	params := v.getParameters(cfg, options)
+func (v *openai) generate(ctx context.Context, cfg moduletools.ClassConfig, prompt string, imageProperties []map[string]*string, options interface{}, debug bool) (*modulecapabilities.GenerateResponse, error) {
+	monitoring.GetMetrics().ModuleExternalRequests.WithLabelValues("generate", "openai").Inc()
+	startTime := time.Now()
+	params := v.getParameters(cfg, options, imageProperties)
 	isAzure := config.IsAzure(params.IsAzure, params.ResourceName, params.DeploymentID)
 	debugInformation := v.getDebugInformation(debug, prompt)
 
@@ -107,10 +110,16 @@ func (v *openai) Generate(ctx context.Context, cfg moduletools.ClassConfig, prom
 		return nil, errors.Wrap(err, "generate input")
 	}
 
+	defer func() {
+		monitoring.GetMetrics().ModuleExternalRequestDuration.WithLabelValues("generate", oaiUrl).Observe(time.Since(startTime).Seconds())
+	}()
+
 	body, err := json.Marshal(input)
 	if err != nil {
 		return nil, errors.Wrap(err, "marshal body")
 	}
+
+	monitoring.GetMetrics().ModuleExternalRequestSize.WithLabelValues("generate", oaiUrl).Observe(float64(len(body)))
 
 	req, err := http.NewRequestWithContext(ctx, "POST", oaiUrl,
 		bytes.NewReader(body))
@@ -128,7 +137,16 @@ func (v *openai) Generate(ctx context.Context, cfg moduletools.ClassConfig, prom
 	req.Header.Add("Content-Type", "application/json")
 
 	res, err := v.httpClient.Do(req)
+	if res != nil {
+		vrst := monitoring.GetMetrics().ModuleExternalResponseStatus
+		vrst.WithLabelValues("generate", oaiUrl, fmt.Sprintf("%v", res.StatusCode)).Inc()
+	}
 	if err != nil {
+		code := -1
+		if res != nil {
+			code = res.StatusCode
+		}
+		monitoring.GetMetrics().ModuleExternalError.WithLabelValues("generate", "openai", "OpenAI API", fmt.Sprintf("%v", code)).Inc()
 		return nil, errors.Wrap(err, "send POST request")
 	}
 	defer res.Body.Close()
@@ -138,6 +156,10 @@ func (v *openai) Generate(ctx context.Context, cfg moduletools.ClassConfig, prom
 	if err != nil {
 		return nil, errors.Wrap(err, "read response body")
 	}
+
+	monitoring.GetMetrics().ModuleExternalResponseSize.WithLabelValues("generate", oaiUrl).Observe(float64(len(bodyBytes)))
+	vrst := monitoring.GetMetrics().ModuleExternalResponseStatus
+	vrst.WithLabelValues("generate", oaiUrl, fmt.Sprintf("%v", res.StatusCode)).Inc()
 
 	var resBody generateResponse
 	if err := json.Unmarshal(bodyBytes, &resBody); err != nil {
@@ -176,7 +198,7 @@ func (v *openai) Generate(ctx context.Context, cfg moduletools.ClassConfig, prom
 	}, nil
 }
 
-func (v *openai) getParameters(cfg moduletools.ClassConfig, options interface{}) openaiparams.Params {
+func (v *openai) getParameters(cfg moduletools.ClassConfig, options interface{}, imagePropertiesArray []map[string]*string) openaiparams.Params {
 	settings := config.NewClassSettings(cfg)
 
 	var params openaiparams.Params
@@ -204,7 +226,9 @@ func (v *openai) getParameters(cfg moduletools.ClassConfig, options interface{})
 	}
 	if params.Temperature == nil {
 		temperature := settings.Temperature()
-		params.Temperature = &temperature
+		if temperature != nil {
+			params.Temperature = temperature
+		}
 	}
 	if params.TopP == nil {
 		topP := settings.TopP()
@@ -219,9 +243,20 @@ func (v *openai) getParameters(cfg moduletools.ClassConfig, options interface{})
 		params.PresencePenalty = &presencePenalty
 	}
 	if params.MaxTokens == nil {
-		maxTokens := int(settings.MaxTokens())
-		params.MaxTokens = &maxTokens
+		if settings.MaxTokens() != nil && *settings.MaxTokens() != -1 {
+			maxTokens := int(*settings.MaxTokens())
+			params.MaxTokens = &maxTokens
+		}
 	}
+	if params.ReasoningEffort == nil {
+		params.ReasoningEffort = settings.ReasoningEffort()
+	}
+	if params.Verbosity == nil {
+		params.Verbosity = settings.Verbosity()
+	}
+
+	params.Images = generative.ParseImageProperties(params.Images, params.ImageProperties, imagePropertiesArray)
+
 	return params
 }
 
@@ -256,15 +291,15 @@ func (v *openai) buildOpenAIUrl(ctx context.Context, params openaiparams.Params)
 	deploymentID := params.DeploymentID
 	resourceName := params.ResourceName
 
-	if headerBaseURL := v.getValueFromContext(ctx, "X-Openai-Baseurl"); headerBaseURL != "" {
+	if headerBaseURL := modulecomponents.GetValueFromContext(ctx, "X-Openai-Baseurl"); headerBaseURL != "" {
 		baseURL = headerBaseURL
 	}
 
-	if headerDeploymentID := v.getValueFromContext(ctx, "X-Azure-Deployment-Id"); headerDeploymentID != "" {
+	if headerDeploymentID := modulecomponents.GetValueFromContext(ctx, "X-Azure-Deployment-Id"); headerDeploymentID != "" {
 		deploymentID = headerDeploymentID
 	}
 
-	if headerResourceName := v.getValueFromContext(ctx, "X-Azure-Resource-Name"); headerResourceName != "" {
+	if headerResourceName := modulecomponents.GetValueFromContext(ctx, "X-Azure-Resource-Name"); headerResourceName != "" {
 		resourceName = headerResourceName
 	}
 
@@ -277,48 +312,75 @@ func (v *openai) buildOpenAIUrl(ctx context.Context, params openaiparams.Params)
 func (v *openai) generateInput(prompt string, params openaiparams.Params) (generateInput, error) {
 	if config.IsLegacy(params.Model) {
 		return generateInput{
-			Prompt:           prompt,
-			Model:            params.Model,
-			FrequencyPenalty: params.FrequencyPenalty,
-			MaxTokens:        params.MaxTokens,
-			N:                params.N,
-			PresencePenalty:  params.PresencePenalty,
-			Stop:             params.Stop,
-			Temperature:      params.Temperature,
-			TopP:             params.TopP,
+			Prompt:              prompt,
+			Model:               params.Model,
+			FrequencyPenalty:    params.FrequencyPenalty,
+			MaxCompletionTokens: params.MaxTokens,
+			N:                   params.N,
+			PresencePenalty:     params.PresencePenalty,
+			Stop:                params.Stop,
+			Temperature:         params.Temperature,
+			TopP:                params.TopP,
 		}, nil
 	} else {
 		var input generateInput
+
+		var content any
+		if len(params.Images) > 0 {
+			imageInput := contentImageInput{}
+			imageInput = append(imageInput, contentText{
+				Type: "text",
+				Text: prompt,
+			})
+			for i := range params.Images {
+				url := fmt.Sprintf("data:image/jpeg;base64,%s", *params.Images[i])
+				imageInput = append(imageInput, contentImage{
+					Type:     "image_url",
+					ImageURL: contentImageURL{URL: &url},
+				})
+			}
+			content = imageInput
+		} else {
+			content = prompt
+		}
+
 		messages := []message{{
 			Role:    "user",
-			Content: prompt,
+			Content: content,
 		}}
 
 		var tokens *int
 		var err error
-		if config.IsThirdPartyProvider(params.BaseURL, params.IsAzure, params.ResourceName, params.DeploymentID) {
-			tokens, err = v.determineTokens(config.GetMaxTokensForModel(params.Model), *params.MaxTokens, params.Model, messages)
+		maxTokensForModel := config.GetMaxTokensForModel(params.Model)
+		if config.IsThirdPartyProvider(params.BaseURL, params.IsAzure, params.ResourceName, params.DeploymentID) && maxTokensForModel != nil {
+			tokens, err = v.determineTokens(*maxTokensForModel, params.MaxTokens, params.Model, messages)
+			if err != nil {
+				return input, errors.Wrap(err, "determine tokens count")
+			}
 		} else {
 			tokens = params.MaxTokens
 		}
 
-		if err != nil {
-			return input, errors.Wrap(err, "determine tokens count")
-		}
 		input = generateInput{
-			Messages:         messages,
-			Stream:           false,
-			FrequencyPenalty: params.FrequencyPenalty,
-			MaxTokens:        tokens,
-			N:                params.N,
-			PresencePenalty:  params.PresencePenalty,
-			Stop:             params.Stop,
-			Temperature:      params.Temperature,
-			TopP:             params.TopP,
+			Messages:            messages,
+			Stream:              false,
+			MaxCompletionTokens: tokens,
+			FrequencyPenalty:    params.FrequencyPenalty,
+			N:                   params.N,
+			PresencePenalty:     params.PresencePenalty,
+			Stop:                params.Stop,
+			Temperature:         params.Temperature,
+			TopP:                params.TopP,
+			ReasoningEffort:     params.ReasoningEffort,
+			Verbosity:           params.Verbosity,
 		}
 		if !config.IsAzure(params.IsAzure, params.ResourceName, params.DeploymentID) {
 			// model is mandatory for OpenAI calls, but obsolete for Azure calls
 			input.Model = params.Model
+			if strings.HasPrefix(input.Model, "gpt-4o") {
+				input.MaxCompletionTokens = nil
+				input.MaxTokens = tokens
+			}
 		}
 		return input, nil
 	}
@@ -336,17 +398,23 @@ func (v *openai) getError(statusCode int, requestID string, resBodyError *openAI
 	if resBodyError != nil {
 		errorMsg = fmt.Sprintf("%s error: %v", errorMsg, resBodyError.Message)
 	}
+	monitoring.GetMetrics().ModuleExternalError.WithLabelValues("generate", "openai", endpoint, fmt.Sprintf("%v", statusCode)).Inc()
 	return errors.New(errorMsg)
 }
 
-func (v *openai) determineTokens(maxTokensSetting float64, classSetting int, model string, messages []message) (*int, error) {
+func (v *openai) determineTokens(maxTokensSetting float64, classSetting *int, model string, messages []message) (*int, error) {
+	monitoring.GetMetrics().ModuleExternalBatchLength.WithLabelValues("generate", "openai").Observe(float64(len(messages)))
 	tokenMessagesCount, err := getTokensCount(model, messages)
 	if err != nil {
-		maxTokens := 0
-		return &maxTokens, err
+		return nil, err
+	}
+	if classSetting == nil {
+		// if class setting is not set, assume that max value was requested
+		maxTokens := int(maxTokensSetting)
+		classSetting = &maxTokens
 	}
 	messageTokens := tokenMessagesCount
-	if messageTokens+classSetting >= int(maxTokensSetting) {
+	if *classSetting+messageTokens >= int(maxTokensSetting) {
 		// max token limit must be in range: [1, maxTokensSetting) that's why -1 is added
 		maxTokens := int(maxTokensSetting) - messageTokens - 1
 		return &maxTokens, nil
@@ -359,30 +427,6 @@ func (v *openai) getApiKeyHeaderAndValue(apiKey string, isAzure bool) (string, s
 		return "api-key", apiKey
 	}
 	return "Authorization", fmt.Sprintf("Bearer %s", apiKey)
-}
-
-func (v *openai) generatePromptForTask(textProperties []map[string]string, task string) (string, error) {
-	marshal, err := json.Marshal(textProperties)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf(`'%v:
-%v`, task, string(marshal)), nil
-}
-
-func (v *openai) generateForPrompt(textProperties map[string]string, prompt string) (string, error) {
-	all := compile.FindAll([]byte(prompt), -1)
-	for _, match := range all {
-		originalProperty := string(match)
-		replacedProperty := compile.FindStringSubmatch(originalProperty)[1]
-		replacedProperty = strings.TrimSpace(replacedProperty)
-		value := textProperties[replacedProperty]
-		if value == "" {
-			return "", errors.Errorf("Following property has empty value: '%v'. Make sure you spell the property name correctly, verify that the property exists and has a value", replacedProperty)
-		}
-		prompt = strings.ReplaceAll(prompt, originalProperty, value)
-	}
-	return prompt, nil
 }
 
 func (v *openai) getApiKey(ctx context.Context, isAzure bool) (string, error) {
@@ -402,7 +446,7 @@ func (v *openai) getApiKey(ctx context.Context, isAzure bool) (string, error) {
 }
 
 func (v *openai) getApiKeyFromContext(ctx context.Context, apiKey, envVarValue, envVar string) (string, error) {
-	if apiKeyValue := v.getValueFromContext(ctx, apiKey); apiKeyValue != "" {
+	if apiKeyValue := modulecomponents.GetValueFromContext(ctx, apiKey); apiKeyValue != "" {
 		return apiKeyValue, nil
 	}
 	if envVarValue != "" {
@@ -411,47 +455,58 @@ func (v *openai) getApiKeyFromContext(ctx context.Context, apiKey, envVarValue, 
 	return "", fmt.Errorf("no api key found neither in request header: %s nor in environment variable under %s", apiKey, envVar)
 }
 
-func (v *openai) getValueFromContext(ctx context.Context, key string) string {
-	if value := ctx.Value(key); value != nil {
-		if keyHeader, ok := value.([]string); ok && len(keyHeader) > 0 && len(keyHeader[0]) > 0 {
-			return keyHeader[0]
-		}
-	}
-	// try getting header from GRPC if not successful
-	if apiKey := modulecomponents.GetValueFromGRPC(ctx, key); len(apiKey) > 0 && len(apiKey[0]) > 0 {
-		return apiKey[0]
-	}
-
-	return ""
-}
-
 func (v *openai) getOpenAIOrganization(ctx context.Context) string {
-	if value := v.getValueFromContext(ctx, "X-Openai-Organization"); value != "" {
+	if value := modulecomponents.GetValueFromContext(ctx, "X-Openai-Organization"); value != "" {
 		return value
 	}
 	return v.openAIOrganization
 }
 
 type generateInput struct {
-	Prompt           string    `json:"prompt,omitempty"`
-	Messages         []message `json:"messages,omitempty"`
-	Stream           bool      `json:"stream,omitempty"`
-	Model            string    `json:"model,omitempty"`
-	FrequencyPenalty *float64  `json:"frequency_penalty,omitempty"`
-	Logprobs         *bool     `json:"logprobs,omitempty"`
-	TopLogprobs      *int      `json:"top_logprobs,omitempty"`
-	MaxTokens        *int      `json:"max_tokens,omitempty"`
-	N                *int      `json:"n,omitempty"`
-	PresencePenalty  *float64  `json:"presence_penalty,omitempty"`
-	Stop             []string  `json:"stop,omitempty"`
-	Temperature      *float64  `json:"temperature,omitempty"`
-	TopP             *float64  `json:"top_p,omitempty"`
+	Prompt              string    `json:"prompt,omitempty"`
+	Messages            []message `json:"messages,omitempty"`
+	Stream              bool      `json:"stream,omitempty"`
+	Model               string    `json:"model,omitempty"`
+	FrequencyPenalty    *float64  `json:"frequency_penalty,omitempty"`
+	Logprobs            *bool     `json:"logprobs,omitempty"`
+	TopLogprobs         *int      `json:"top_logprobs,omitempty"`
+	MaxCompletionTokens *int      `json:"max_completion_tokens,omitempty"`
+	MaxTokens           *int      `json:"max_tokens,omitempty"`
+	N                   *int      `json:"n,omitempty"`
+	PresencePenalty     *float64  `json:"presence_penalty,omitempty"`
+	Stop                []string  `json:"stop,omitempty"`
+	Temperature         *float64  `json:"temperature,omitempty"`
+	TopP                *float64  `json:"top_p,omitempty"`
+	ReasoningEffort     *string   `json:"reasoning_effort,omitempty"`
+	Verbosity           *string   `json:"verbosity,omitempty"`
 }
 
-type message struct {
+type responseMessage struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
 	Name    string `json:"name,omitempty"`
+}
+
+type message struct {
+	Role    string      `json:"role"`
+	Content interface{} `json:"content"` // string or array of contentText and contentImage
+	Name    string      `json:"name,omitempty"`
+}
+
+type contentImageInput []interface{}
+
+type contentText struct {
+	Type string `json:"type"`
+	Text string `json:"text"`
+}
+
+type contentImage struct {
+	Type     string          `json:"type"`
+	ImageURL contentImageURL `json:"image_url,omitempty"`
+}
+
+type contentImageURL struct {
+	URL *string `json:"url"`
 }
 
 type generateResponse struct {
@@ -463,8 +518,8 @@ type generateResponse struct {
 type choice struct {
 	FinishReason string
 	Index        float32
-	Text         string   `json:"text,omitempty"`
-	Message      *message `json:"message,omitempty"`
+	Text         string           `json:"text,omitempty"`
+	Message      *responseMessage `json:"message,omitempty"`
 }
 
 type openAIApiError struct {

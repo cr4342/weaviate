@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -17,10 +17,12 @@ import (
 	"testing"
 
 	"github.com/go-openapi/strfmt"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+
 	"github.com/weaviate/weaviate/entities/additional"
 	"github.com/weaviate/weaviate/entities/filters"
 	"github.com/weaviate/weaviate/entities/models"
@@ -54,7 +56,6 @@ func Test_GetAction(t *testing.T) {
 		schemaManager := &fakeSchemaManager{
 			GetSchemaResponse: schema,
 		}
-		locks := &fakeLocks{}
 		cfg := &config.WeaviateConfig{}
 		cfg.Config.QueryDefaults.Limit = 20
 		cfg.Config.QueryMaximumResults = 200
@@ -63,9 +64,10 @@ func Test_GetAction(t *testing.T) {
 		extender = &fakeExtender{}
 		projectorFake = &fakeProjector{}
 		metrics = &fakeMetrics{}
-		manager = NewManager(locks, schemaManager, cfg, logger,
+		manager = NewManager(schemaManager, cfg, logger,
 			authorizer, vectorRepo,
-			getFakeModulesProviderWithCustomExtenders(extender, projectorFake), metrics, nil)
+			getFakeModulesProviderWithCustomExtenders(extender, projectorFake), metrics, nil,
+			NewAutoSchemaManager(schemaManager, vectorRepo, cfg, authorizer, logger, prometheus.NewPedanticRegistry()))
 	}
 
 	t.Run("get non-existing action by id", func(t *testing.T) {
@@ -293,7 +295,7 @@ func Test_GetAction(t *testing.T) {
 							"featureProjection": getDefaultParam("featureProjection"),
 						},
 					}, nil, "")
-				assert.Equal(t, errors.New("get extend: unknown capability: featureProjection"), err)
+				assert.Equal(t, errors.New("get extend: unknown capability: featureProjection").Error(), err.Error())
 			})
 
 			t.Run("semantic path", func(t *testing.T) {
@@ -312,7 +314,7 @@ func Test_GetAction(t *testing.T) {
 							"semanticPath": getDefaultParam("semanticPath"),
 						},
 					}, nil, "")
-				assert.Equal(t, errors.New("get extend: unknown capability: semanticPath"), err)
+				assert.Equal(t, errors.New("get extend: unknown capability: semanticPath").Error(), err.Error())
 			})
 
 			t.Run("nearest neighbors", func(t *testing.T) {
@@ -683,7 +685,6 @@ func Test_GetThing(t *testing.T) {
 		schemaManager := &fakeSchemaManager{
 			GetSchemaResponse: schema,
 		}
-		locks := &fakeLocks{}
 		cfg := &config.WeaviateConfig{}
 		cfg.Config.QueryDefaults.Limit = 20
 		cfg.Config.QueryMaximumResults = 200
@@ -692,9 +693,10 @@ func Test_GetThing(t *testing.T) {
 		extender = &fakeExtender{}
 		projectorFake = &fakeProjector{}
 		metrics := &fakeMetrics{}
-		manager = NewManager(locks, schemaManager, cfg, logger,
+		manager = NewManager(schemaManager, cfg, logger,
 			authorizer, vectorRepo,
-			getFakeModulesProviderWithCustomExtenders(extender, projectorFake), metrics, nil)
+			getFakeModulesProviderWithCustomExtenders(extender, projectorFake), metrics, nil,
+			NewAutoSchemaManager(schemaManager, vectorRepo, cfg, authorizer, logger, prometheus.NewPedanticRegistry()))
 	}
 
 	t.Run("get non-existing thing by id", func(t *testing.T) {
@@ -778,7 +780,7 @@ func Test_GetThing(t *testing.T) {
 							"featureProjection": getDefaultParam("featureProjection"),
 						},
 					}, nil, "")
-				assert.Equal(t, errors.New("get extend: unknown capability: featureProjection"), err)
+				assert.Equal(t, errors.New("get extend: unknown capability: featureProjection").Error(), err.Error())
 			})
 
 			t.Run("nearest neighbors", func(t *testing.T) {
@@ -1061,7 +1063,6 @@ type fakeGetManager struct {
 	extender        *fakeExtender
 	projector       *fakeProjector
 	authorizer      *mocks.FakeAuthorizer
-	locks           *fakeLocks
 	metrics         *fakeMetrics
 	modulesProvider *fakeModulesProvider
 }
@@ -1072,7 +1073,6 @@ func newFakeGetManager(schema schema.Schema, opts ...func(*fakeGetManager)) fake
 		extender:        new(fakeExtender),
 		projector:       new(fakeProjector),
 		authorizer:      mocks.NewMockAuthorizer(),
-		locks:           new(fakeLocks),
 		metrics:         new(fakeMetrics),
 		modulesProvider: new(fakeModulesProvider),
 	}
@@ -1084,14 +1084,16 @@ func newFakeGetManager(schema schema.Schema, opts ...func(*fakeGetManager)) fake
 	schemaManager := &fakeSchemaManager{
 		GetSchemaResponse: schema,
 	}
+
 	cfg := &config.WeaviateConfig{}
 	cfg.Config.QueryDefaults.Limit = 20
 	cfg.Config.QueryMaximumResults = 200
 	cfg.Config.TrackVectorDimensions = true
 	logger, _ := test.NewNullLogger()
 	r.modulesProvider = getFakeModulesProviderWithCustomExtenders(r.extender, r.projector)
-	r.Manager = NewManager(r.locks, schemaManager, cfg, logger,
-		r.authorizer, r.repo, r.modulesProvider, r.metrics, nil)
+	r.Manager = NewManager(schemaManager, cfg, logger,
+		r.authorizer, r.repo, r.modulesProvider, r.metrics, nil,
+		NewAutoSchemaManager(schemaManager, r.repo, cfg, r.authorizer, logger, prometheus.NewPedanticRegistry()))
 
 	return r
 }

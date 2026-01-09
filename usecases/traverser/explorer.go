@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -15,7 +15,10 @@ import (
 	"context"
 	"fmt"
 	"runtime"
+	"time"
 
+	"github.com/weaviate/weaviate/adapters/repos/db/ttl"
+	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema/configvalidation"
 
 	enterrors "github.com/weaviate/weaviate/entities/errors"
@@ -36,7 +39,6 @@ import (
 	"github.com/weaviate/weaviate/entities/storobj"
 	"github.com/weaviate/weaviate/usecases/config"
 	"github.com/weaviate/weaviate/usecases/floatcomp"
-	"github.com/weaviate/weaviate/usecases/modulecomponents/generictypes"
 	uc "github.com/weaviate/weaviate/usecases/schema"
 	"github.com/weaviate/weaviate/usecases/traverser/grouper"
 )
@@ -64,6 +66,7 @@ type explorerMetrics interface {
 type ModulesProvider interface {
 	ValidateSearchParam(name string, value interface{}, className string) error
 	CrossClassValidateSearchParam(name string, value interface{}) error
+	IsTargetVectorMultiVector(className, targetVector string) (bool, error)
 	VectorFromSearchParam(ctx context.Context, className, targetVector, tenant, param string, params interface{},
 		findVectorFn modulecapabilities.FindVectorFn[[]float32]) ([]float32, error)
 	MultiVectorFromSearchParam(ctx context.Context, className, targetVector, tenant, param string, params interface{},
@@ -74,7 +77,7 @@ type ModulesProvider interface {
 	MultiCrossClassVectorFromSearchParam(ctx context.Context, param string,
 		params interface{}, findVectorFn modulecapabilities.FindVectorFn[[][]float32]) ([][]float32, string, error)
 	GetExploreAdditionalExtend(ctx context.Context, in []search.Result,
-		moduleParams map[string]interface{}, searchVector []float32,
+		moduleParams map[string]interface{}, searchVector models.Vector,
 		argumentModuleParams map[string]interface{}) ([]search.Result, error)
 	ListExploreAdditionalExtend(ctx context.Context, in []search.Result,
 		moduleParams map[string]interface{},
@@ -88,10 +91,10 @@ type objectsSearcher interface {
 
 	// GraphQL Get{} queries
 	Search(ctx context.Context, params dto.GetParams) ([]search.Result, error)
-	VectorSearch(ctx context.Context, params dto.GetParams, targetVectors []string, searchVectors [][]float32) ([]search.Result, error)
+	VectorSearch(ctx context.Context, params dto.GetParams, targetVectors []string, searchVectors []models.Vector) ([]search.Result, error)
 
 	// GraphQL Explore{} queries
-	CrossClassVectorSearch(ctx context.Context, vector []float32, targetVector string, offset, limit int,
+	CrossClassVectorSearch(ctx context.Context, vector models.Vector, targetVector string, offset, limit int,
 		filters *filters.LocalFilter) ([]search.Result, error)
 
 	// Near-params searcher
@@ -129,10 +132,11 @@ func (e *Explorer) SetSchemaGetter(sg uc.SchemaGetter) {
 func (e *Explorer) GetClass(ctx context.Context,
 	params dto.GetParams,
 ) ([]interface{}, error) {
+	searchStartTime := time.Now()
 	if params.Pagination == nil {
 		params.Pagination = &filters.Pagination{
 			Offset: 0,
-			Limit:  100,
+			Limit:  int(e.config.QueryDefaults.LimitGraphQL),
 		}
 	}
 
@@ -149,7 +153,7 @@ func (e *Explorer) GetClass(ctx context.Context,
 		if err != nil {
 			return nil, err
 		}
-		return e.searchResultsToGetResponse(ctx, res, nil, params)
+		return e.searchResultsToGetResponse(ctx, res, nil, params, searchStartTime)
 	}
 
 	if params.NearVector != nil || params.NearObject != nil || len(params.ModuleParams) > 0 {
@@ -157,14 +161,14 @@ func (e *Explorer) GetClass(ctx context.Context,
 		if err != nil {
 			return nil, err
 		}
-		return e.searchResultsToGetResponse(ctx, res, searchVector, params)
+		return e.searchResultsToGetResponse(ctx, res, searchVector, params, searchStartTime)
 	}
 
 	res, err := e.getClassList(ctx, params)
 	if err != nil {
 		return nil, err
 	}
-	return e.searchResultsToGetResponse(ctx, res, nil, params)
+	return e.searchResultsToGetResponse(ctx, res, nil, params, searchStartTime)
 }
 
 func (e *Explorer) getClassKeywordBased(ctx context.Context, params dto.GetParams) ([]search.Result, error) {
@@ -211,7 +215,7 @@ func (e *Explorer) getClassKeywordBased(ctx context.Context, params dto.GetParam
 
 func (e *Explorer) getClassVectorSearch(ctx context.Context,
 	params dto.GetParams,
-) ([]search.Result, []float32, error) {
+) ([]search.Result, models.Vector, error) {
 	targetVectors, err := e.targetFromParams(ctx, params)
 	if err != nil {
 		return nil, nil, errors.Errorf("explorer: get class: vectorize params: %v", err)
@@ -234,9 +238,9 @@ func (e *Explorer) getClassVectorSearch(ctx context.Context,
 	return res, []float32{}, nil
 }
 
-func (e *Explorer) searchForTargets(ctx context.Context, params dto.GetParams, targetVectors []string, searchVectorParams *searchparams.NearVector) ([]search.Result, [][]float32, error) {
+func (e *Explorer) searchForTargets(ctx context.Context, params dto.GetParams, targetVectors []string, searchVectorParams *searchparams.NearVector) ([]search.Result, []models.Vector, error) {
 	var err error
-	searchVectors := make([][]float32, len(targetVectors))
+	searchVectors := make([]models.Vector, len(targetVectors))
 	eg := enterrors.NewErrorGroupWrapper(e.logger)
 	eg.SetLimit(2 * _NUMCPU)
 	for i := range targetVectors {
@@ -293,7 +297,9 @@ func (e *Explorer) searchForTargets(ctx context.Context, params dto.GetParams, t
 		res = grouped
 	}
 
-	if e.modulesProvider != nil {
+	// This operation cannot be performed with hybrid search.
+	// In case of hybrid it needs to be done later with combined results from vector and keyword search
+	if e.modulesProvider != nil && params.HybridSearch == nil {
 		res, err = e.modulesProvider.GetExploreAdditionalExtend(ctx, res,
 			params.AdditionalProperties.ModuleParams, searchVectors[0], params.ModuleParams)
 		if err != nil {
@@ -373,7 +379,7 @@ func (e *Explorer) getClassList(ctx context.Context,
 			if errors.As(err, &e) {
 				return nil, e
 			}
-			return nil, errors.Errorf("explorer: list class: search: %v", err)
+			return nil, fmt.Errorf("explorer: list class: search: %w", err)
 		}
 	}
 
@@ -402,13 +408,13 @@ func (e *Explorer) getClassList(ctx context.Context,
 	return res, nil
 }
 
-func (e *Explorer) searchResultsToGetResponse(ctx context.Context, input []search.Result, searchVector []float32, params dto.GetParams) ([]interface{}, error) {
-	output := make([]interface{}, 0, len(input))
-	results, err := e.searchResultsToGetResponseWithType(ctx, input, searchVector, params)
+func (e *Explorer) searchResultsToGetResponse(ctx context.Context, input []search.Result, searchVector models.Vector, params dto.GetParams, searchStartTime time.Time) ([]interface{}, error) {
+	results, err := e.searchResultsToGetResponseWithType(ctx, input, searchVector, params, searchStartTime)
 	if err != nil {
 		return nil, err
 	}
 
+	output := make([]interface{}, 0, len(results))
 	if params.GroupBy != nil {
 		for _, result := range results {
 			wrapper := map[string]interface{}{}
@@ -423,7 +429,7 @@ func (e *Explorer) searchResultsToGetResponse(ctx context.Context, input []searc
 	return output, nil
 }
 
-func (e *Explorer) searchResultsToGetResponseWithType(ctx context.Context, input []search.Result, searchVector []float32, params dto.GetParams) ([]search.Result, error) {
+func (e *Explorer) searchResultsToGetResponseWithType(ctx context.Context, input []search.Result, searchVector models.Vector, params dto.GetParams, searchStartTime time.Time) ([]search.Result, error) {
 	var output []search.Result
 	replEnabled, err := e.replicationEnabled(params)
 	if err != nil {
@@ -433,6 +439,15 @@ func (e *Explorer) searchResultsToGetResponseWithType(ctx context.Context, input
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+
+		keep, err := e.keepObjectsWithTTL(params, res, searchStartTime)
+		if err != nil {
+			return nil, errors.Errorf("object ttl filtering: %v", err)
+		}
+		if !keep {
+			continue
+		}
+
 		additionalProperties := make(map[string]interface{})
 
 		if res.AdditionalProperties != nil {
@@ -494,7 +509,7 @@ func (e *Explorer) searchResultsToGetResponseWithType(ctx context.Context, input
 		}
 
 		if len(params.AdditionalProperties.Vectors) > 0 {
-			vectors := make(map[string][]float32)
+			vectors := make(map[string]models.Vector)
 			for _, targetVector := range params.AdditionalProperties.Vectors {
 				vectors[targetVector] = res.Vectors[targetVector]
 			}
@@ -674,13 +689,13 @@ func (e *Explorer) targetFromParams(ctx context.Context,
 
 func (e *Explorer) vectorFromParamsForTarget(ctx context.Context,
 	nv *searchparams.NearVector, no *searchparams.NearObject, moduleParams map[string]interface{}, className, tenant, target string, index int,
-) ([]float32, error) {
+) (models.Vector, error) {
 	return e.nearParamsVector.vectorFromParams(ctx, nv, no, moduleParams, className, tenant, target, index)
 }
 
 func (e *Explorer) vectorFromExploreParams(ctx context.Context,
 	params ExploreParams,
-) ([]float32, string, error) {
+) (models.Vector, string, error) {
 	err := e.nearParamsVector.validateNearParams(params.NearVector, params.NearObject, params.ModuleParams)
 	if err != nil {
 		return nil, "", err
@@ -721,7 +736,7 @@ func (e *Explorer) crossClassVectorFromModules(ctx context.Context,
 ) ([]float32, string, error) {
 	if e.modulesProvider != nil {
 		vector, targetVector, err := e.modulesProvider.CrossClassVectorFromSearchParam(ctx,
-			paramName, paramValue, generictypes.FindVectorFn(e.nearParamsVector.findVector),
+			paramName, paramValue, e.nearParamsVector.findVector,
 		)
 		if err != nil {
 			return nil, "", errors.Errorf("vectorize params: %v", err)
@@ -748,29 +763,75 @@ func (e *Explorer) replicationEnabled(params dto.GetParams) (bool, error) {
 	return class.ReplicationConfig != nil && class.ReplicationConfig.Factor > 1, nil
 }
 
+func (e *Explorer) keepObjectsWithTTL(params dto.GetParams, input search.Result, searchStartTime time.Time) (bool, error) {
+	if e.schemaGetter == nil {
+		return false, fmt.Errorf("schemaGetter not set")
+	}
+
+	class := e.schemaGetter.ReadOnlyClass(params.ClassName)
+	if class == nil {
+		return false, fmt.Errorf("class not found in schema: %q", params.ClassName)
+	}
+
+	// Skip TTL filtering if searchStartTime is zero (e.g., during hybrid search)
+	if searchStartTime.IsZero() {
+		return true, nil
+	}
+	if !ttl.IsTtlEnabled(class.ObjectTTLConfig) || !class.ObjectTTLConfig.FilterExpiredObjects {
+		return true, nil
+	}
+
+	var expirationTime time.Time
+
+	switch class.ObjectTTLConfig.DeleteOn {
+	case filters.InternalPropCreationTimeUnix:
+		expirationTime = time.UnixMilli(input.Created)
+
+	case filters.InternalPropLastUpdateTimeUnix:
+		expirationTime = time.UnixMilli(input.Updated)
+	default:
+		dateTime, exists := input.Schema.(map[string]interface{})[class.ObjectTTLConfig.DeleteOn]
+		if !exists {
+			// if object has no TTL date set, we keep it
+			return true, nil
+		}
+		deleteOnTimeStr, ok := dateTime.(string)
+		if !ok {
+			return false, fmt.Errorf("date as string expected, got %T", dateTime)
+		}
+		var err error
+		expirationTime, err = time.Parse(time.RFC3339, deleteOnTimeStr)
+		if err != nil {
+			return false, fmt.Errorf("parse date: %w", err)
+		}
+	}
+	expirationThreshold := expirationTime.Add(time.Second * time.Duration(class.ObjectTTLConfig.DefaultTTL))
+	return expirationThreshold.After(searchStartTime), nil
+}
+
 func ExtractDistanceFromParams(params dto.GetParams) (distance float64, withDistance bool) {
 	if params.NearVector != nil {
 		distance = params.NearVector.Distance
 		withDistance = params.NearVector.WithDistance
-		return
+		return distance, withDistance
 	}
 
 	if params.NearObject != nil {
 		distance = params.NearObject.Distance
 		withDistance = params.NearObject.WithDistance
-		return
+		return distance, withDistance
 	}
 
 	if params.HybridSearch != nil {
 		if params.HybridSearch.NearTextParams != nil {
 			distance = params.HybridSearch.NearTextParams.Distance
 			withDistance = params.HybridSearch.NearTextParams.WithDistance
-			return
+			return distance, withDistance
 		}
 		if params.HybridSearch.NearVectorParams != nil {
 			distance = params.HybridSearch.NearVectorParams.Distance
 			withDistance = params.HybridSearch.NearVectorParams.WithDistance
-			return
+			return distance, withDistance
 		}
 	}
 
@@ -778,64 +839,64 @@ func ExtractDistanceFromParams(params dto.GetParams) (distance float64, withDist
 		distance, withDistance = extractDistanceFromModuleParams(params.ModuleParams)
 	}
 
-	return
+	return distance, withDistance
 }
 
 func ExtractCertaintyFromParams(params dto.GetParams) (certainty float64) {
 	if params.NearVector != nil {
 		certainty = params.NearVector.Certainty
-		return
+		return certainty
 	}
 
 	if params.NearObject != nil {
 		certainty = params.NearObject.Certainty
-		return
+		return certainty
 	}
 
 	if len(params.ModuleParams) == 1 {
 		certainty = extractCertaintyFromModuleParams(params.ModuleParams)
-		return
+		return certainty
 	}
 
-	return
+	return certainty
 }
 
 func extractCertaintyFromExploreParams(params ExploreParams) (certainty float64) {
 	if params.NearVector != nil {
 		certainty = params.NearVector.Certainty
-		return
+		return certainty
 	}
 
 	if params.NearObject != nil {
 		certainty = params.NearObject.Certainty
-		return
+		return certainty
 	}
 
 	if len(params.ModuleParams) == 1 {
 		certainty = extractCertaintyFromModuleParams(params.ModuleParams)
 	}
 
-	return
+	return certainty
 }
 
 func extractDistanceFromExploreParams(params ExploreParams) (distance float64, withDistance bool) {
 	if params.NearVector != nil {
 		distance = params.NearVector.Distance
 		withDistance = params.NearVector.WithDistance
-		return
+		return distance, withDistance
 	}
 
 	if params.NearObject != nil {
 		distance = params.NearObject.Distance
 		withDistance = params.NearObject.WithDistance
-		return
+		return distance, withDistance
 	}
 
 	if len(params.ModuleParams) == 1 {
 		distance, withDistance = extractDistanceFromModuleParams(params.ModuleParams)
 	}
 
-	return
+	return distance, withDistance
 }
 
 func extractCertaintyFromModuleParams(moduleParams map[string]interface{}) float64 {
@@ -858,15 +919,15 @@ func extractDistanceFromModuleParams(moduleParams map[string]interface{}) (dista
 			if nearParam.SimilarityMetricProvided() {
 				if certainty := nearParam.GetCertainty(); certainty != 0 {
 					distance, withDistance = 0, false
-					return
+					return distance, withDistance
 				}
 				distance, withDistance = nearParam.GetDistance(), true
-				return
+				return distance, withDistance
 			}
 		}
 	}
 
-	return
+	return distance, withDistance
 }
 
 func (e *Explorer) trackUsageGet(res search.Results, params dto.GetParams) {

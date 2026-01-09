@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,7 +14,7 @@ package parameters
 import (
 	"fmt"
 
-	"github.com/tailor-inc/graphql"
+	"github.com/tailor-platform/graphql"
 )
 
 func input(prefix string) *graphql.InputObjectFieldConfig {
@@ -69,6 +69,14 @@ func input(prefix string) *graphql.InputObjectFieldConfig {
 				},
 				"stopSequences": &graphql.InputObjectFieldConfig{
 					Description: "stopSequences",
+					Type:        graphql.NewList(graphql.String),
+				},
+				"images": &graphql.InputObjectFieldConfig{
+					Description: "images",
+					Type:        graphql.NewList(graphql.String),
+				},
+				"imageProperties": &graphql.InputObjectFieldConfig{
+					Description: "imageProperties",
 					Type:        graphql.NewList(graphql.String),
 				},
 			},

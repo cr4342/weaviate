@@ -4,12 +4,12 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
 
-package test
+package authz
 
 import (
 	"bytes"
@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/test/helper"
 )
@@ -32,8 +33,8 @@ func TestCollectEndpoints(t *testing.T) {
 }
 
 func TestAuthzAllEndpointsNoPermissionDynamically(t *testing.T) {
-	adminKey := "admin-Key"
-	adminUser := "admin-User"
+	adminKey := "admin-key"
+	adminUser := "admin-user"
 	customKey := "custom-key"
 	customUser := "custom-user"
 
@@ -45,6 +46,7 @@ func TestAuthzAllEndpointsNoPermissionDynamically(t *testing.T) {
 	tenantNames := []string{
 		"Tenant1", "Tenant2", "Tenant3",
 	}
+	helper.DeleteClassWithAuthz(t, className, helper.CreateAuth(adminKey))
 	helper.CreateClassAuth(t, &models.Class{Class: className, MultiTenancyConfig: &models.MultiTenancyConfig{
 		Enabled: true,
 	}}, adminKey)
@@ -65,33 +67,65 @@ func TestAuthzAllEndpointsNoPermissionDynamically(t *testing.T) {
 		"/.well-known/openid-configuration",
 		"/.well-known/ready",
 		"/meta",
-		"/authz/users/own-roles", // will return roles for own user
-		"/backups/{backend}",     // we ignore backup because there is multiple endpoints doesn't need authZ and many validations
+		"/users/own-info",    // will return info for own user
+		"/backups/{backend}", // we ignore backup because there is multiple endpoints doesn't need authZ and many validations
 		"/backups/{backend}/{id}",
 		"/backups/{backend}/{id}/restore",
+		"/replication/replicate/{id}", // for the same reason as backups above
+		"/replication/replicate/{id}/cancel",
+		"/replication/sharding-state",
+		"/tasks",                // tasks is internal endpoint
+		"/classifications/{id}", // requires to get classification by id first before checking of authz permissions
+	}
+
+	ignoreGetAll := []string{
+		"/authz/roles",
+		"/objects",
+		"/schema",
+		"/schema/{className}/tenants",
+		"/schema/{className}/tenants/{tenantName}",
+		"/users/db",
+		"/aliases",
 	}
 
 	for _, endpoint := range endpoints {
 		url := fmt.Sprintf("http://%s/v1%s", compose.GetWeaviate().URI(), endpoint.path)
 		url = strings.ReplaceAll(url, "/objects/{className}/{id}", fmt.Sprintf("/objects/%s/%s", className, UUID1.String()))
 		url = strings.ReplaceAll(url, "/objects/{id}", fmt.Sprintf("/objects/%s", UUID1.String()))
+		url = strings.ReplaceAll(url, "/replication/replicate/{id}", fmt.Sprintf("/replication/replicate/%s", UUID1.String()))
+		url = strings.ReplaceAll(
+			url,
+			"/replication/scale",
+			fmt.Sprintf("/replication/scale?collection=%s&replicationFactor=%d", className, 1),
+		)
 		url = strings.ReplaceAll(url, "{className}", className)
 		url = strings.ReplaceAll(url, "{tenantName}", "Tenant1")
 		url = strings.ReplaceAll(url, "{shardName}", "Shard1")
-		url = strings.ReplaceAll(url, "{id}", "admin-User")
+		url = strings.ReplaceAll(url, "{id}", "admin-user")
 		url = strings.ReplaceAll(url, "{backend}", "filesystem")
 		url = strings.ReplaceAll(url, "{propertyName}", "someProperty")
+		url = strings.ReplaceAll(url, "{user_id}", "admin-user")
+		url = strings.ReplaceAll(url, "{userType}", "db")
+		url = strings.ReplaceAll(url, "{aliasName}", "alias")
+		url = strings.ReplaceAll(url, "{groupType}", "oidc")
 
 		t.Run(url+"("+strings.ToUpper(endpoint.method)+")", func(t *testing.T) {
 			require.NotContains(t, url, "{")
 			require.NotContains(t, url, "}")
+
+			shallIgnore := slices.Contains(ignoreEndpoints, endpoint.path) ||
+				(endpoint.method == http.MethodGet && slices.Contains(ignoreGetAll, endpoint.path))
+			if shallIgnore {
+				t.Skip("Endpoint is in ignore list")
+				return
+			}
 
 			var req *http.Request
 			var err error
 
 			endpoint.method = strings.ToUpper(endpoint.method)
 
-			if endpoint.method == "POST" || endpoint.method == "PUT" || endpoint.method == "PATCH" || endpoint.method == "DELETE" {
+			if endpoint.method == http.MethodPost || endpoint.method == http.MethodPut || endpoint.method == http.MethodPatch || endpoint.method == http.MethodDelete {
 				req, err = http.NewRequest(endpoint.method, url, bytes.NewBuffer(endpoint.validGeneratedBodyData))
 				require.Nil(t, err)
 				req.Header.Set("Content-Type", "application/json")
@@ -107,9 +141,6 @@ func TestAuthzAllEndpointsNoPermissionDynamically(t *testing.T) {
 			require.Nil(t, err)
 			defer resp.Body.Close()
 
-			if slices.Contains(ignoreEndpoints, endpoint.path) {
-				return
-			}
 			require.Equal(t, http.StatusForbidden, resp.StatusCode)
 		})
 	}

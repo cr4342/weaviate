@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,7 +14,7 @@ package docker
 import (
 	"context"
 	"fmt"
-	"strings"
+	"os/exec"
 	"time"
 
 	"github.com/docker/go-connections/nat"
@@ -35,10 +35,7 @@ func (d *DockerCompose) Containers() []*DockerContainer {
 func (d *DockerCompose) Terminate(ctx context.Context) error {
 	var errs error
 	for _, c := range d.containers {
-		// TODO : remove this once issue got resolved in testcontainers
-		// this because the timeout is too short and hardcoded
-		// ref https://github.com/testcontainers/testcontainers-go/blob/35bf0cd0707d6ff21a8e7c7fdb39c5dfa560f142/docker.go#L309
-		if err := c.container.Terminate(ctx); err != nil && !strings.Contains(err.Error(), "is already in progress") {
+		if err := testcontainers.TerminateContainer(c.container, testcontainers.StopContext(ctx)); err != nil {
 			errs = errors.Wrapf(err, "cannot terminate: %v", c.name)
 		}
 	}
@@ -65,10 +62,7 @@ func (d *DockerCompose) Stop(ctx context.Context, container string, timeout *tim
 func (d *DockerCompose) TerminateContainer(ctx context.Context, container string) error {
 	for idx, c := range d.containers {
 		if c.name == container {
-			// TODO : remove this once issue got resolved in testcontainers
-			// this because the timeout is too short and hardcoded
-			// ref https://github.com/testcontainers/testcontainers-go/blob/35bf0cd0707d6ff21a8e7c7fdb39c5dfa560f142/docker.go#L309
-			if err := c.container.Terminate(ctx); err != nil && !strings.Contains(err.Error(), "is already in progress") {
+			if err := testcontainers.TerminateContainer(c.container, testcontainers.StopContext(ctx)); err != nil {
 				return fmt.Errorf("cannot stop %q: %w", c.name, err)
 			}
 			d.containers = append(d.containers[:idx], d.containers[idx+1:]...)
@@ -101,7 +95,7 @@ func (d *DockerCompose) StopAt(ctx context.Context, nodeIndex int, timeout *time
 	}
 
 	// sleep to make sure that the off node is detected by memberlist and marked failed
-	// it shall be used with combination of "FAST_FAILURE_DETECTION" env flag
+	// it shall be used with combination of "MEMBERLIST_FAST_FAILURE_DETECTION" env flag
 	time.Sleep(3 * time.Second)
 
 	return nil
@@ -151,6 +145,12 @@ func (d *DockerCompose) ContainerAt(index int) (*DockerContainer, error) {
 
 func (d *DockerCompose) GetMinIO() *DockerContainer {
 	return d.getContainerByName(MinIO)
+}
+
+func (d *DockerCompose) StopMinIO(ctx context.Context) error {
+	minio := d.getContainerByName(MinIO)
+
+	return minio.container.Stop(ctx, nil)
 }
 
 func (d *DockerCompose) GetGCS() *DockerContainer {
@@ -208,11 +208,68 @@ func (d *DockerCompose) GetMockOIDC() *DockerContainer {
 	return d.getContainerByName(MockOIDC)
 }
 
+func (d *DockerCompose) GetMockOIDCHelper() *DockerContainer {
+	return d.getContainerByName(MockOIDCHelper)
+}
+
 func (d *DockerCompose) getContainerByName(name string) *DockerContainer {
 	for _, c := range d.containers {
 		if c.name == name {
 			return c
 		}
 	}
+	return nil
+}
+
+// DisconnectFromNetwork disconnects a container from the network by its index
+func (d *DockerCompose) DisconnectFromNetwork(ctx context.Context, containerName string) error {
+	container := d.getContainerByName(containerName)
+	if container == nil {
+		return fmt.Errorf("container with name %s was not found", containerName)
+	}
+
+	if d.network == nil {
+		return fmt.Errorf("network is nil")
+	}
+
+	// Get the network name
+	networkName := d.network.Name
+	// Get the container ID
+	containerID := container.container.GetContainerID()
+
+	// Execute docker network disconnect command
+	cmd := exec.CommandContext(ctx, "docker", "network", "disconnect", networkName, containerID)
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("failed to disconnect container %s (id: %s) from network: %w", container.name, containerID, err)
+	}
+	// sleep to make sure that the off node is detected by memberlist and marked failed
+	time.Sleep(3 * time.Second)
+	return nil
+}
+
+// ConnectToNetwork connects a container to the network by its index
+func (d *DockerCompose) ConnectToNetwork(ctx context.Context, containerName string) error {
+	container := d.getContainerByName(containerName)
+	if container == nil {
+		return fmt.Errorf("container with name %s was not found", containerName)
+	}
+
+	if d.network == nil {
+		return fmt.Errorf("network is nil")
+	}
+
+	// Get the network name
+	networkName := d.network.Name
+	// Get the container ID
+	containerID := container.container.GetContainerID()
+
+	// Execute docker network connect command
+	cmd := exec.CommandContext(ctx, "docker", "network", "connect", networkName, containerID)
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("failed to connect container %s (id: %s) to network: %w", container.name, containerID, err)
+	}
+
+	// sleep to make sure that the off node is detected by memberlist and connected to the network
+	time.Sleep(3 * time.Second)
 	return nil
 }

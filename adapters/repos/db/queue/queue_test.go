@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -13,10 +13,12 @@ package queue
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -407,5 +409,213 @@ func BenchmarkQueuePush(b *testing.B) {
 		for j := 0; j < 20_000; j++ {
 			d.Push(rec)
 		}
+	}
+}
+
+func TestPartialChunkRecovery(t *testing.T) {
+	tests := []struct {
+		name     string
+		truncate int64
+		records  int
+	}{
+		{"truncate full record", -10, 4},
+		{"truncate mid record", -2, 4},
+		{"truncate record length", -11, 4},
+		{"truncate after header", 13, 0},
+		{"empty file", 0, 0},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			s := makeScheduler(t, 1)
+			s.Start()
+
+			tmpDir := t.TempDir()
+
+			_, e := streamExecutor()
+			q := makeQueueWith(t, s, e, 500, tmpDir)
+
+			// write 5 records
+			for i := 0; i < 5; i++ {
+				err := q.Push(bytes.Repeat([]byte{1}, 10))
+				require.NoError(t, err)
+			}
+
+			// close the queue to ensure all records are flushed
+			err := q.Close()
+			require.NoError(t, err)
+
+			// ensure there is a chunk file
+			entries, err := os.ReadDir(tmpDir)
+			require.NoError(t, err)
+			require.Len(t, entries, 1)
+
+			stat, err := os.Stat(filepath.Join(tmpDir, entries[0].Name()))
+			require.NoError(t, err)
+			size := stat.Size()
+
+			// manually corrupt the file
+			chunkFile := filepath.Join(tmpDir, entries[0].Name())
+			if test.truncate < 0 {
+				// truncate the file from the end
+				err = os.Truncate(chunkFile, int64(size+test.truncate))
+			} else {
+				// truncate the file from the beginning
+				err = os.Truncate(chunkFile, test.truncate)
+			}
+			require.NoError(t, err)
+
+			// open the queue again
+			// this should not return an error
+			q = makeQueueWith(t, s, e, 500, tmpDir)
+			require.NoError(t, err)
+
+			s.RegisterQueue(q)
+			q.Pause()
+
+			// manually promote a partial chunk to a full chunk
+			err = q.w.Promote()
+			require.NoError(t, err)
+
+			batch, err := q.DequeueBatch()
+			require.NoError(t, err)
+			if test.records == 0 {
+				require.Nil(t, batch)
+			} else {
+				require.NotNil(t, batch)
+				require.Len(t, batch.Tasks, test.records)
+			}
+		})
+	}
+}
+
+func TestQueueAutoReleaseResources(t *testing.T) {
+	t.Parallel()
+
+	t.Run("releases bufio writer after inactivity period", func(t *testing.T) {
+		t.Parallel()
+
+		s := makeScheduler(t)
+		s.Start()
+		defer s.Close()
+
+		q := makeQueue(t, s, discardExecutor())
+		q.Pause() // prevent scheduler from processing the queue
+		q.inactivityPeriod = 400 * time.Millisecond
+		pushMany(t, q, 1, 100, 200, 300)
+		require.Equal(t, int64(3), q.Size())
+		q.staleTimeout = 0 // disable stale timeout for this test
+
+		batch, err := q.DequeueBatch()
+		require.NoError(t, err)
+		batch.Done()
+
+		// bufio writer should be in use
+		require.NotNil(t, q.w.w.w)
+
+		// wait for longer than the inactivity period
+		time.Sleep(700 * time.Millisecond)
+
+		// call DequeueBatch to trigger the inactivity check
+		_, err = q.DequeueBatch()
+		require.NoError(t, err)
+
+		// bufio writer should be released
+		require.Nil(t, q.w.w.w)
+
+		// push another record to ensure the queue still works
+		err = q.Push(makeRecord(1, 400))
+		require.NoError(t, err)
+		require.Equal(t, int64(1), q.Size())
+
+		_, err = q.DequeueBatch()
+		require.NoError(t, err)
+
+		// bufio writer should be in use again
+		require.NotNil(t, q.w.w.w)
+	})
+
+	t.Run("doesn't release bufio writer after inactivity period if queue is not empty", func(t *testing.T) {
+		t.Parallel()
+
+		s := makeScheduler(t)
+		s.Start()
+		defer s.Close()
+
+		q := makeQueue(t, s, discardExecutor())
+		q.Pause() // prevent scheduler from processing the queue
+		q.inactivityPeriod = 400 * time.Millisecond
+		pushMany(t, q, 1, 100, 200, 300)
+		require.Equal(t, int64(3), q.Size())
+		q.staleTimeout = 0 // disable stale timeout for this test
+
+		// bufio writer should be in use
+		require.NotNil(t, q.w.w.w)
+
+		// wait for longer than the inactivity period
+		time.Sleep(700 * time.Millisecond)
+
+		// call DequeueBatch to trigger the inactivity check
+		batch, err := q.DequeueBatch()
+		require.NoError(t, err)
+		batch.Done()
+
+		// bufio writer should not be released
+		require.NotNil(t, q.w.w.w)
+	})
+}
+
+func TestQueueListFiles(t *testing.T) {
+	ctx := t.Context()
+	s := makeScheduler(t, 1)
+	s.Start()
+
+	tmpDir := t.TempDir()
+
+	_, e := streamExecutor()
+	q := makeQueueWith(t, s, e, 100, tmpDir)
+
+	// ListFiles on empty queue
+	files, err := q.ListFiles(ctx, tmpDir)
+	require.NoError(t, err)
+	require.Len(t, files, 0)
+
+	// write 50 records
+	for i := 0; i < 50; i++ {
+		err := q.Push(bytes.Repeat([]byte{1}, 10))
+		require.NoError(t, err)
+	}
+
+	// close the queue to ensure all records are flushed
+	err = q.Close()
+	require.NoError(t, err)
+
+	// ensure there is a chunk file
+	entries, err := os.ReadDir(tmpDir)
+	require.NoError(t, err)
+	require.Len(t, entries, 8)
+
+	// ListFiles on non-empty queue
+	files, err = q.ListFiles(ctx, tmpDir)
+	require.NoError(t, err)
+	require.Len(t, files, 8)
+
+	// check that returned file names are relative to basePath
+	for i, f := range files {
+		require.Equal(t, entries[i].Name(), f)
+	}
+
+	// use a different basePath
+	p := strings.Split(tmpDir, string(os.PathSeparator))
+	base, tail := p[:3], p[3:]
+	basePath := strings.Join(base, string(os.PathSeparator))
+	files, err = q.ListFiles(ctx, basePath)
+	require.NoError(t, err)
+	require.Len(t, files, 8)
+
+	// check that returned file names are relative to new basePath
+	for i, f := range files {
+		expected := strings.Join(append(tail, entries[i].Name()), string(os.PathSeparator))
+		require.Equal(t, expected, f)
 	}
 }

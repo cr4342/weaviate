@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -17,18 +17,84 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
+	"strings"
+	"sync"
 
-	"github.com/edsrzf/mmap-go"
+	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
+	"github.com/weaviate/weaviate/adapters/repos/db/roaringset"
+	"github.com/weaviate/weaviate/adapters/repos/db/roaringsetrange"
+
 	"github.com/pkg/errors"
+
+	"github.com/bits-and-blooms/bloom/v3"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
+	"github.com/weaviate/sroar"
 	"github.com/weaviate/weaviate/adapters/repos/db/lsmkv/segmentindex"
+	"github.com/weaviate/weaviate/entities/diskio"
 	"github.com/weaviate/weaviate/entities/lsmkv"
+	"github.com/weaviate/weaviate/entities/schema"
 	entsentry "github.com/weaviate/weaviate/entities/sentry"
-	"github.com/willf/bloom"
+	"github.com/weaviate/weaviate/usecases/memwatch"
+	"github.com/weaviate/weaviate/usecases/mmap"
+	"github.com/weaviate/weaviate/usecases/monitoring"
 )
+
+type Segment interface {
+	getPath() string
+	setPath(path string)
+	getStrategy() segmentindex.Strategy
+	getSecondaryIndexCount() uint16
+	getLevel() uint16
+	Size() int64
+	setSize(size int64)
+	incRef()
+	decRef()
+	getRefs() int
+
+	indexSize() int
+	payloadSize() int
+	close() error
+	dropMarked() error
+	get(key []byte) ([]byte, error)
+	getBySecondary(pos int, key []byte, buffer []byte) ([]byte, []byte, []byte, error)
+	getCollection(key []byte) ([]value, error)
+	getInvertedData() *segmentInvertedData
+	isLoaded() bool
+	markForDeletion() error
+	stripTmpExtensions(leftSegmentID, rightSegmentID string) error
+	MergeTombstones(other *sroar.Bitmap) (*sroar.Bitmap, error)
+	newCollectionCursor() innerCursorCollection
+	newCollectionCursorReusable() *segmentCursorCollectionReusable
+	newCursor() innerCursorReplaceAllKeys
+	newCursorWithSecondaryIndex(pos int) *segmentCursorReplace
+	newMapCursor() innerCursorMap
+	newNodeReader(offset nodeOffset, operation string) (*nodeReader, error)
+	newRoaringSetCursor() roaringset.SegmentCursor
+	newRoaringSetRangeCursor() roaringsetrange.SegmentCursor
+	newRoaringSetRangeReader() roaringsetrange.InnerReader
+	quantileKeys(q int) [][]byte
+	ReadOnlyTombstones() (*sroar.Bitmap, error)
+	replaceStratParseData(in []byte) ([]byte, []byte, error)
+	roaringSetGet(key []byte, bitmapBufPool roaringset.BitmapBufPool) (roaringset.BitmapLayer, func(), error)
+	roaringSetMergeWith(key []byte, input roaringset.BitmapLayer, bitmapBufPool roaringset.BitmapBufPool) error
+
+	// map/bmw specific
+	hasKey(key []byte) bool
+	getDocCount(key []byte) uint64
+	getPropertyLengths() (map[uint64]uint32, error)
+	newInvertedCursorReusable() *segmentCursorInvertedReusable
+	newSegmentBlockMax(key []byte, queryTermIndex int, idf float64, propertyBoost float32, tombstones *sroar.Bitmap, filterDocIds helpers.AllowList, averagePropLength float64, config schema.BM25Config) *SegmentBlockMax
+
+	// replace specific
+	getCountNetAdditions() int
+	existsKey(key []byte) (bool, error)
+}
 
 type segment struct {
 	path                string
+	metaPaths           []string
 	level               uint16
 	secondaryIndexCount uint16
 	version             uint16
@@ -44,12 +110,12 @@ type segment struct {
 	logger              logrus.FieldLogger
 	metrics             *Metrics
 	size                int64
-	mmapContents        bool
+	readFromMemory      bool
+	unMapContents       bool
 
 	useBloomFilter        bool // see bucket for more datails
 	bloomFilter           *bloom.BloomFilter
 	secondaryBloomFilters []*bloom.BloomFilter
-	bloomFilterMetrics    *bloomFilterMetrics
 
 	// the net addition this segment adds with respect to all previous segments
 	calcCountNetAdditions bool // see bucket for more datails
@@ -57,6 +123,9 @@ type segment struct {
 
 	invertedHeader *segmentindex.HeaderInverted
 	invertedData   *segmentInvertedData
+
+	observeMetaWrite diskio.MeteredWriterCallback // used for precomputing meta (cna + bloom)
+	refCount         int
 }
 
 type diskIndex interface {
@@ -79,17 +148,36 @@ type diskIndex interface {
 	QuantileKeys(q int) [][]byte
 }
 
+type segmentConfig struct {
+	mmapContents                 bool
+	useBloomFilter               bool
+	calcCountNetAdditions        bool
+	overwriteDerived             bool
+	enableChecksumValidation     bool
+	MinMMapSize                  int64
+	allocChecker                 memwatch.AllocChecker
+	fileList                     map[string]int64
+	precomputedCountNetAdditions *int
+	writeMetadata                bool
+}
+
+// newSegment creates a new segment structure, representing an LSM disk segment.
+//
+// This function is partially copied by a function called preComputeSegmentMeta.
+// Any changes made here should likely be made in preComputeSegmentMeta as well,
+// and vice versa. This is absolutely not ideal, but in the short time I was able
+// to consider this, I wasn't able to find a way to unify the two -- there are
+// subtle differences.
 func newSegment(path string, logger logrus.FieldLogger, metrics *Metrics,
-	existsLower existsOnLowerSegmentsFn, mmapContents bool,
-	useBloomFilter bool, calcCountNetAdditions bool, overwriteDerived bool,
-) (_ *segment, err error) {
+	existsLower existsOnLowerSegmentsFn, cfg segmentConfig,
+) (_ *segment, rerr error) {
 	defer func() {
 		p := recover()
 		if p == nil {
 			return
 		}
 		entsentry.Recover(p)
-		err = fmt.Errorf("unexpected error loading segment %q: %v", path, p)
+		rerr = fmt.Errorf("unexpected error loading segment %q: %v", path, p)
 	}()
 
 	file, err := os.Open(path)
@@ -97,17 +185,72 @@ func newSegment(path string, logger logrus.FieldLogger, metrics *Metrics,
 		return nil, fmt.Errorf("open file: %w", err)
 	}
 
-	fileInfo, err := file.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("stat file: %w", err)
+	// The lifetime of the `file` exceeds this constructor as we store the open file for later use in `contentFile`.
+	// invariant: We close **only** if any error happened after successfully opening the file. To avoid leaking open file descriptor.
+	// NOTE: This `defer` works even with `err` being shadowed in the whole function because defer checks for named `rerr` return value.
+	defer func() {
+		if rerr != nil {
+			file.Close()
+		}
+	}()
+
+	var size int64
+	if cfg.fileList != nil {
+		if fileSize, ok := cfg.fileList[file.Name()]; ok {
+			size = fileSize
+		}
 	}
 
-	contents, err := mmap.MapRegion(file, int(fileInfo.Size()), mmap.RDONLY, 0, 0)
-	if err != nil {
-		return nil, fmt.Errorf("mmap file: %w", err)
+	// fallback to getting the filesize from disk in case it wasn't prefetched (for example, for new segments after compaction)
+	if size == 0 {
+		fileInfo, err := file.Stat()
+		if err != nil {
+			return nil, fmt.Errorf("stat file: %w", err)
+		}
+		size = fileInfo.Size()
 	}
 
-	header, err := segmentindex.ParseHeader(bytes.NewReader(contents[:segmentindex.HeaderSize]))
+	// mmap has some overhead, we can read small files directly to memory
+	var contents []byte
+	var unMapContents bool
+	var allocCheckerErr error
+
+	if size <= cfg.MinMMapSize { // check if it is a candidate for full reading
+		if cfg.allocChecker == nil {
+			logger.WithFields(logrus.Fields{
+				"path":        path,
+				"size":        size,
+				"minMMapSize": cfg.MinMMapSize,
+			}).Info("allocChecker is nil, skipping memory pressure check for new segment")
+		} else {
+			allocCheckerErr = cfg.allocChecker.CheckAlloc(size) // check if we have enough memory
+			if allocCheckerErr != nil {
+				logger.Debugf("memory pressure: cannot fully read segment")
+			}
+		}
+	}
+
+	useBloomFilter := cfg.useBloomFilter
+	readFromMemory := cfg.mmapContents
+	if size > cfg.MinMMapSize || cfg.allocChecker == nil || allocCheckerErr != nil { // mmap the file if it's too large or if we have memory pressure
+		contents2, err := mmap.MapRegion(file, int(size), mmap.RDONLY, 0, 0)
+		if err != nil {
+			return nil, fmt.Errorf("mmap file: %w", err)
+		}
+		contents = contents2
+		unMapContents = true
+	} else { // read the file into memory if it's small enough and we have enough memory
+		meteredF := diskio.NewMeteredReader(file, diskio.MeteredReaderCallback(metrics.ReadObserver("readSegmentFile")))
+		bufio.NewReader(meteredF)
+		contents, err = io.ReadAll(meteredF)
+		if err != nil {
+			return nil, fmt.Errorf("read file: %w", err)
+		}
+		unMapContents = false
+		readFromMemory = true
+		useBloomFilter = false
+	}
+	header, err := segmentindex.ParseHeader(contents[:segmentindex.HeaderSize])
 	if err != nil {
 		return nil, fmt.Errorf("parse header: %w", err)
 	}
@@ -116,9 +259,28 @@ func newSegment(path string, logger logrus.FieldLogger, metrics *Metrics,
 		return nil, fmt.Errorf("unsupported strategy in segment: %w", err)
 	}
 
+	if header.Version >= segmentindex.SegmentV1 && cfg.enableChecksumValidation {
+		file.Seek(0, io.SeekStart)
+		headerSize := int64(segmentindex.HeaderSize)
+		if header.Strategy == segmentindex.StrategyInverted {
+			headerSize += int64(segmentindex.HeaderInvertedSize)
+		}
+		segmentFile := segmentindex.NewSegmentFile(segmentindex.WithReader(file))
+		if err := segmentFile.ValidateChecksum(size, headerSize); err != nil {
+			return nil, fmt.Errorf("validate segment %q: %w", path, err)
+		}
+	}
+
 	primaryIndex, err := header.PrimaryIndex(contents)
 	if err != nil {
 		return nil, fmt.Errorf("extract primary index position: %w", err)
+	}
+
+	// if there are no secondary indices and checksum validation is enabled,
+	// we need to remove the checksum bytes from the primary index
+	// See below for the same logic if there are secondary indices
+	if header.Version >= segmentindex.SegmentV1 && cfg.enableChecksumValidation && header.SecondaryIndices == 0 {
+		primaryIndex = primaryIndex[:len(primaryIndex)-segmentindex.ChecksumSize]
 	}
 
 	primaryDiskIndex := segmentindex.NewDiskTree(primaryIndex)
@@ -136,6 +298,20 @@ func newSegment(path string, logger logrus.FieldLogger, metrics *Metrics,
 		dataEndPos = invertedHeader.TombstoneOffset
 	}
 
+	stratLabel := header.Strategy.String()
+	observeWrite := monitoring.GetMetrics().FileIOWrites.With(prometheus.Labels{
+		"strategy":  stratLabel,
+		"operation": "segmentMetadata",
+	})
+
+	if unMapContents {
+		// a map was created, track it
+		monitoring.GetMetrics().MmapOperations.With(prometheus.Labels{
+			"operation": "mmap",
+			"strategy":  stratLabel,
+		}).Inc()
+	}
+
 	seg := &segment{
 		level:                 header.Level,
 		path:                  path,
@@ -143,23 +319,27 @@ func newSegment(path string, logger logrus.FieldLogger, metrics *Metrics,
 		version:               header.Version,
 		secondaryIndexCount:   header.SecondaryIndices,
 		segmentStartPos:       header.IndexStart,
-		segmentEndPos:         uint64(fileInfo.Size()),
+		segmentEndPos:         uint64(size),
 		strategy:              header.Strategy,
 		dataStartPos:          dataStartPos,
 		dataEndPos:            dataEndPos,
 		index:                 primaryDiskIndex,
 		logger:                logger,
 		metrics:               metrics,
-		size:                  fileInfo.Size(),
-		mmapContents:          mmapContents,
+		size:                  size,
+		readFromMemory:        readFromMemory,
 		useBloomFilter:        useBloomFilter,
-		calcCountNetAdditions: calcCountNetAdditions,
+		calcCountNetAdditions: cfg.calcCountNetAdditions,
 		invertedHeader:        invertedHeader,
-		invertedData:          &segmentInvertedData{},
+		invertedData: &segmentInvertedData{
+			tombstones: sroar.NewBitmap(),
+		},
+		unMapContents:    unMapContents,
+		observeMetaWrite: func(n int64) { observeWrite.Observe(float64(n)) },
 	}
 
 	// Using pread strategy requires file to remain open for segment lifetime
-	if seg.mmapContents {
+	if seg.readFromMemory {
 		defer file.Close()
 	} else {
 		seg.contentFile = file
@@ -172,19 +352,44 @@ func newSegment(path string, logger logrus.FieldLogger, metrics *Metrics,
 			if err != nil {
 				return nil, fmt.Errorf("get position for secondary index at %d: %w", i, err)
 			}
+			// if we are on the last secondary index and checksum validation is enabled,
+			// we need to remove the checksum bytes from the secondary index
+			if header.Version >= segmentindex.SegmentV1 && cfg.enableChecksumValidation && i == int(seg.secondaryIndexCount-1) {
+				secondary = secondary[:len(secondary)-segmentindex.ChecksumSize]
+			}
 			seg.secondaryIndices[i] = segmentindex.NewDiskTree(secondary)
 		}
 	}
 
-	if seg.useBloomFilter {
-		if err := seg.initBloomFilters(metrics, overwriteDerived); err != nil {
-			return nil, err
+	metadataRead, err := seg.initMetadata(metrics, cfg.overwriteDerived, existsLower, cfg.precomputedCountNetAdditions, cfg.fileList, cfg.writeMetadata)
+	if err != nil {
+		return nil, fmt.Errorf("init metadata: %w", err)
+	}
+
+	if !metadataRead {
+		if seg.useBloomFilter {
+			if err := seg.initBloomFilters(metrics, cfg.overwriteDerived, cfg.fileList); err != nil {
+				return nil, err
+			}
+		}
+		if seg.calcCountNetAdditions {
+			if err := seg.initCountNetAdditions(existsLower, cfg.overwriteDerived, cfg.precomputedCountNetAdditions, cfg.fileList); err != nil {
+				return nil, err
+			}
 		}
 	}
-	if seg.calcCountNetAdditions {
-		if err := seg.initCountNetAdditions(existsLower, overwriteDerived); err != nil {
-			return nil, err
+
+	if seg.strategy == segmentindex.StrategyInverted {
+		_, err := seg.loadTombstones()
+		if err != nil {
+			return nil, fmt.Errorf("load tombstones: %w", err)
 		}
+
+		_, err = seg.loadPropertyLengths()
+		if err != nil {
+			return nil, fmt.Errorf("load property lengths: %w", err)
+		}
+
 	}
 
 	return seg, nil
@@ -192,15 +397,21 @@ func newSegment(path string, logger logrus.FieldLogger, metrics *Metrics,
 
 func (s *segment) close() error {
 	var munmapErr, fileCloseErr error
-
-	m := mmap.MMap(s.contents)
-	munmapErr = m.Unmap()
+	if s.unMapContents {
+		m := mmap.MMap(s.contents)
+		munmapErr = m.Unmap()
+		stratLabel := s.strategy.String()
+		monitoring.GetMetrics().MmapOperations.With(prometheus.Labels{
+			"operation": "munmap",
+			"strategy":  stratLabel,
+		}).Inc()
+	}
 	if s.contentFile != nil {
 		fileCloseErr = s.contentFile.Close()
 	}
 
 	if munmapErr != nil || fileCloseErr != nil {
-		return fmt.Errorf("close segment: munmap: %v, close contents file: %w", munmapErr, fileCloseErr)
+		return fmt.Errorf("close segment: munmap: %w, close contents file: %w", munmapErr, fileCloseErr)
 	}
 
 	return nil
@@ -223,6 +434,10 @@ func (s *segment) dropImmediately() error {
 
 	if err := os.RemoveAll(s.countNetPath()); err != nil {
 		return fmt.Errorf("drop count net additions file: %w", err)
+	}
+
+	if err := os.RemoveAll(s.metadataPath()); err != nil {
+		return fmt.Errorf("drop metadata file: %w", err)
 	}
 
 	// for the segment itself, we're not using RemoveAll, but Remove. If there
@@ -252,6 +467,10 @@ func (s *segment) dropMarked() error {
 
 	if err := os.RemoveAll(s.countNetPath() + DeleteMarkerSuffix); err != nil {
 		return fmt.Errorf("drop previously marked count net additions file: %w", err)
+	}
+
+	if err := os.RemoveAll(s.metadataPath() + DeleteMarkerSuffix); err != nil {
+		return fmt.Errorf("drop previously marked metadata file: %w", err)
 	}
 
 	// for the segment itself, we're not using RemoveAll, but Remove. If there
@@ -294,6 +513,12 @@ func (s *segment) markForDeletion() error {
 		}
 	}
 
+	if err := markDeleted(s.metadataPath()); err != nil {
+		if !os.IsNotExist(err) {
+			return fmt.Errorf("mark metadata file deleted: %w", err)
+		}
+	}
+
 	// for the segment itself, we're not accepting a NotExists error. If there
 	// was a NotExists error here, something would be seriously wrong, and we
 	// don't want to ignore it.
@@ -304,58 +529,148 @@ func (s *segment) markForDeletion() error {
 	return nil
 }
 
-// Size returns the total size of the segment in bytes, including the header
-// and index
-func (s *segment) Size() int {
-	return int(s.size)
+func (s *segment) stripTmpExtensions(leftSegmentID, rightSegmentID string) error {
+	newPath, err := stripTmpExtension(s.path, leftSegmentID, rightSegmentID)
+	if err != nil {
+		return err
+	}
+	s.path = newPath
+
+	for i := range s.metaPaths {
+		newPath, err := stripTmpExtension(s.metaPaths[i], leftSegmentID, rightSegmentID)
+		if err != nil {
+			return err
+		}
+		s.metaPaths[i] = newPath
+	}
+
+	dir := filepath.Dir(s.path)
+	if err := diskio.Fsync(dir); err != nil {
+		return fmt.Errorf("fsync segment directory %s: %w", dir, err)
+	}
+
+	return nil
 }
 
-// PayloadSize is only the payload of the index, excluding the index
-func (s *segment) PayloadSize() int {
+func stripTmpExtension(path, leftSegmentID, rightSegmentID string) (string, error) {
+	ext := filepath.Ext(path)
+	if ext != ".tmp" {
+		return "", errors.Errorf("path %q did not have .tmp extension", path)
+	}
+
+	newPath := strings.ReplaceAll(path[:len(path)-len(ext)], fmt.Sprintf("%s_%s", leftSegmentID, rightSegmentID), rightSegmentID)
+	if err := os.Rename(path, newPath); err != nil {
+		return "", errors.Wrapf(err, "rename %q -> %q", path, newPath)
+	}
+
+	return newPath, nil
+}
+
+// Size returns the total size of the segment in bytes, including the header
+// and index
+func (s *segment) Size() int64 {
+	return s.size
+}
+
+func (s *segment) getPath() string {
+	return s.path
+}
+
+func (s *segment) setPath(path string) {
+	s.path = path
+}
+
+func (s *segment) getStrategy() segmentindex.Strategy {
+	return s.strategy
+}
+
+func (s *segment) getSecondaryIndexCount() uint16 {
+	return s.secondaryIndexCount
+}
+
+func (s *segment) getCountNetAdditions() int {
+	return s.countNetAdditions
+}
+
+func (s *segment) getLevel() uint16 {
+	return s.level
+}
+
+func (s *segment) setSize(size int64) {
+	s.size = size
+}
+
+func (s *segment) getInvertedData() *segmentInvertedData {
+	return s.invertedData
+}
+
+func (s *segment) isLoaded() bool {
+	return true
+}
+
+// payloadSize is only the payload of the index, excluding the index
+func (s *segment) payloadSize() int {
 	return int(s.dataEndPos)
 }
 
+func (s *segment) indexSize() int {
+	return s.index.Size()
+}
+
 type nodeReader struct {
-	r io.Reader
+	r         io.Reader
+	releaseFn func()
 }
 
 func (n *nodeReader) Read(b []byte) (int, error) {
+	if n.r == nil {
+		panic("nodeReader.Read called after Release")
+	}
 	return n.r.Read(b)
+}
+
+func (n *nodeReader) Release() {
+	n.r = nil
+	n.releaseFn()
 }
 
 type nodeOffset struct {
 	start, end uint64
 }
 
-func (s *segment) newNodeReader(offset nodeOffset) (*nodeReader, error) {
+func (s *segment) newNodeReader(offset nodeOffset, operation string) (*nodeReader, error) {
 	var (
-		r   io.Reader
-		err error
+		r       io.Reader
+		err     error
+		release = func() {} // no-op function for un-pooled readers
 	)
-	if s.mmapContents {
+
+	if s.readFromMemory {
 		contents := s.contents[offset.start:]
 		if offset.end != 0 {
 			contents = s.contents[offset.start:offset.end]
 		}
 		r, err = s.bytesReaderFrom(contents)
 	} else {
-		r, err = s.bufferedReaderAt(offset.start)
+		r, release, err = s.bufferedReaderAt(offset.start, "ReadFromSegment"+operation)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("new nodeReader: %w", err)
 	}
-	return &nodeReader{r: r}, nil
+	return &nodeReader{r: r, releaseFn: release}, nil
 }
 
 func (s *segment) copyNode(b []byte, offset nodeOffset) error {
-	if s.mmapContents {
+	if s.readFromMemory {
 		copy(b, s.contents[offset.start:offset.end])
 		return nil
 	}
-	n, err := s.newNodeReader(offset)
+	n, err := s.newNodeReader(offset, "copyNode")
 	if err != nil {
 		return fmt.Errorf("copy node: %w", err)
 	}
+	defer n.Release()
+
 	_, err = io.ReadFull(n, b)
 	return err
 }
@@ -367,11 +682,85 @@ func (s *segment) bytesReaderFrom(in []byte) (*bytes.Reader, error) {
 	return bytes.NewReader(in), nil
 }
 
-func (s *segment) bufferedReaderAt(offset uint64) (*bufio.Reader, error) {
+func (s *segment) bufferedReaderAt(offset uint64, operation string) (io.Reader, func(), error) {
 	if s.contentFile == nil {
-		return nil, fmt.Errorf("nil contentFile for segment at %s", s.path)
+		return nil, nil, fmt.Errorf("nil contentFile for segment at %s", s.path)
 	}
 
-	r := io.NewSectionReader(s.contentFile, int64(offset), s.size)
-	return bufio.NewReader(r), nil
+	meteredF := diskio.NewMeteredReader(s.contentFile, diskio.MeteredReaderCallback(readObserver.GetOrCreate(operation, s.metrics)))
+	r := io.NewSectionReader(meteredF, int64(offset), s.size)
+
+	bufioR := bufReaderPool.Get().(*bufio.Reader)
+	bufioR.Reset(r)
+
+	releaseFn := func() {
+		bufReaderPool.Put(bufioR)
+	}
+
+	return bufioR, releaseFn, nil
+}
+
+var (
+	bufReaderPool *sync.Pool
+	readObserver  *readObserverCache
+)
+
+func init() {
+	bufReaderPool = &sync.Pool{
+		New: func() interface{} {
+			return bufio.NewReader(nil)
+		},
+	}
+
+	readObserver = &readObserverCache{}
+}
+
+type readObserverCache struct {
+	sync.Map
+}
+
+// GetOrCreate returns a BytesReadObserver for the given key if it exists or
+// creates one if it doesn't.
+//
+// Note that the design is not atomic, so it is possible that a single key will
+// be initialize multiple times. This is not a problem, it only adds a slight
+// re-allocation penalty, but does not alter the behavior
+func (c *readObserverCache) GetOrCreate(key string, metrics *Metrics) BytesReadObserver {
+	if v, ok := c.Load(key); ok {
+		return v.(BytesReadObserver)
+	}
+
+	observer := metrics.ReadObserver(key)
+	c.Store(key, observer)
+	return observer
+}
+
+// WARNING: This method is NOT thread-safe on its own. The caller must ensure
+// that it is safe to read and manipulate the refs. In practice, this is done
+// using a SegmentGroup.segmentRefCounterLock which both protects against racy
+// access, as well as guarantees a consistent view across refs of ALL segments
+// in the group.
+func (s *segment) incRef() {
+	s.refCount++
+}
+
+// WARNING: This method is NOT thread-safe on its own. The caller must ensure
+// that it is safe to read and manipulate the refs. In practice, this is done
+// using a SegmentGroup.segmentRefCounterLock which both protects against racy
+// access, as well as guarantees a consistent view across refs of ALL segments
+// in the group.
+func (s *segment) decRef() {
+	if s.refCount <= 0 {
+		panic("refCount already zero")
+	}
+	s.refCount--
+}
+
+// WARNING: This method is NOT thread-safe on its own. The caller must ensure
+// that it is safe to read and manipulate the refs. In practice, this is done
+// using a SegmentGroup.segmentRefCounterLock which both protects against racy
+// access, as well as guarantees a consistent view across refs of ALL segments
+// in the group.
+func (s *segment) getRefs() int {
+	return s.refCount
 }

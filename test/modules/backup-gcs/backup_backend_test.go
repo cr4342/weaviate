@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -21,16 +21,15 @@ import (
 
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
-	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
 	"github.com/weaviate/weaviate/entities/backup"
 	"github.com/weaviate/weaviate/entities/moduletools"
 	mod "github.com/weaviate/weaviate/modules/backup-gcs"
 	"github.com/weaviate/weaviate/test/docker"
 	moduleshelper "github.com/weaviate/weaviate/test/helper/modules"
 	ubak "github.com/weaviate/weaviate/usecases/backup"
-	"github.com/weaviate/weaviate/usecases/config"
 )
 
 func Test_GcsBackend_Start(t *testing.T) {
@@ -58,13 +57,11 @@ func gCSBackend_Backup(t *testing.T, overrideBucket, overridePath string) {
 }
 
 func moduleLevelStoreBackupMeta(t *testing.T, overrideBucket, overridePath string) {
-	testCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	testCtx := context.Background()
 
-	dataDir := t.TempDir()
 	className := "BackupClass"
 	backupID := "backup_id"
-	bucketName := "bucket"
+	bucketName := "bucket-level-store-backup-meta"
 	if overrideBucket != "" {
 		bucketName = overrideBucket
 	}
@@ -81,11 +78,15 @@ func moduleLevelStoreBackupMeta(t *testing.T, overrideBucket, overridePath strin
 	t.Setenv(envGCSBucket, bucketName)
 	t.Setenv(envGCSUseAuth, gcsUseAuth)
 	moduleshelper.CreateGCSBucket(testCtx, t, projectID, bucketName)
+	defer moduleshelper.DeleteGCSBucket(testCtx, t, bucketName)
 
 	t.Run("store backup meta in gcs", func(t *testing.T) {
 		t.Setenv("BACKUP_GCS_BUCKET", bucketName)
 		gcs := mod.New()
-		err := gcs.Init(testCtx, newFakeModuleParams(dataDir))
+		params := moduletools.NewMockModuleInitParams(t)
+		params.EXPECT().GetLogger().Return(logrus.New())
+		params.EXPECT().GetStorageProvider().Return(&fakeStorageProvider{dataPath: t.TempDir()})
+		err := gcs.Init(testCtx, params)
 		require.Nil(t, err)
 
 		t.Run("access permissions", func(t *testing.T) {
@@ -150,13 +151,11 @@ func moduleLevelStoreBackupMeta(t *testing.T, overrideBucket, overridePath strin
 }
 
 func moduleLevelCopyObjects(t *testing.T, overrideBucket, overridePath string) {
-	testCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	testCtx := context.Background()
 
-	dataDir := t.TempDir()
 	key := "moduleLevelCopyObjects"
 	backupID := "backup_id"
-	bucketName := "bucket"
+	bucketName := "bucket-level-copy-objects"
 	if overrideBucket != "" {
 		bucketName = overrideBucket
 	}
@@ -172,11 +171,15 @@ func moduleLevelCopyObjects(t *testing.T, overrideBucket, overridePath string) {
 	t.Setenv(envGCSBucket, bucketName)
 	t.Setenv(envGCSUseAuth, gcsUseAuth)
 	moduleshelper.CreateGCSBucket(testCtx, t, projectID, bucketName)
+	defer moduleshelper.DeleteGCSBucket(testCtx, t, bucketName)
 
 	t.Run("copy objects", func(t *testing.T) {
 		t.Setenv("BACKUP_GCS_BUCKET", bucketName)
 		gcs := mod.New()
-		err := gcs.Init(testCtx, newFakeModuleParams(dataDir))
+		params := moduletools.NewMockModuleInitParams(t)
+		params.EXPECT().GetLogger().Return(logrus.New())
+		params.EXPECT().GetStorageProvider().Return(&fakeStorageProvider{dataPath: t.TempDir()})
+		err := gcs.Init(testCtx, params)
 		require.Nil(t, err)
 
 		t.Run("put object to bucket", func(t *testing.T) {
@@ -193,13 +196,12 @@ func moduleLevelCopyObjects(t *testing.T, overrideBucket, overridePath string) {
 }
 
 func moduleLevelCopyFiles(t *testing.T, overrideBucket, overridePath string) {
-	testCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
+	testCtx := context.Background()
 
 	dataDir := t.TempDir()
 	key := "moduleLevelCopyFiles"
 	backupID := "backup_id"
-	bucketName := "bucket"
+	bucketName := "bucket-level-copy-files"
 	if overrideBucket != "" {
 		bucketName = overrideBucket
 	}
@@ -215,6 +217,7 @@ func moduleLevelCopyFiles(t *testing.T, overrideBucket, overridePath string) {
 	t.Setenv(envGCSBucket, bucketName)
 	t.Setenv(envGCSUseAuth, gcsUseAuth)
 	moduleshelper.CreateGCSBucket(testCtx, t, projectID, bucketName)
+	defer moduleshelper.DeleteGCSBucket(testCtx, t, bucketName)
 
 	t.Run("copy files", func(t *testing.T) {
 		fpaths := moduleshelper.CreateTestFiles(t, dataDir)
@@ -225,7 +228,10 @@ func moduleLevelCopyFiles(t *testing.T, overrideBucket, overridePath string) {
 
 		t.Setenv("BACKUP_GCS_BUCKET", bucketName)
 		gcs := mod.New()
-		err = gcs.Init(testCtx, newFakeModuleParams(dataDir))
+		params := moduletools.NewMockModuleInitParams(t)
+		params.EXPECT().GetLogger().Return(logrus.New())
+		params.EXPECT().GetStorageProvider().Return(&fakeStorageProvider{dataPath: dataDir})
+		err = gcs.Init(testCtx, params)
 		require.Nil(t, err)
 
 		t.Run("verify source data path", func(t *testing.T) {
@@ -252,36 +258,6 @@ func moduleLevelCopyFiles(t *testing.T, overrideBucket, overridePath string) {
 			assert.Equal(t, expectedContents, contents)
 		})
 	})
-}
-
-type fakeModuleParams struct {
-	logger   logrus.FieldLogger
-	provider fakeStorageProvider
-	config   config.Config
-}
-
-func newFakeModuleParams(dataPath string) *fakeModuleParams {
-	logger, _ := logrustest.NewNullLogger()
-	return &fakeModuleParams{
-		logger:   logger,
-		provider: fakeStorageProvider{dataPath: dataPath},
-	}
-}
-
-func (f *fakeModuleParams) GetStorageProvider() moduletools.StorageProvider {
-	return &f.provider
-}
-
-func (f *fakeModuleParams) GetAppState() interface{} {
-	return nil
-}
-
-func (f *fakeModuleParams) GetLogger() logrus.FieldLogger {
-	return f.logger
-}
-
-func (f *fakeModuleParams) GetConfig() config.Config {
-	return f.config
 }
 
 type fakeStorageProvider struct {

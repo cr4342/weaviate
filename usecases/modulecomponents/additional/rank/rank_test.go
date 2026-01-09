@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -91,7 +91,7 @@ func TestAdditionalAnswerProvider(t *testing.T) {
 		argumentModuleParams := map[string]interface{}{}
 
 		_, err := rankProvider.AdditionalPropertyFn(context.Background(), in, fakeParams, &limit, argumentModuleParams, nil)
-		require.EqualError(t, err, "error ranking with cohere: unavailable")
+		require.EqualError(t, err, "client rank: unavailable")
 	})
 
 	t.Run("should rank", func(t *testing.T) {

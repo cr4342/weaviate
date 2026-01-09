@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -13,21 +13,26 @@ package helper
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-openapi/runtime"
-
+	httptransport "github.com/go-openapi/runtime/client"
 	"github.com/go-openapi/strfmt"
 	"github.com/stretchr/testify/assert"
+	"github.com/weaviate/weaviate/client"
+	"github.com/weaviate/weaviate/entities/modelsext"
+
 	"github.com/weaviate/weaviate/client/batch"
 	"github.com/weaviate/weaviate/client/meta"
 	"github.com/weaviate/weaviate/client/objects"
 	"github.com/weaviate/weaviate/client/schema"
+	"github.com/weaviate/weaviate/cluster/router/types"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema/crossref"
 	pb "github.com/weaviate/weaviate/grpc/generated/protocol/v1"
-	"github.com/weaviate/weaviate/usecases/replica"
 )
 
 func SetupClient(uri string) {
@@ -38,6 +43,70 @@ func SetupClient(uri string) {
 	}
 	ServerHost = host
 	ServerPort = port
+}
+
+// parseScheme extracts the scheme from a URI if present, defaulting to "http".
+//
+// If the URI contains "://", the part before it is extracted as the scheme.
+// If no scheme is found, "http" is used as the default.
+//
+// Returns the scheme and the remaining URI with the scheme prefix removed.
+//
+// Examples:
+//   - "http://localhost:8080" -> ("http", "localhost:8080")
+//   - "https://localhost:8443" -> ("https", "localhost:8443")
+//   - "localhost:8080" -> ("http", "localhost:8080")
+func parseScheme(uri string) (scheme, remaining string) {
+	scheme = "http"
+	remaining = uri
+
+	if strings.Contains(uri, "://") {
+		parts := strings.Split(uri, "://")
+		if len(parts) == 2 {
+			scheme = parts[0]
+			remaining = parts[1]
+		}
+	}
+
+	return scheme, remaining
+}
+
+// parseHostPort extracts the host and port from a URI by splitting on ":".
+//
+// The URI should include "host:port". If the format doesn't match
+// (no colon or more than one colon), empty strings are returned for both values.
+//
+// Returns the host and port as separate strings.
+//
+// Examples:
+//   - "localhost:8080" -> ("localhost", "8080")
+//   - "127.0.0.1:9090" -> ("127.0.0.1", "9090")
+//   - "example.com:443" -> ("example.com", "443")
+func parseHostPort(uri string) (host, port string) {
+	res := strings.Split(uri, ":")
+	if len(res) == 2 {
+		host, port = res[0], res[1]
+	}
+	return host, port
+}
+
+// NewClient creates a new immutable client configured for the given URI.
+// This function does not modify global state and is safe to use in concurrent tests.
+// The URI can optionally include a scheme (e.g., "http://localhost:8080" or "localhost:8080").
+// Use this instead of SetupClient() + Client() to avoid data races when tests use goroutines
+// that concurrently access the client.
+func NewClient(t *testing.T, uri string) *client.Weaviate {
+	scheme, remaining := parseScheme(uri)
+	host, port := parseHostPort(remaining)
+
+	transport := httptransport.New(fmt.Sprintf("%s:%s", host, port), "/v1", []string{scheme})
+
+	if t != nil && DebugHTTP {
+		transport.SetDebug(true)
+		transport.SetLogger(&testLogger{t: t})
+	}
+
+	return client.New(transport, strfmt.Default)
 }
 
 func SetupGRPCClient(t *testing.T, uri string) {
@@ -52,9 +121,24 @@ func SetupGRPCClient(t *testing.T, uri string) {
 
 func CreateClass(t *testing.T, class *models.Class) {
 	t.Helper()
+
+	// if the schema has mixed vectors, we have to create it in two steps as single step creation is forbidden
+	var capturedVectorConfig map[string]models.VectorConfig
+	if modelsext.ClassHasLegacyVectorIndex(class) && class.VectorConfig != nil {
+		capturedVectorConfig = class.VectorConfig
+		class.VectorConfig = nil
+	}
+
 	params := schema.NewSchemaObjectsCreateParams().WithObjectClass(class)
 	resp, err := Client(t).Schema.SchemaObjectsCreate(params, nil)
 	AssertRequestOk(t, resp, err, nil)
+
+	if capturedVectorConfig != nil {
+		class.VectorConfig = capturedVectorConfig
+		updateParams := schema.NewSchemaObjectsUpdateParams().WithClassName(class.Class).WithObjectClass(class)
+		updateResp, err := Client(t).Schema.SchemaObjectsUpdate(updateParams, nil)
+		AssertRequestOk(t, updateResp, err, nil)
+	}
 }
 
 func CreateClassAuth(t *testing.T, class *models.Class, key string) {
@@ -68,6 +152,14 @@ func GetClass(t *testing.T, class string) *models.Class {
 	t.Helper()
 	params := schema.NewSchemaObjectsGetParams().WithClassName(class)
 	resp, err := Client(t).Schema.SchemaObjectsGet(params, nil)
+	AssertRequestOk(t, resp, err, nil)
+	return resp.Payload
+}
+
+func GetClassAuth(t *testing.T, class string, key string) *models.Class {
+	t.Helper()
+	params := schema.NewSchemaObjectsGetParams().WithClassName(class)
+	resp, err := Client(t).Schema.SchemaObjectsGet(params, CreateAuth(key))
 	AssertRequestOk(t, resp, err, nil)
 	return resp.Payload
 }
@@ -98,11 +190,18 @@ func CreateObject(t *testing.T, object *models.Object) error {
 	return err
 }
 
+func CreateObjectWithTimeout(t *testing.T, object *models.Object, timeout time.Duration) error {
+	t.Helper()
+	params := objects.NewObjectsCreateParamsWithTimeout(timeout).WithBody(object)
+	resp, err := Client(t).Objects.ObjectsCreate(params, nil)
+	AssertRequestOk(t, resp, err, nil)
+	return err
+}
+
 func CreateObjectAuth(t *testing.T, object *models.Object, key string) error {
 	t.Helper()
 	params := objects.NewObjectsCreateParams().WithBody(object)
-	resp, err := Client(t).Objects.ObjectsCreate(params, CreateAuth(key))
-	AssertRequestOk(t, resp, err, nil)
+	_, err := Client(t).Objects.ObjectsCreate(params, CreateAuth(key))
 	return err
 }
 
@@ -116,7 +215,7 @@ func CreateObjectWithResponse(t *testing.T, object *models.Object) (*models.Obje
 	return resp.Payload, nil
 }
 
-func CreateObjectCL(t *testing.T, object *models.Object, cl replica.ConsistencyLevel) error {
+func CreateObjectCL(t *testing.T, object *models.Object, cl types.ConsistencyLevel) error {
 	t.Helper()
 	cls := string(cl)
 	params := objects.NewObjectsCreateParams().WithBody(object).WithConsistencyLevel(&cls)
@@ -125,7 +224,7 @@ func CreateObjectCL(t *testing.T, object *models.Object, cl replica.ConsistencyL
 	return nil
 }
 
-func CreateObjectsBatch(t *testing.T, objects []*models.Object) {
+func CreateObjectsBatchWithResponse(t *testing.T, objects []*models.Object) []*models.ObjectsGetResponse {
 	t.Helper()
 	params := batch.NewBatchObjectsCreateParams().
 		WithBody(batch.BatchObjectsCreateBody{
@@ -134,6 +233,12 @@ func CreateObjectsBatch(t *testing.T, objects []*models.Object) {
 	resp, err := Client(t).Batch.BatchObjectsCreate(params, nil)
 	AssertRequestOk(t, resp, err, nil)
 	CheckObjectsBatchResponse(t, resp.Payload, err)
+	return resp.Payload
+}
+
+func CreateObjectsBatch(t *testing.T, objects []*models.Object) {
+	t.Helper()
+	CreateObjectsBatchWithResponse(t, objects)
 }
 
 func CreateObjectsBatchAuth(t *testing.T, objects []*models.Object, key string) {
@@ -147,7 +252,7 @@ func CreateObjectsBatchAuth(t *testing.T, objects []*models.Object, key string) 
 	CheckObjectsBatchResponse(t, resp.Payload, err)
 }
 
-func CreateObjectsBatchCL(t *testing.T, objects []*models.Object, cl replica.ConsistencyLevel) {
+func CreateObjectsBatchCL(t *testing.T, objects []*models.Object, cl types.ConsistencyLevel) {
 	cls := string(cl)
 	params := batch.NewBatchObjectsCreateParams().
 		WithBody(batch.BatchObjectsCreateBody{
@@ -169,15 +274,24 @@ func CheckObjectsBatchResponse(t *testing.T, resp []*models.ObjectsGetResponse, 
 	}
 }
 
-func UpdateObject(t *testing.T, object *models.Object) error {
+func UpdateObjectWithResponse(t *testing.T, object *models.Object) (*models.Object, error) {
 	t.Helper()
 	params := objects.NewObjectsUpdateParams().WithID(object.ID).WithBody(object)
 	resp, err := Client(t).Objects.ObjectsUpdate(params, nil)
 	AssertRequestOk(t, resp, err, nil)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Payload, err
+}
+
+func UpdateObject(t *testing.T, object *models.Object) error {
+	t.Helper()
+	_, err := UpdateObjectWithResponse(t, object)
 	return err
 }
 
-func UpdateObjectCL(t *testing.T, object *models.Object, cl replica.ConsistencyLevel) error {
+func UpdateObjectCL(t *testing.T, object *models.Object, cl types.ConsistencyLevel) error {
 	t.Helper()
 	cls := string(cl)
 	params := objects.NewObjectsClassPutParams().WithClassName(object.Class).
@@ -191,6 +305,22 @@ func PatchObject(t *testing.T, object *models.Object) error {
 	t.Helper()
 	params := objects.NewObjectsPatchParams().WithID(object.ID).WithBody(object)
 	resp, err := Client(t).Objects.ObjectsPatch(params, nil)
+	AssertRequestOk(t, resp, err, nil)
+	return err
+}
+
+func HeadObject(t *testing.T, id strfmt.UUID) error {
+	t.Helper()
+	params := objects.NewObjectsHeadParams().WithID(id)
+	resp, err := Client(t).Objects.ObjectsHead(params, nil)
+	AssertRequestOk(t, resp, err, nil)
+	return err
+}
+
+func ValidateObject(t *testing.T, object *models.Object) error {
+	t.Helper()
+	params := objects.NewObjectsValidateParams().WithBody(object)
+	resp, err := Client(t).Objects.ObjectsValidate(params, nil)
 	AssertRequestOk(t, resp, err, nil)
 	return err
 }
@@ -209,6 +339,13 @@ func DeleteClassWithAuthz(t *testing.T, class string, authInfo runtime.ClientAut
 	AssertRequestOk(t, delRes, err, nil)
 }
 
+func DeleteClassAuth(t *testing.T, class string, key string) {
+	t.Helper()
+	delParams := schema.NewSchemaObjectsDeleteParams().WithClassName(class)
+	delRes, err := Client(t).Schema.SchemaObjectsDelete(delParams, CreateAuth(key))
+	AssertRequestOk(t, delRes, err, nil)
+}
+
 func DeleteObject(t *testing.T, object *models.Object) {
 	t.Helper()
 	params := objects.NewObjectsClassDeleteParams().
@@ -217,7 +354,7 @@ func DeleteObject(t *testing.T, object *models.Object) {
 	AssertRequestOk(t, resp, err, nil)
 }
 
-func DeleteObjectCL(t *testing.T, class string, id strfmt.UUID, cl replica.ConsistencyLevel) {
+func DeleteObjectCL(t *testing.T, class string, id strfmt.UUID, cl types.ConsistencyLevel) {
 	cls := string(cl)
 	params := objects.NewObjectsClassDeleteParams().
 		WithClassName(class).WithID(id).WithConsistencyLevel(&cls)
@@ -225,12 +362,18 @@ func DeleteObjectCL(t *testing.T, class string, id strfmt.UUID, cl replica.Consi
 	AssertRequestOk(t, resp, err, nil)
 }
 
-func DeleteObjectsBatch(t *testing.T, body *models.BatchDelete, cl replica.ConsistencyLevel) {
+func DeleteObjectsBatchWithResponse(t *testing.T, body *models.BatchDelete, cl types.ConsistencyLevel) *models.BatchDeleteResponse {
 	t.Helper()
 	cls := string(cl)
 	params := batch.NewBatchObjectsDeleteParams().WithBody(body).WithConsistencyLevel(&cls)
 	resp, err := Client(t).Batch.BatchObjectsDelete(params, nil)
 	AssertRequestOk(t, resp, err, nil)
+	return resp.GetPayload()
+}
+
+func DeleteObjectsBatch(t *testing.T, body *models.BatchDelete, cl types.ConsistencyLevel) {
+	t.Helper()
+	DeleteObjectsBatchWithResponse(t, body, cl)
 }
 
 func DeleteTenantObjectsBatch(t *testing.T, body *models.BatchDelete,
@@ -247,7 +390,7 @@ func DeleteTenantObjectsBatch(t *testing.T, body *models.BatchDelete,
 }
 
 func DeleteTenantObjectsBatchCL(t *testing.T, body *models.BatchDelete,
-	tenant string, cl replica.ConsistencyLevel,
+	tenant string, cl types.ConsistencyLevel,
 ) (*models.BatchDeleteResponse, error) {
 	cls := string(cl)
 	params := batch.NewBatchObjectsDeleteParams().
@@ -285,6 +428,36 @@ func AddReference(t *testing.T, object *models.Object, ref *models.SingleRef, pr
 		WithClassName(object.Class).WithID(object.ID).WithBody(ref).WithPropertyName(prop)
 	resp, err := Client(t).Objects.ObjectsClassReferencesCreate(params, nil)
 	AssertRequestOk(t, resp, err, nil)
+}
+
+func AddReferenceReturn(t *testing.T, ref *models.SingleRef, id strfmt.UUID, class, prop, tenant string, auth runtime.ClientAuthInfoWriter) (*objects.ObjectsClassReferencesCreateOK, error) {
+	t.Helper()
+	params := objects.NewObjectsClassReferencesCreateParams().
+		WithClassName(class).WithID(id).WithBody(ref).WithPropertyName(prop)
+	if tenant != "" {
+		params.WithTenant(&tenant)
+	}
+	return Client(t).Objects.ObjectsClassReferencesCreate(params, auth)
+}
+
+func ReplaceReferencesReturn(t *testing.T, refs []*models.SingleRef, id strfmt.UUID, class, prop, tenant string, auth runtime.ClientAuthInfoWriter) (*objects.ObjectsClassReferencesPutOK, error) {
+	t.Helper()
+	params := objects.NewObjectsClassReferencesPutParams().
+		WithClassName(class).WithID(id).WithBody(refs).WithPropertyName(prop)
+	if tenant != "" {
+		params.WithTenant(&tenant)
+	}
+	return Client(t).Objects.ObjectsClassReferencesPut(params, auth)
+}
+
+func DeleteReferenceReturn(t *testing.T, ref *models.SingleRef, id strfmt.UUID, class, prop, tenant string, auth runtime.ClientAuthInfoWriter) (*objects.ObjectsClassReferencesDeleteNoContent, error) {
+	t.Helper()
+	params := objects.NewObjectsClassReferencesDeleteParams().
+		WithClassName(class).WithID(id).WithBody(ref).WithPropertyName(prop)
+	if tenant != "" {
+		params.WithTenant(&tenant)
+	}
+	return Client(t).Objects.ObjectsClassReferencesDelete(params, auth)
 }
 
 func AddReferenceTenant(t *testing.T, object *models.Object, ref *models.SingleRef, prop string, tenant string) {
@@ -340,6 +513,13 @@ func UpdateTenants(t *testing.T, class string, tenants []*models.Tenant) {
 	AssertRequestOk(t, resp, err, nil)
 }
 
+func UpdateTenantsWithAuthz(t *testing.T, class string, tenants []*models.Tenant, authInfo runtime.ClientAuthInfoWriter) {
+	t.Helper()
+	params := schema.NewTenantsUpdateParams().WithClassName(class).WithBody(tenants)
+	resp, err := Client(t).Schema.TenantsUpdate(params, authInfo)
+	AssertRequestOk(t, resp, err, nil)
+}
+
 func CreateTenantsReturnError(t *testing.T, class string, tenants []*models.Tenant) error {
 	t.Helper()
 	params := schema.NewTenantsCreateParams().WithClassName(class).WithBody(tenants)
@@ -358,6 +538,13 @@ func GetTenants(t *testing.T, class string) (*schema.TenantsGetOK, error) {
 	t.Helper()
 	params := schema.NewTenantsGetParams().WithClassName(class)
 	resp, err := Client(t).Schema.TenantsGet(params, nil)
+	return resp, err
+}
+
+func GetTenantsWithAuthz(t *testing.T, class string, authInfo runtime.ClientAuthInfoWriter) (*schema.TenantsGetOK, error) {
+	t.Helper()
+	params := schema.NewTenantsGetParams().WithClassName(class)
+	resp, err := Client(t).Schema.TenantsGet(params, authInfo)
 	return resp, err
 }
 
@@ -386,6 +573,13 @@ func DeleteTenants(t *testing.T, class string, tenants []string) error {
 	return err
 }
 
+func DeleteTenantsWithContext(t *testing.T, ctx context.Context, class string, tenants []string) error {
+	t.Helper()
+	params := schema.NewTenantsDeleteParams().WithContext(ctx).WithClassName(class).WithTenants(tenants)
+	_, err := Client(t).Schema.TenantsDelete(params, nil)
+	return err
+}
+
 func NewBeacon(className string, id strfmt.UUID) strfmt.URI {
 	return crossref.New("localhost", className, id).SingleRef().Beacon
 }
@@ -402,4 +596,99 @@ func ObjectContentsProp(contents string) map[string]interface{} {
 	props := map[string]interface{}{}
 	props["contents"] = contents
 	return props
+}
+
+func CreateAlias(t *testing.T, alias *models.Alias) {
+	CreateAliasWithAuthz(t, alias, nil)
+}
+
+func CreateAliasWithReturn(t *testing.T, alias *models.Alias) (*schema.AliasesCreateOK, error) {
+	t.Helper()
+	params := schema.NewAliasesCreateParams().WithBody(alias)
+	resp, err := Client(t).Schema.AliasesCreate(params, nil)
+	return resp, err
+}
+
+func CreateAliasWithAuthz(t *testing.T, alias *models.Alias, authInfo runtime.ClientAuthInfoWriter) {
+	t.Helper()
+	params := schema.NewAliasesCreateParams().WithBody(alias)
+	resp, err := Client(t).Schema.AliasesCreate(params, authInfo)
+	AssertRequestOk(t, resp, err, nil)
+}
+
+func CreateAliasAuth(t *testing.T, alias *models.Alias, key string) {
+	t.Helper()
+	CreateAliasWithAuthz(t, alias, CreateAuth(key))
+}
+
+func GetAliases(t *testing.T, className *string) *models.AliasResponse {
+	return GetAliasesWithAuthz(t, className, nil)
+}
+
+func GetAliasesWithAuthz(t *testing.T, className *string, authInfo runtime.ClientAuthInfoWriter) *models.AliasResponse {
+	t.Helper()
+	params := schema.NewAliasesGetParams().WithClass(className)
+	resp, err := Client(t).Schema.AliasesGet(params, authInfo)
+	AssertRequestOk(t, resp, err, nil)
+	return resp.GetPayload()
+}
+
+func GetAlias(t *testing.T, aliasName string) *models.Alias {
+	return GetAliasWithAuthz(t, aliasName, nil)
+}
+
+func GetAliasNotFound(t *testing.T, aliasName string) *models.Alias {
+	return GetAliasWithAuthzNotFound(t, aliasName, nil)
+}
+
+func GetAliasWithAuthz(t *testing.T, aliasName string, authInfo runtime.ClientAuthInfoWriter) *models.Alias {
+	t.Helper()
+	params := schema.NewAliasesGetAliasParams().WithAliasName(aliasName)
+	resp, err := Client(t).Schema.AliasesGetAlias(params, authInfo)
+	AssertRequestOk(t, resp, err, nil)
+	return resp.GetPayload()
+}
+
+func GetAliasWithAuthzNotFound(t *testing.T, aliasName string, authInfo runtime.ClientAuthInfoWriter) *models.Alias {
+	t.Helper()
+	params := schema.NewAliasesGetAliasParams().WithAliasName(aliasName)
+	resp, err := Client(t).Schema.AliasesGetAlias(params, authInfo)
+	AssertRequestFail(t, resp, err, nil)
+	return nil
+}
+
+func UpdateAlias(t *testing.T, aliasName, targetClassName string) {
+	UpdateAliasWithAuthz(t, aliasName, targetClassName, nil)
+}
+
+func UpdateAliasWithReturn(t *testing.T, aliasName, targetClassName string) (*schema.AliasesUpdateOK, error) {
+	t.Helper()
+	params := schema.NewAliasesUpdateParams().WithAliasName(aliasName).WithBody(schema.AliasesUpdateBody{Class: targetClassName})
+	resp, err := Client(t).Schema.AliasesUpdate(params, nil)
+	return resp, err
+}
+
+func UpdateAliasWithAuthz(t *testing.T, aliasName, targetClassName string, authInfo runtime.ClientAuthInfoWriter) {
+	t.Helper()
+	params := schema.NewAliasesUpdateParams().WithAliasName(aliasName).WithBody(schema.AliasesUpdateBody{Class: targetClassName})
+	resp, err := Client(t).Schema.AliasesUpdate(params, authInfo)
+	AssertRequestOk(t, resp, err, nil)
+}
+
+func DeleteAlias(t *testing.T, aliasName string) {
+	DeleteAliasWithAuthz(t, aliasName, nil)
+}
+
+func DeleteAliasWithReturn(t *testing.T, aliasName string) (*schema.AliasesDeleteNoContent, error) {
+	t.Helper()
+	params := schema.NewAliasesDeleteParams().WithAliasName(aliasName)
+	resp, err := Client(t).Schema.AliasesDelete(params, nil)
+	return resp, err
+}
+
+func DeleteAliasWithAuthz(t *testing.T, aliasName string, authInfo runtime.ClientAuthInfoWriter) {
+	t.Helper()
+	params := schema.NewAliasesDeleteParams().WithAliasName(aliasName)
+	resp, err := Client(t).Schema.AliasesDelete(params, authInfo)
+	AssertRequestOk(t, resp, err, nil)
 }

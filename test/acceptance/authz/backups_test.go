@@ -4,21 +4,21 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
 
-package test
+package authz
 
 import (
 	"context"
 	"errors"
-	"fmt"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+
 	"github.com/weaviate/weaviate/client/backups"
 	"github.com/weaviate/weaviate/entities/backup"
 	"github.com/weaviate/weaviate/entities/models"
@@ -45,7 +45,7 @@ func TestAuthZBackupsManageJourney(t *testing.T) {
 		New().
 		WithWeaviate().
 		WithApiKey().WithUserApiKey(adminUser, adminKey).WithUserApiKey(customUser, customKey).WithUserApiKey(viewerUser, viewerKey).
-		WithRBAC().WithRbacAdmins(adminUser).WithRbacViewers(viewerUser).
+		WithRBAC().WithRbacRoots(adminUser).WithRbacViewers(viewerUser).
 		WithBackendFilesystem().
 		Start(ctx)
 	require.Nil(t, err)
@@ -82,35 +82,33 @@ func TestAuthZBackupsManageJourney(t *testing.T) {
 		helper.CreateRole(t, adminKey, &models.Role{
 			Name: String(testRoleName),
 			Permissions: []*models.Permission{
-				{Action: String(authorization.ReadRoles), Backups: &models.PermissionBackups{Collection: String(testRoleName)}},
+				{Action: String(authorization.ReadRoles), Backups: &models.PermissionBackups{Collection: String("IDoNotExist")}},
 			},
 		})
 		helper.AssignRoleToUser(t, adminKey, testRoleName, customUser)
 	})
 
 	t.Run("viewer cannot create a backup", func(t *testing.T) {
-		roles := helper.GetRolesForOwnUser(t, viewerKey)
-		fmt.Println(roles)
 		_, err := helper.CreateBackupWithAuthz(t, helper.DefaultBackupConfig(), clsA.Class, backend, backupID, helper.CreateAuth(viewerKey))
 		require.NotNil(t, err)
-		parsed, forbidden := err.(*backups.BackupsCreateForbidden)
-		require.True(t, forbidden)
+		var parsed *backups.BackupsCreateForbidden
+		require.True(t, errors.As(err, &parsed))
 		require.Contains(t, parsed.Payload.Error[0].Message, "forbidden")
 	})
 
 	t.Run("fail to create a backup due to missing manage_backups action", func(t *testing.T) {
 		_, err := helper.CreateBackupWithAuthz(t, helper.DefaultBackupConfig(), clsA.Class, backend, backupID, helper.CreateAuth(customKey))
 		require.NotNil(t, err)
-		parsed, forbidden := err.(*backups.BackupsCreateForbidden)
-		require.True(t, forbidden)
+		var parsed *backups.BackupsCreateForbidden
+		require.True(t, errors.As(err, &parsed))
 		require.Contains(t, parsed.Payload.Error[0].Message, "forbidden")
 	})
 
 	t.Run("fail to cancel a backup due to missing manage_backups action", func(t *testing.T) {
 		err := helper.CancelBackupWithAuthz(t, backend, backupID, helper.CreateAuth(customKey))
 		require.NotNil(t, err)
-		parsed, forbidden := err.(*backups.BackupsCancelForbidden)
-		require.True(t, forbidden)
+		var parsed *backups.BackupsCancelForbidden
+		require.True(t, errors.As(err, &parsed))
 		require.Contains(t, parsed.Payload.Error[0].Message, "forbidden")
 	})
 
@@ -158,18 +156,7 @@ func TestAuthZBackupsManageJourney(t *testing.T) {
 		require.NotNil(t, resp.Payload)
 		require.Equal(t, "", resp.Payload.Error)
 
-		for {
-			resp, err := helper.RestoreBackupStatusWithAuthz(t, backend, backupID, "", "", helper.CreateAuth(customKey))
-			require.Nil(t, err)
-			require.NotNil(t, resp.Payload)
-			if *resp.Payload.Status == "SUCCESS" {
-				break
-			}
-			if *resp.Payload.Status == "FAILED" {
-				t.Fatalf("backup failed: %s", resp.Payload.Error)
-			}
-			time.Sleep(time.Second / 10)
-		}
+		helper.ExpectBackupEventuallyRestored(t, backupID, backend, helper.CreateAuth(adminKey))
 	})
 
 	t.Run("successfully cancel an in-progress backup", func(t *testing.T) {

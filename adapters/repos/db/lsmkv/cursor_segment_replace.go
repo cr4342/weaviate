@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -27,11 +27,14 @@ type segmentCursorReplace struct {
 	reusableBORW  byteops.ReadWriter
 }
 
-func (s *segment) newCursor() *segmentCursorReplace {
+func (s *segment) newCursor() innerCursorReplaceAllKeys {
 	cursor := &segmentCursorReplace{
 		segment: s,
 		index:   s.index,
 		firstOffsetFn: func() (uint64, error) {
+			if s.dataStartPos == s.dataEndPos {
+				return 0, lsmkv.NotFound
+			}
 			return s.dataStartPos, nil
 		},
 		currOffset: s.dataStartPos,
@@ -75,31 +78,36 @@ func (s *segment) newCursorWithSecondaryIndex(pos int) *segmentCursorReplace {
 			}
 			return next.Start, nil
 		},
-		reusableNode: &segmentReplaceNode{},
+		reusableNode: &segmentReplaceNode{
+			secondaryIndexCount: s.secondaryIndexCount,
+			secondaryKeys:       make([][]byte, s.secondaryIndexCount),
+		},
 		reusableBORW: byteops.NewReadWriter(nil),
 	}
 }
 
 func (sg *SegmentGroup) newCursors() ([]innerCursorReplace, func()) {
-	sg.maintenanceLock.RLock()
-	out := make([]innerCursorReplace, len(sg.segments))
+	segments, release := sg.getConsistentViewOfSegments()
 
-	for i, segment := range sg.segments {
+	out := make([]innerCursorReplace, len(segments))
+	for i, segment := range segments {
 		out[i] = segment.newCursor()
 	}
 
-	return out, sg.maintenanceLock.RUnlock
+	return out, release
 }
 
 func (sg *SegmentGroup) newCursorsWithSecondaryIndex(pos int) ([]innerCursorReplace, func()) {
-	sg.maintenanceLock.RLock()
-	out := make([]innerCursorReplace, len(sg.segments))
+	segments, release := sg.getConsistentViewOfSegments()
 
-	for i, segment := range sg.segments {
-		out[i] = segment.newCursorWithSecondaryIndex(pos)
+	out := make([]innerCursorReplace, 0, len(segments))
+	for _, segment := range segments {
+		if uint16(pos) < segment.getSecondaryIndexCount() {
+			out = append(out, segment.newCursorWithSecondaryIndex(pos))
+		}
 	}
 
-	return out, sg.maintenanceLock.RUnlock
+	return out, release
 }
 
 func (s *segmentCursorReplace) seek(key []byte) ([]byte, []byte, error) {
@@ -192,10 +200,12 @@ func (s *segmentCursorReplace) firstWithAllKeys() (n segmentReplaceNode, err err
 }
 
 func (s *segmentCursorReplace) parseReplaceNode(offset nodeOffset) (segmentReplaceNode, error) {
-	r, err := s.segment.newNodeReader(offset)
+	r, err := s.segment.newNodeReader(offset, "segmentCursorReplace")
 	if err != nil {
 		return segmentReplaceNode{}, err
 	}
+	defer r.Release()
+
 	out, err := ParseReplaceNode(r, s.segment.secondaryIndexCount)
 	if out.tombstone {
 		return out, lsmkv.Deleted
@@ -204,14 +214,15 @@ func (s *segmentCursorReplace) parseReplaceNode(offset nodeOffset) (segmentRepla
 }
 
 func (s *segmentCursorReplace) parseReplaceNodeInto(offset nodeOffset, buf []byte) error {
-	if s.segment.mmapContents {
+	if s.segment.readFromMemory {
 		return s.parse(buf)
 	}
 
-	r, err := s.segment.newNodeReader(offset)
+	r, err := s.segment.newNodeReader(offset, "segmentCursorReplace")
 	if err != nil {
 		return err
 	}
+	defer r.Release()
 
 	err = ParseReplaceNodeIntoPread(r, s.segment.secondaryIndexCount, s.reusableNode)
 	if err != nil {

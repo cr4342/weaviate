@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -12,14 +12,20 @@
 package roaringset
 
 import (
-	"bufio"
 	"bytes"
 	"fmt"
 	"io"
 
+	"github.com/weaviate/weaviate/usecases/memwatch"
+
+	"github.com/weaviate/weaviate/adapters/repos/db/compactor"
+
 	"github.com/pkg/errors"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/weaviate/sroar"
 	"github.com/weaviate/weaviate/adapters/repos/db/lsmkv/segmentindex"
+	"github.com/weaviate/weaviate/entities/diskio"
+	"github.com/weaviate/weaviate/usecases/monitoring"
 )
 
 // Compactor takes in a left and a right segment and merges them into a single
@@ -61,7 +67,7 @@ import (
 // Levels help the "eligible for compaction" cycle to find suitable compaction
 // pairs.
 type Compactor struct {
-	left, right  *SegmentCursor
+	left, right  SegmentCursor
 	currentLevel uint16
 	// Tells if deletions or keys without corresponding values
 	// can be removed from merged segment.
@@ -69,26 +75,77 @@ type Compactor struct {
 	cleanupDeletions bool
 
 	w    io.WriteSeeker
-	bufw *bufio.Writer
+	bufw compactor.Writer
+	mw   *compactor.MemoryWriter
 
 	scratchSpacePath string
+
+	enableChecksumValidation bool
+
+	maxNewFileSize int64
+	allocChecker   memwatch.AllocChecker
 }
 
-// NewCompactor from left (older) and right (newer) seeker. See [Compactor] for
-// an explanation of what goes on under the hood, and why the input
+// NewCompactor from left (older) and right (newer) segment. See [Compactor]
+// for an explanation of what goes on under the hood, and why the input
 // requirements are the way they are.
+//
+// # Segment Layout
+//
+// The layout of the segment is
+// - header
+// - data
+// - check-sum
+//
+// However, it is challenging to calculate the length of the data (which is
+// part of the header) before writing the file:
+//
+// big files (overhead is not that relevant)
+// - write empty header
+// - write data
+// - seek back to start
+// - write real header
+// - seek to original position (after data)
+// - write checksum
+//
+// # Decision Logic
+//
+// For small files we use a custom buffered writer, that buffers everything
+// and writes just once at the end. For larger files, we use the regular
+// approach as outlined above using a standard go buffered writer.
+//
+// The threshold to consider a file small vs large is simply the size of the
+// regular buffered writer. The idea is that we would allocate
+// [SegmentWriterBufferSize] bytes in any case, so if we anticipate being able
+// to write the entire file in less than [SegmentWriterBufferSize] bytes, there
+// is no additional cost to using the fully-in-memory approach.
 func NewCompactor(w io.WriteSeeker,
-	left, right *SegmentCursor, level uint16,
+	left, right SegmentCursor, level uint16,
 	scratchSpacePath string, cleanupDeletions bool,
+	enableChecksumValidation bool, maxNewFileSize int64, allocChecker memwatch.AllocChecker,
 ) *Compactor {
+	observeWrite := monitoring.GetMetrics().FileIOWrites.With(prometheus.Labels{
+		"operation": "compaction",
+		"strategy":  "roaringset",
+	})
+	writeCB := func(written int64) {
+		observeWrite.Observe(float64(written))
+	}
+	meteredW := diskio.NewMeteredWriter(w, writeCB)
+	writer, mw := compactor.NewWriter(meteredW, maxNewFileSize)
+
 	return &Compactor{
-		left:             left,
-		right:            right,
-		w:                w,
-		bufw:             bufio.NewWriterSize(w, 256*1024),
-		currentLevel:     level,
-		cleanupDeletions: cleanupDeletions,
-		scratchSpacePath: scratchSpacePath,
+		left:                     left,
+		right:                    right,
+		w:                        meteredW,
+		bufw:                     writer,
+		mw:                       mw,
+		currentLevel:             level,
+		cleanupDeletions:         cleanupDeletions,
+		scratchSpacePath:         scratchSpacePath,
+		enableChecksumValidation: enableChecksumValidation,
+		maxNewFileSize:           maxNewFileSize,
+		allocChecker:             allocChecker,
 	}
 }
 
@@ -98,18 +155,25 @@ func (c *Compactor) Do() error {
 		return fmt.Errorf("init: %w", err)
 	}
 
-	kis, err := c.writeNodes()
+	segmentFile := segmentindex.NewSegmentFile(
+		segmentindex.WithBufferedWriter(c.bufw),
+		segmentindex.WithChecksumsDisabled(!c.enableChecksumValidation),
+	)
+
+	kis, err := c.writeNodes(segmentFile)
 	if err != nil {
 		return fmt.Errorf("write keys: %w", err)
 	}
 
-	if err := c.writeIndexes(kis); err != nil {
+	if err := c.writeIndexes(segmentFile, kis); err != nil {
 		return fmt.Errorf("write index: %w", err)
 	}
 
 	// flush buffered, so we can safely seek on underlying writer
-	if err := c.bufw.Flush(); err != nil {
-		return fmt.Errorf("flush buffered: %w", err)
+	if c.mw == nil {
+		if err := c.bufw.Flush(); err != nil {
+			return fmt.Errorf("flush buffered: %w", err)
+		}
 	}
 
 	var dataEnd uint64 = segmentindex.HeaderSize
@@ -117,9 +181,14 @@ func (c *Compactor) Do() error {
 		dataEnd = uint64(kis[len(kis)-1].ValueEnd)
 	}
 
-	if err := c.writeHeader(c.currentLevel, 0, 0,
-		dataEnd); err != nil {
-		return fmt.Errorf("write header: %w", err)
+	version := segmentindex.ChooseHeaderVersion(c.enableChecksumValidation)
+	if err := compactor.WriteHeader(c.mw, c.w, c.bufw, segmentFile, c.currentLevel, version,
+		0, dataEnd, segmentindex.StrategyRoaringSet); err != nil {
+		return errors.Wrap(err, "write header")
+	}
+
+	if _, err := segmentFile.WriteChecksum(); err != nil {
+		return fmt.Errorf("write compactorRoaringSet segment checksum: %w", err)
 	}
 
 	return nil
@@ -140,22 +209,22 @@ func (c *Compactor) init() error {
 // nodeCompactor is a helper type to improve the code structure of merging
 // nodes in a compaction
 type nodeCompactor struct {
-	left, right           *SegmentCursor
+	left, right           SegmentCursor
 	keyLeft, keyRight     []byte
 	valueLeft, valueRight BitmapLayer
 	output                []segmentindex.Key
 	offset                int
-	bufw                  *bufio.Writer
+	bufw                  io.Writer
 
 	cleanupDeletions bool
 	emptyBitmap      *sroar.Bitmap
 }
 
-func (c *Compactor) writeNodes() ([]segmentindex.Key, error) {
+func (c *Compactor) writeNodes(f *segmentindex.SegmentFile) ([]segmentindex.Key, error) {
 	nc := &nodeCompactor{
 		left:             c.left,
 		right:            c.right,
-		bufw:             c.bufw,
+		bufw:             f.BodyWriter(),
 		cleanupDeletions: c.cleanupDeletions,
 		emptyBitmap:      sroar.NewBitmap(),
 	}
@@ -281,46 +350,27 @@ func (c *nodeCompactor) takeRightKey() error {
 func (c *nodeCompactor) cleanupValues(additions, deletions *sroar.Bitmap,
 ) (add, del *sroar.Bitmap, skip bool) {
 	if !c.cleanupDeletions {
-		return additions, deletions, false
+		return Condense(additions), Condense(deletions), false
 	}
 	if !additions.IsEmpty() {
-		return additions, c.emptyBitmap, false
+		return Condense(additions), c.emptyBitmap, false
 	}
 	return nil, nil, true
 }
 
-func (c *Compactor) writeIndexes(keys []segmentindex.Key) error {
+func (c *Compactor) writeIndexes(f *segmentindex.SegmentFile,
+	keys []segmentindex.Key,
+) error {
 	indexes := &segmentindex.Indexes{
 		Keys:                keys,
 		SecondaryIndexCount: 0,
 		ScratchSpacePath:    c.scratchSpacePath,
+		ObserveWrite: monitoring.GetMetrics().FileIOWrites.With(prometheus.Labels{
+			"strategy":  "roaringset",
+			"operation": "writeIndices",
+		}),
+		AllocChecker: c.allocChecker,
 	}
-
-	_, err := indexes.WriteTo(c.bufw)
+	_, err := f.WriteIndexes(indexes, c.maxNewFileSize)
 	return err
-}
-
-// writeHeader assumes that everything has been written to the underlying
-// writer and it is now safe to seek to the beginning and override the initial
-// header
-func (c *Compactor) writeHeader(level, version, secondaryIndices uint16,
-	startOfIndex uint64,
-) error {
-	if _, err := c.w.Seek(0, io.SeekStart); err != nil {
-		return errors.Wrap(err, "seek to beginning to write header")
-	}
-
-	h := &segmentindex.Header{
-		Level:            level,
-		Version:          version,
-		SecondaryIndices: secondaryIndices,
-		Strategy:         segmentindex.StrategyRoaringSet,
-		IndexStart:       startOfIndex,
-	}
-
-	if _, err := h.WriteTo(c.w); err != nil {
-		return err
-	}
-
-	return nil
 }

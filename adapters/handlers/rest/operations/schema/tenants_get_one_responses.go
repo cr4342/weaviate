@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -28,7 +28,7 @@ import (
 const TenantsGetOneOKCode int = 200
 
 /*
-TenantsGetOneOK load the tenant given the specified class
+TenantsGetOneOK Successfully retrieved tenant details.
 
 swagger:response tenantsGetOneOK
 */
@@ -37,7 +37,7 @@ type TenantsGetOneOK struct {
 	/*
 	  In: Body
 	*/
-	Payload *models.TenantResponse `json:"body,omitempty"`
+	Payload *models.Tenant `json:"body,omitempty"`
 }
 
 // NewTenantsGetOneOK creates TenantsGetOneOK with default headers values
@@ -47,13 +47,13 @@ func NewTenantsGetOneOK() *TenantsGetOneOK {
 }
 
 // WithPayload adds the payload to the tenants get one o k response
-func (o *TenantsGetOneOK) WithPayload(payload *models.TenantResponse) *TenantsGetOneOK {
+func (o *TenantsGetOneOK) WithPayload(payload *models.Tenant) *TenantsGetOneOK {
 	o.Payload = payload
 	return o
 }
 
 // SetPayload sets the payload to the tenants get one o k response
-func (o *TenantsGetOneOK) SetPayload(payload *models.TenantResponse) {
+func (o *TenantsGetOneOK) SetPayload(payload *models.Tenant) {
 	o.Payload = payload
 }
 
@@ -143,7 +143,7 @@ func (o *TenantsGetOneForbidden) WriteResponse(rw http.ResponseWriter, producer 
 const TenantsGetOneNotFoundCode int = 404
 
 /*
-TenantsGetOneNotFound Tenant not found
+TenantsGetOneNotFound Tenant or collection not found.
 
 swagger:response tenantsGetOneNotFound
 */
@@ -168,7 +168,7 @@ func (o *TenantsGetOneNotFound) WriteResponse(rw http.ResponseWriter, producer r
 const TenantsGetOneUnprocessableEntityCode int = 422
 
 /*
-TenantsGetOneUnprocessableEntity Invalid tenant or class
+TenantsGetOneUnprocessableEntity Invalid request.
 
 swagger:response tenantsGetOneUnprocessableEntity
 */
@@ -213,7 +213,7 @@ func (o *TenantsGetOneUnprocessableEntity) WriteResponse(rw http.ResponseWriter,
 const TenantsGetOneInternalServerErrorCode int = 500
 
 /*
-TenantsGetOneInternalServerError An error has occurred while trying to fulfill the request. Most likely the ErrorResponse will contain more information about the error.
+TenantsGetOneInternalServerError An error occurred while retrieving the tenant. Check the ErrorResponse for details.
 
 swagger:response tenantsGetOneInternalServerError
 */

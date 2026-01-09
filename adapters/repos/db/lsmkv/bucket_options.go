@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -12,13 +12,23 @@
 package lsmkv
 
 import (
+	"context"
 	"time"
 
 	"github.com/pkg/errors"
+	"github.com/weaviate/weaviate/adapters/repos/db/roaringset"
+	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/usecases/memwatch"
 )
 
-type BucketOption func(b *Bucket) error
+type (
+	BucketOption      func(b *Bucket) error
+	MakeBucketOptions func(strategy string, customOptions ...BucketOption) []BucketOption
+)
+
+func MakeNoopBucketOptions(strategy string, _ ...BucketOption) []BucketOption {
+	return []BucketOption{WithStrategy(strategy)}
+}
 
 func WithStrategy(strategy string) BucketOption {
 	return func(b *Bucket) error {
@@ -38,9 +48,37 @@ func WithMemtableThreshold(threshold uint64) BucketOption {
 	}
 }
 
+func WithMinMMapSize(minMMapSize int64) BucketOption {
+	return func(b *Bucket) error {
+		b.minMMapSize = minMMapSize
+		return nil
+	}
+}
+
+func WithMinWalThreshold(threshold int64) BucketOption {
+	return func(b *Bucket) error {
+		b.minWalThreshold = uint64(threshold)
+		return nil
+	}
+}
+
 func WithWalThreshold(threshold uint64) BucketOption {
 	return func(b *Bucket) error {
 		b.walThreshold = threshold
+		return nil
+	}
+}
+
+// WithLazySegmentLoading enables that segments are only initialized when they are actually used
+//
+// This option should be used:
+//   - For buckets that are NOT used in every request. For example, the object bucket is accessed for
+//     almost all operations anyway.
+//   - For implicit request only (== requests originating with auto-tenant activation). Explicit activation should
+//     always load all segments.
+func WithLazySegmentLoading(lazyLoading bool) BucketOption {
+	return func(b *Bucket) error {
+		b.lazySegmentLoading = lazyLoading
 		return nil
 	}
 }
@@ -55,6 +93,14 @@ func WithDirtyThreshold(threshold time.Duration) BucketOption {
 func WithSecondaryIndices(count uint16) BucketOption {
 	return func(b *Bucket) error {
 		b.secondaryIndices = count
+		return nil
+	}
+}
+
+// WithWriteMetadata enables writing all metadata (primary+secondary bloom+ cna) in a single file instead of separate files
+func WithWriteMetadata(writeMetadata bool) BucketOption {
+	return func(b *Bucket) error {
+		b.writeMetadata = writeMetadata
 		return nil
 	}
 }
@@ -93,6 +139,13 @@ func WithDynamicMemtableSizing(
 func WithAllocChecker(mm memwatch.AllocChecker) BucketOption {
 	return func(b *Bucket) error {
 		b.allocChecker = mm
+		return nil
+	}
+}
+
+func WithWriteSegmentInfoIntoFileName(writeSegmentInfoIntoFileName bool) BucketOption {
+	return func(b *Bucket) error {
+		b.writeSegmentInfoIntoFileName = writeSegmentInfoIntoFileName
 		return nil
 	}
 }
@@ -159,6 +212,13 @@ func WithSegmentsCleanupInterval(interval time.Duration) BucketOption {
 	}
 }
 
+func WithSegmentsChecksumValidationEnabled(enable bool) BucketOption {
+	return func(b *Bucket) error {
+		b.enableChecksumValidation = enable
+		return nil
+	}
+}
+
 /*
 Background for this option:
 
@@ -172,9 +232,51 @@ Existing uses of the LSM store
 For existing uses, e.g. the object store, we don’t want to force-compact. This is because they can grow massive. For example, you could have a 100GB segment, then a new write leads to a new segment that is just a few bytes. If we would force-compact those two we would write 100GB every time the user sends a few bytes to Weaviate. In this case, the existing tiered compaction strategy makes more sense.
 Configurability of buckets
 */
-func WithForceCompation(opt bool) BucketOption {
+func WithForceCompaction(opt bool) BucketOption {
 	return func(b *Bucket) error {
 		b.forceCompaction = opt
+		return nil
+	}
+}
+
+func WithDisableCompaction(disable bool) BucketOption {
+	return func(b *Bucket) error {
+		b.disableCompaction = disable
+		return nil
+	}
+}
+
+func WithKeepLevelCompaction(keepLevelCompaction bool) BucketOption {
+	return func(b *Bucket) error {
+		b.keepLevelCompaction = keepLevelCompaction
+		return nil
+	}
+}
+
+func WithKeepSegmentsInMemory(keep bool) BucketOption {
+	return func(b *Bucket) error {
+		b.keepSegmentsInMemory = keep
+		return nil
+	}
+}
+
+func WithBitmapBufPool(bufPool roaringset.BitmapBufPool) BucketOption {
+	return func(b *Bucket) error {
+		b.bitmapBufPool = bufPool
+		return nil
+	}
+}
+
+func WithBM25Config(bm25Config *models.BM25Config) BucketOption {
+	return func(b *Bucket) error {
+		b.bm25Config = bm25Config
+		return nil
+	}
+}
+
+func WithShouldSkipKeyFunction(shouldSkipKey func(key []byte, ctx context.Context) (bool, error)) BucketOption {
+	return func(b *Bucket) error {
+		b.shouldSkipKey = shouldSkipKey
 		return nil
 	}
 }

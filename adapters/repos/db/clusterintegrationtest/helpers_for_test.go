@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -39,6 +39,7 @@ import (
 	"github.com/weaviate/weaviate/entities/schema/crossref"
 	enthnsw "github.com/weaviate/weaviate/entities/vectorindex/hnsw"
 	"github.com/weaviate/weaviate/usecases/cluster/mocks"
+	"github.com/weaviate/weaviate/usecases/config"
 	"github.com/weaviate/weaviate/usecases/objects"
 	"github.com/weaviate/weaviate/usecases/sharding"
 	shardingConfig "github.com/weaviate/weaviate/usecases/sharding/config"
@@ -164,14 +165,14 @@ func class() *models.Class {
 	}
 }
 
-func multiVectorClass(asyncIndexing bool) *models.Class {
+func multiVectorClass(asyncIndexingEnabled bool) *models.Class {
 	namedVectors := map[string]models.VectorConfig{
 		"custom1": {VectorIndexConfig: enthnsw.UserConfig{}},
 		"custom2": {VectorIndexType: "hnsw", VectorIndexConfig: enthnsw.UserConfig{}},
 		"custom3": {VectorIndexType: "flat", VectorIndexConfig: flatent.UserConfig{}},
 	}
 
-	if asyncIndexing {
+	if asyncIndexingEnabled {
 		namedVectors["custom4"] = models.VectorConfig{VectorIndexType: "dynamic", VectorIndexConfig: dynamicent.UserConfig{}}
 	}
 
@@ -206,6 +207,7 @@ func secondClassWithRef() *models.Class {
 func invertedConfig() *models.InvertedIndexConfig {
 	return &models.InvertedIndexConfig{
 		CleanupIntervalSeconds: 60,
+		UsingBlockMaxWAND:      config.DefaultUsingBlockMaxWAND,
 	}
 }
 

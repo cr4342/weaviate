@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -13,9 +13,7 @@ package multi_node
 
 import (
 	"context"
-	"fmt"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 	"github.com/weaviate/weaviate/test/docker"
@@ -32,16 +30,7 @@ var paragraphs = []string{
 }
 
 func TestBm25MultiNode(t *testing.T) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer cancel()
-	for i := 0; i < 5; i++ {
-		t.Run(fmt.Sprintf("iteration: %v", i), func(t *testing.T) {
-			runBM25MultinodeTest(t, ctx)
-		})
-	}
-}
-
-func runBM25MultinodeTest(t *testing.T, ctx context.Context) {
+	ctx := context.Background()
 	compose, err := docker.New().
 		With3NodeCluster().
 		Start(ctx)

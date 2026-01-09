@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -36,11 +36,14 @@ import (
 	"github.com/weaviate/weaviate/adapters/handlers/rest/operations/batch"
 	"github.com/weaviate/weaviate/adapters/handlers/rest/operations/classifications"
 	"github.com/weaviate/weaviate/adapters/handlers/rest/operations/cluster"
+	"github.com/weaviate/weaviate/adapters/handlers/rest/operations/distributed_tasks"
 	"github.com/weaviate/weaviate/adapters/handlers/rest/operations/graphql"
 	"github.com/weaviate/weaviate/adapters/handlers/rest/operations/meta"
 	"github.com/weaviate/weaviate/adapters/handlers/rest/operations/nodes"
 	"github.com/weaviate/weaviate/adapters/handlers/rest/operations/objects"
+	"github.com/weaviate/weaviate/adapters/handlers/rest/operations/replication"
 	"github.com/weaviate/weaviate/adapters/handlers/rest/operations/schema"
+	"github.com/weaviate/weaviate/adapters/handlers/rest/operations/users"
 	"github.com/weaviate/weaviate/adapters/handlers/rest/operations/well_known"
 	"github.com/weaviate/weaviate/entities/models"
 )
@@ -71,11 +74,35 @@ func NewWeaviateAPI(spec *loads.Document) *WeaviateAPI {
 		WellKnownGetWellKnownOpenidConfigurationHandler: well_known.GetWellKnownOpenidConfigurationHandlerFunc(func(params well_known.GetWellKnownOpenidConfigurationParams, principal *models.Principal) middleware.Responder {
 			return middleware.NotImplemented("operation well_known.GetWellKnownOpenidConfiguration has not yet been implemented")
 		}),
+		UsersActivateUserHandler: users.ActivateUserHandlerFunc(func(params users.ActivateUserParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation users.ActivateUser has not yet been implemented")
+		}),
 		AuthzAddPermissionsHandler: authz.AddPermissionsHandlerFunc(func(params authz.AddPermissionsParams, principal *models.Principal) middleware.Responder {
 			return middleware.NotImplemented("operation authz.AddPermissions has not yet been implemented")
 		}),
-		AuthzAssignRoleHandler: authz.AssignRoleHandlerFunc(func(params authz.AssignRoleParams, principal *models.Principal) middleware.Responder {
-			return middleware.NotImplemented("operation authz.AssignRole has not yet been implemented")
+		SchemaAliasesCreateHandler: schema.AliasesCreateHandlerFunc(func(params schema.AliasesCreateParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation schema.AliasesCreate has not yet been implemented")
+		}),
+		SchemaAliasesDeleteHandler: schema.AliasesDeleteHandlerFunc(func(params schema.AliasesDeleteParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation schema.AliasesDelete has not yet been implemented")
+		}),
+		SchemaAliasesGetHandler: schema.AliasesGetHandlerFunc(func(params schema.AliasesGetParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation schema.AliasesGet has not yet been implemented")
+		}),
+		SchemaAliasesGetAliasHandler: schema.AliasesGetAliasHandlerFunc(func(params schema.AliasesGetAliasParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation schema.AliasesGetAlias has not yet been implemented")
+		}),
+		SchemaAliasesUpdateHandler: schema.AliasesUpdateHandlerFunc(func(params schema.AliasesUpdateParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation schema.AliasesUpdate has not yet been implemented")
+		}),
+		ReplicationApplyReplicationScalePlanHandler: replication.ApplyReplicationScalePlanHandlerFunc(func(params replication.ApplyReplicationScalePlanParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation replication.ApplyReplicationScalePlan has not yet been implemented")
+		}),
+		AuthzAssignRoleToGroupHandler: authz.AssignRoleToGroupHandlerFunc(func(params authz.AssignRoleToGroupParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation authz.AssignRoleToGroup has not yet been implemented")
+		}),
+		AuthzAssignRoleToUserHandler: authz.AssignRoleToUserHandlerFunc(func(params authz.AssignRoleToUserParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation authz.AssignRoleToUser has not yet been implemented")
 		}),
 		BackupsBackupsCancelHandler: backups.BackupsCancelHandlerFunc(func(params backups.BackupsCancelParams, principal *models.Principal) middleware.Responder {
 			return middleware.NotImplemented("operation backups.BackupsCancel has not yet been implemented")
@@ -104,6 +131,9 @@ func NewWeaviateAPI(spec *loads.Document) *WeaviateAPI {
 		BatchBatchReferencesCreateHandler: batch.BatchReferencesCreateHandlerFunc(func(params batch.BatchReferencesCreateParams, principal *models.Principal) middleware.Responder {
 			return middleware.NotImplemented("operation batch.BatchReferencesCreate has not yet been implemented")
 		}),
+		ReplicationCancelReplicationHandler: replication.CancelReplicationHandlerFunc(func(params replication.CancelReplicationParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation replication.CancelReplication has not yet been implemented")
+		}),
 		ClassificationsClassificationsGetHandler: classifications.ClassificationsGetHandlerFunc(func(params classifications.ClassificationsGetParams, principal *models.Principal) middleware.Responder {
 			return middleware.NotImplemented("operation classifications.ClassificationsGet has not yet been implemented")
 		}),
@@ -116,8 +146,44 @@ func NewWeaviateAPI(spec *loads.Document) *WeaviateAPI {
 		AuthzCreateRoleHandler: authz.CreateRoleHandlerFunc(func(params authz.CreateRoleParams, principal *models.Principal) middleware.Responder {
 			return middleware.NotImplemented("operation authz.CreateRole has not yet been implemented")
 		}),
+		UsersCreateUserHandler: users.CreateUserHandlerFunc(func(params users.CreateUserParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation users.CreateUser has not yet been implemented")
+		}),
+		UsersDeactivateUserHandler: users.DeactivateUserHandlerFunc(func(params users.DeactivateUserParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation users.DeactivateUser has not yet been implemented")
+		}),
+		ReplicationDeleteAllReplicationsHandler: replication.DeleteAllReplicationsHandlerFunc(func(params replication.DeleteAllReplicationsParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation replication.DeleteAllReplications has not yet been implemented")
+		}),
+		ReplicationDeleteReplicationHandler: replication.DeleteReplicationHandlerFunc(func(params replication.DeleteReplicationParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation replication.DeleteReplication has not yet been implemented")
+		}),
 		AuthzDeleteRoleHandler: authz.DeleteRoleHandlerFunc(func(params authz.DeleteRoleParams, principal *models.Principal) middleware.Responder {
 			return middleware.NotImplemented("operation authz.DeleteRole has not yet been implemented")
+		}),
+		UsersDeleteUserHandler: users.DeleteUserHandlerFunc(func(params users.DeleteUserParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation users.DeleteUser has not yet been implemented")
+		}),
+		DistributedTasksDistributedTasksGetHandler: distributed_tasks.DistributedTasksGetHandlerFunc(func(params distributed_tasks.DistributedTasksGetParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation distributed_tasks.DistributedTasksGet has not yet been implemented")
+		}),
+		ReplicationForceDeleteReplicationsHandler: replication.ForceDeleteReplicationsHandlerFunc(func(params replication.ForceDeleteReplicationsParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation replication.ForceDeleteReplications has not yet been implemented")
+		}),
+		ReplicationGetCollectionShardingStateHandler: replication.GetCollectionShardingStateHandlerFunc(func(params replication.GetCollectionShardingStateParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation replication.GetCollectionShardingState has not yet been implemented")
+		}),
+		AuthzGetGroupsHandler: authz.GetGroupsHandlerFunc(func(params authz.GetGroupsParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation authz.GetGroups has not yet been implemented")
+		}),
+		AuthzGetGroupsForRoleHandler: authz.GetGroupsForRoleHandlerFunc(func(params authz.GetGroupsForRoleParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation authz.GetGroupsForRole has not yet been implemented")
+		}),
+		UsersGetOwnInfoHandler: users.GetOwnInfoHandlerFunc(func(params users.GetOwnInfoParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation users.GetOwnInfo has not yet been implemented")
+		}),
+		ReplicationGetReplicationScalePlanHandler: replication.GetReplicationScalePlanHandlerFunc(func(params replication.GetReplicationScalePlanParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation replication.GetReplicationScalePlan has not yet been implemented")
 		}),
 		AuthzGetRoleHandler: authz.GetRoleHandlerFunc(func(params authz.GetRoleParams, principal *models.Principal) middleware.Responder {
 			return middleware.NotImplemented("operation authz.GetRole has not yet been implemented")
@@ -125,14 +191,23 @@ func NewWeaviateAPI(spec *loads.Document) *WeaviateAPI {
 		AuthzGetRolesHandler: authz.GetRolesHandlerFunc(func(params authz.GetRolesParams, principal *models.Principal) middleware.Responder {
 			return middleware.NotImplemented("operation authz.GetRoles has not yet been implemented")
 		}),
-		AuthzGetRolesForOwnUserHandler: authz.GetRolesForOwnUserHandlerFunc(func(params authz.GetRolesForOwnUserParams, principal *models.Principal) middleware.Responder {
-			return middleware.NotImplemented("operation authz.GetRolesForOwnUser has not yet been implemented")
+		AuthzGetRolesForGroupHandler: authz.GetRolesForGroupHandlerFunc(func(params authz.GetRolesForGroupParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation authz.GetRolesForGroup has not yet been implemented")
 		}),
 		AuthzGetRolesForUserHandler: authz.GetRolesForUserHandlerFunc(func(params authz.GetRolesForUserParams, principal *models.Principal) middleware.Responder {
 			return middleware.NotImplemented("operation authz.GetRolesForUser has not yet been implemented")
 		}),
+		AuthzGetRolesForUserDeprecatedHandler: authz.GetRolesForUserDeprecatedHandlerFunc(func(params authz.GetRolesForUserDeprecatedParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation authz.GetRolesForUserDeprecated has not yet been implemented")
+		}),
+		UsersGetUserInfoHandler: users.GetUserInfoHandlerFunc(func(params users.GetUserInfoParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation users.GetUserInfo has not yet been implemented")
+		}),
 		AuthzGetUsersForRoleHandler: authz.GetUsersForRoleHandlerFunc(func(params authz.GetUsersForRoleParams, principal *models.Principal) middleware.Responder {
 			return middleware.NotImplemented("operation authz.GetUsersForRole has not yet been implemented")
+		}),
+		AuthzGetUsersForRoleDeprecatedHandler: authz.GetUsersForRoleDeprecatedHandlerFunc(func(params authz.GetUsersForRoleDeprecatedParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation authz.GetUsersForRoleDeprecated has not yet been implemented")
 		}),
 		GraphqlGraphqlBatchHandler: graphql.GraphqlBatchHandlerFunc(func(params graphql.GraphqlBatchParams, principal *models.Principal) middleware.Responder {
 			return middleware.NotImplemented("operation graphql.GraphqlBatch has not yet been implemented")
@@ -142,6 +217,12 @@ func NewWeaviateAPI(spec *loads.Document) *WeaviateAPI {
 		}),
 		AuthzHasPermissionHandler: authz.HasPermissionHandlerFunc(func(params authz.HasPermissionParams, principal *models.Principal) middleware.Responder {
 			return middleware.NotImplemented("operation authz.HasPermission has not yet been implemented")
+		}),
+		UsersListAllUsersHandler: users.ListAllUsersHandlerFunc(func(params users.ListAllUsersParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation users.ListAllUsers has not yet been implemented")
+		}),
+		ReplicationListReplicationHandler: replication.ListReplicationHandlerFunc(func(params replication.ListReplicationParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation replication.ListReplication has not yet been implemented")
 		}),
 		MetaMetaGetHandler: meta.MetaGetHandlerFunc(func(params meta.MetaGetParams, principal *models.Principal) middleware.Responder {
 			return middleware.NotImplemented("operation meta.MetaGet has not yet been implemented")
@@ -212,8 +293,20 @@ func NewWeaviateAPI(spec *loads.Document) *WeaviateAPI {
 		AuthzRemovePermissionsHandler: authz.RemovePermissionsHandlerFunc(func(params authz.RemovePermissionsParams, principal *models.Principal) middleware.Responder {
 			return middleware.NotImplemented("operation authz.RemovePermissions has not yet been implemented")
 		}),
-		AuthzRevokeRoleHandler: authz.RevokeRoleHandlerFunc(func(params authz.RevokeRoleParams, principal *models.Principal) middleware.Responder {
-			return middleware.NotImplemented("operation authz.RevokeRole has not yet been implemented")
+		ReplicationReplicateHandler: replication.ReplicateHandlerFunc(func(params replication.ReplicateParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation replication.Replicate has not yet been implemented")
+		}),
+		ReplicationReplicationDetailsHandler: replication.ReplicationDetailsHandlerFunc(func(params replication.ReplicationDetailsParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation replication.ReplicationDetails has not yet been implemented")
+		}),
+		AuthzRevokeRoleFromGroupHandler: authz.RevokeRoleFromGroupHandlerFunc(func(params authz.RevokeRoleFromGroupParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation authz.RevokeRoleFromGroup has not yet been implemented")
+		}),
+		AuthzRevokeRoleFromUserHandler: authz.RevokeRoleFromUserHandlerFunc(func(params authz.RevokeRoleFromUserParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation authz.RevokeRoleFromUser has not yet been implemented")
+		}),
+		UsersRotateUserAPIKeyHandler: users.RotateUserAPIKeyHandlerFunc(func(params users.RotateUserAPIKeyParams, principal *models.Principal) middleware.Responder {
+			return middleware.NotImplemented("operation users.RotateUserAPIKey has not yet been implemented")
 		}),
 		SchemaSchemaDumpHandler: schema.SchemaDumpHandlerFunc(func(params schema.SchemaDumpParams, principal *models.Principal) middleware.Responder {
 			return middleware.NotImplemented("operation schema.SchemaDump has not yet been implemented")
@@ -275,22 +368,7 @@ func NewWeaviateAPI(spec *loads.Document) *WeaviateAPI {
 	}
 }
 
-/*
-WeaviateAPI # Introduction
-
-	Weaviate is an open source, AI-native vector database that helps developers create intuitive and reliable AI-powered applications.
-	### Base Path
-
-The base path for the Weaviate server is structured as `[YOUR-WEAVIATE-HOST]:[PORT]/v1`. As an example, if you wish to access the `schema` endpoint on a local instance, you would navigate to `http://localhost:8080/v1/schema`. Ensure you replace `[YOUR-WEAVIATE-HOST]` and `[PORT]` with your actual server host and port number respectively.
-
-	### Questions?
-
-If you have any comments or questions, please feel free to reach out to us at the community forum [https://forum.weaviate.io/](https://forum.weaviate.io/).
-### Issues?
-If you find a bug or want to file a feature request, please open an issue on our GitHub repository for [Weaviate](https://github.com/weaviate/weaviate).
-### Want more documentation?
-For a quickstart, code examples, concepts and more, please visit our [documentation page](https://weaviate.io/developers/weaviate).
-*/
+/*WeaviateAPI # Introduction<br/> Weaviate is an open source, AI-native vector database that helps developers create intuitive and reliable AI-powered applications. <br/> ### Base Path <br/>The base path for the Weaviate server is structured as `[YOUR-WEAVIATE-HOST]:[PORT]/v1`. As an example, if you wish to access the `schema` endpoint on a local instance, you would navigate to `http://localhost:8080/v1/schema`. Ensure you replace `[YOUR-WEAVIATE-HOST]` and `[PORT]` with your actual server host and port number respectively. <br/> ### Questions? <br/>If you have any comments or questions, please feel free to reach out to us at the community forum [https://forum.weaviate.io/](https://forum.weaviate.io/). <br/>### Issues? <br/>If you find a bug or want to file a feature request, please open an issue on our GitHub repository for [Weaviate](https://github.com/weaviate/weaviate). <br/>### Need more documentation? <br/>For a quickstart, code examples, concepts and more, please visit our [documentation page](https://docs.weaviate.io/weaviate). */
 type WeaviateAPI struct {
 	spec            *loads.Document
 	context         *middleware.Context
@@ -335,10 +413,26 @@ type WeaviateAPI struct {
 
 	// WellKnownGetWellKnownOpenidConfigurationHandler sets the operation handler for the get well known openid configuration operation
 	WellKnownGetWellKnownOpenidConfigurationHandler well_known.GetWellKnownOpenidConfigurationHandler
+	// UsersActivateUserHandler sets the operation handler for the activate user operation
+	UsersActivateUserHandler users.ActivateUserHandler
 	// AuthzAddPermissionsHandler sets the operation handler for the add permissions operation
 	AuthzAddPermissionsHandler authz.AddPermissionsHandler
-	// AuthzAssignRoleHandler sets the operation handler for the assign role operation
-	AuthzAssignRoleHandler authz.AssignRoleHandler
+	// SchemaAliasesCreateHandler sets the operation handler for the aliases create operation
+	SchemaAliasesCreateHandler schema.AliasesCreateHandler
+	// SchemaAliasesDeleteHandler sets the operation handler for the aliases delete operation
+	SchemaAliasesDeleteHandler schema.AliasesDeleteHandler
+	// SchemaAliasesGetHandler sets the operation handler for the aliases get operation
+	SchemaAliasesGetHandler schema.AliasesGetHandler
+	// SchemaAliasesGetAliasHandler sets the operation handler for the aliases get alias operation
+	SchemaAliasesGetAliasHandler schema.AliasesGetAliasHandler
+	// SchemaAliasesUpdateHandler sets the operation handler for the aliases update operation
+	SchemaAliasesUpdateHandler schema.AliasesUpdateHandler
+	// ReplicationApplyReplicationScalePlanHandler sets the operation handler for the apply replication scale plan operation
+	ReplicationApplyReplicationScalePlanHandler replication.ApplyReplicationScalePlanHandler
+	// AuthzAssignRoleToGroupHandler sets the operation handler for the assign role to group operation
+	AuthzAssignRoleToGroupHandler authz.AssignRoleToGroupHandler
+	// AuthzAssignRoleToUserHandler sets the operation handler for the assign role to user operation
+	AuthzAssignRoleToUserHandler authz.AssignRoleToUserHandler
 	// BackupsBackupsCancelHandler sets the operation handler for the backups cancel operation
 	BackupsBackupsCancelHandler backups.BackupsCancelHandler
 	// BackupsBackupsCreateHandler sets the operation handler for the backups create operation
@@ -357,6 +451,8 @@ type WeaviateAPI struct {
 	BatchBatchObjectsDeleteHandler batch.BatchObjectsDeleteHandler
 	// BatchBatchReferencesCreateHandler sets the operation handler for the batch references create operation
 	BatchBatchReferencesCreateHandler batch.BatchReferencesCreateHandler
+	// ReplicationCancelReplicationHandler sets the operation handler for the cancel replication operation
+	ReplicationCancelReplicationHandler replication.CancelReplicationHandler
 	// ClassificationsClassificationsGetHandler sets the operation handler for the classifications get operation
 	ClassificationsClassificationsGetHandler classifications.ClassificationsGetHandler
 	// ClassificationsClassificationsPostHandler sets the operation handler for the classifications post operation
@@ -365,24 +461,58 @@ type WeaviateAPI struct {
 	ClusterClusterGetStatisticsHandler cluster.ClusterGetStatisticsHandler
 	// AuthzCreateRoleHandler sets the operation handler for the create role operation
 	AuthzCreateRoleHandler authz.CreateRoleHandler
+	// UsersCreateUserHandler sets the operation handler for the create user operation
+	UsersCreateUserHandler users.CreateUserHandler
+	// UsersDeactivateUserHandler sets the operation handler for the deactivate user operation
+	UsersDeactivateUserHandler users.DeactivateUserHandler
+	// ReplicationDeleteAllReplicationsHandler sets the operation handler for the delete all replications operation
+	ReplicationDeleteAllReplicationsHandler replication.DeleteAllReplicationsHandler
+	// ReplicationDeleteReplicationHandler sets the operation handler for the delete replication operation
+	ReplicationDeleteReplicationHandler replication.DeleteReplicationHandler
 	// AuthzDeleteRoleHandler sets the operation handler for the delete role operation
 	AuthzDeleteRoleHandler authz.DeleteRoleHandler
+	// UsersDeleteUserHandler sets the operation handler for the delete user operation
+	UsersDeleteUserHandler users.DeleteUserHandler
+	// DistributedTasksDistributedTasksGetHandler sets the operation handler for the distributed tasks get operation
+	DistributedTasksDistributedTasksGetHandler distributed_tasks.DistributedTasksGetHandler
+	// ReplicationForceDeleteReplicationsHandler sets the operation handler for the force delete replications operation
+	ReplicationForceDeleteReplicationsHandler replication.ForceDeleteReplicationsHandler
+	// ReplicationGetCollectionShardingStateHandler sets the operation handler for the get collection sharding state operation
+	ReplicationGetCollectionShardingStateHandler replication.GetCollectionShardingStateHandler
+	// AuthzGetGroupsHandler sets the operation handler for the get groups operation
+	AuthzGetGroupsHandler authz.GetGroupsHandler
+	// AuthzGetGroupsForRoleHandler sets the operation handler for the get groups for role operation
+	AuthzGetGroupsForRoleHandler authz.GetGroupsForRoleHandler
+	// UsersGetOwnInfoHandler sets the operation handler for the get own info operation
+	UsersGetOwnInfoHandler users.GetOwnInfoHandler
+	// ReplicationGetReplicationScalePlanHandler sets the operation handler for the get replication scale plan operation
+	ReplicationGetReplicationScalePlanHandler replication.GetReplicationScalePlanHandler
 	// AuthzGetRoleHandler sets the operation handler for the get role operation
 	AuthzGetRoleHandler authz.GetRoleHandler
 	// AuthzGetRolesHandler sets the operation handler for the get roles operation
 	AuthzGetRolesHandler authz.GetRolesHandler
-	// AuthzGetRolesForOwnUserHandler sets the operation handler for the get roles for own user operation
-	AuthzGetRolesForOwnUserHandler authz.GetRolesForOwnUserHandler
+	// AuthzGetRolesForGroupHandler sets the operation handler for the get roles for group operation
+	AuthzGetRolesForGroupHandler authz.GetRolesForGroupHandler
 	// AuthzGetRolesForUserHandler sets the operation handler for the get roles for user operation
 	AuthzGetRolesForUserHandler authz.GetRolesForUserHandler
+	// AuthzGetRolesForUserDeprecatedHandler sets the operation handler for the get roles for user deprecated operation
+	AuthzGetRolesForUserDeprecatedHandler authz.GetRolesForUserDeprecatedHandler
+	// UsersGetUserInfoHandler sets the operation handler for the get user info operation
+	UsersGetUserInfoHandler users.GetUserInfoHandler
 	// AuthzGetUsersForRoleHandler sets the operation handler for the get users for role operation
 	AuthzGetUsersForRoleHandler authz.GetUsersForRoleHandler
+	// AuthzGetUsersForRoleDeprecatedHandler sets the operation handler for the get users for role deprecated operation
+	AuthzGetUsersForRoleDeprecatedHandler authz.GetUsersForRoleDeprecatedHandler
 	// GraphqlGraphqlBatchHandler sets the operation handler for the graphql batch operation
 	GraphqlGraphqlBatchHandler graphql.GraphqlBatchHandler
 	// GraphqlGraphqlPostHandler sets the operation handler for the graphql post operation
 	GraphqlGraphqlPostHandler graphql.GraphqlPostHandler
 	// AuthzHasPermissionHandler sets the operation handler for the has permission operation
 	AuthzHasPermissionHandler authz.HasPermissionHandler
+	// UsersListAllUsersHandler sets the operation handler for the list all users operation
+	UsersListAllUsersHandler users.ListAllUsersHandler
+	// ReplicationListReplicationHandler sets the operation handler for the list replication operation
+	ReplicationListReplicationHandler replication.ListReplicationHandler
 	// MetaMetaGetHandler sets the operation handler for the meta get operation
 	MetaMetaGetHandler meta.MetaGetHandler
 	// NodesNodesGetHandler sets the operation handler for the nodes get operation
@@ -429,8 +559,16 @@ type WeaviateAPI struct {
 	ObjectsObjectsValidateHandler objects.ObjectsValidateHandler
 	// AuthzRemovePermissionsHandler sets the operation handler for the remove permissions operation
 	AuthzRemovePermissionsHandler authz.RemovePermissionsHandler
-	// AuthzRevokeRoleHandler sets the operation handler for the revoke role operation
-	AuthzRevokeRoleHandler authz.RevokeRoleHandler
+	// ReplicationReplicateHandler sets the operation handler for the replicate operation
+	ReplicationReplicateHandler replication.ReplicateHandler
+	// ReplicationReplicationDetailsHandler sets the operation handler for the replication details operation
+	ReplicationReplicationDetailsHandler replication.ReplicationDetailsHandler
+	// AuthzRevokeRoleFromGroupHandler sets the operation handler for the revoke role from group operation
+	AuthzRevokeRoleFromGroupHandler authz.RevokeRoleFromGroupHandler
+	// AuthzRevokeRoleFromUserHandler sets the operation handler for the revoke role from user operation
+	AuthzRevokeRoleFromUserHandler authz.RevokeRoleFromUserHandler
+	// UsersRotateUserAPIKeyHandler sets the operation handler for the rotate user Api key operation
+	UsersRotateUserAPIKeyHandler users.RotateUserAPIKeyHandler
 	// SchemaSchemaDumpHandler sets the operation handler for the schema dump operation
 	SchemaSchemaDumpHandler schema.SchemaDumpHandler
 	// SchemaSchemaObjectsCreateHandler sets the operation handler for the schema objects create operation
@@ -552,11 +690,35 @@ func (o *WeaviateAPI) Validate() error {
 	if o.WellKnownGetWellKnownOpenidConfigurationHandler == nil {
 		unregistered = append(unregistered, "well_known.GetWellKnownOpenidConfigurationHandler")
 	}
+	if o.UsersActivateUserHandler == nil {
+		unregistered = append(unregistered, "users.ActivateUserHandler")
+	}
 	if o.AuthzAddPermissionsHandler == nil {
 		unregistered = append(unregistered, "authz.AddPermissionsHandler")
 	}
-	if o.AuthzAssignRoleHandler == nil {
-		unregistered = append(unregistered, "authz.AssignRoleHandler")
+	if o.SchemaAliasesCreateHandler == nil {
+		unregistered = append(unregistered, "schema.AliasesCreateHandler")
+	}
+	if o.SchemaAliasesDeleteHandler == nil {
+		unregistered = append(unregistered, "schema.AliasesDeleteHandler")
+	}
+	if o.SchemaAliasesGetHandler == nil {
+		unregistered = append(unregistered, "schema.AliasesGetHandler")
+	}
+	if o.SchemaAliasesGetAliasHandler == nil {
+		unregistered = append(unregistered, "schema.AliasesGetAliasHandler")
+	}
+	if o.SchemaAliasesUpdateHandler == nil {
+		unregistered = append(unregistered, "schema.AliasesUpdateHandler")
+	}
+	if o.ReplicationApplyReplicationScalePlanHandler == nil {
+		unregistered = append(unregistered, "replication.ApplyReplicationScalePlanHandler")
+	}
+	if o.AuthzAssignRoleToGroupHandler == nil {
+		unregistered = append(unregistered, "authz.AssignRoleToGroupHandler")
+	}
+	if o.AuthzAssignRoleToUserHandler == nil {
+		unregistered = append(unregistered, "authz.AssignRoleToUserHandler")
 	}
 	if o.BackupsBackupsCancelHandler == nil {
 		unregistered = append(unregistered, "backups.BackupsCancelHandler")
@@ -585,6 +747,9 @@ func (o *WeaviateAPI) Validate() error {
 	if o.BatchBatchReferencesCreateHandler == nil {
 		unregistered = append(unregistered, "batch.BatchReferencesCreateHandler")
 	}
+	if o.ReplicationCancelReplicationHandler == nil {
+		unregistered = append(unregistered, "replication.CancelReplicationHandler")
+	}
 	if o.ClassificationsClassificationsGetHandler == nil {
 		unregistered = append(unregistered, "classifications.ClassificationsGetHandler")
 	}
@@ -597,8 +762,44 @@ func (o *WeaviateAPI) Validate() error {
 	if o.AuthzCreateRoleHandler == nil {
 		unregistered = append(unregistered, "authz.CreateRoleHandler")
 	}
+	if o.UsersCreateUserHandler == nil {
+		unregistered = append(unregistered, "users.CreateUserHandler")
+	}
+	if o.UsersDeactivateUserHandler == nil {
+		unregistered = append(unregistered, "users.DeactivateUserHandler")
+	}
+	if o.ReplicationDeleteAllReplicationsHandler == nil {
+		unregistered = append(unregistered, "replication.DeleteAllReplicationsHandler")
+	}
+	if o.ReplicationDeleteReplicationHandler == nil {
+		unregistered = append(unregistered, "replication.DeleteReplicationHandler")
+	}
 	if o.AuthzDeleteRoleHandler == nil {
 		unregistered = append(unregistered, "authz.DeleteRoleHandler")
+	}
+	if o.UsersDeleteUserHandler == nil {
+		unregistered = append(unregistered, "users.DeleteUserHandler")
+	}
+	if o.DistributedTasksDistributedTasksGetHandler == nil {
+		unregistered = append(unregistered, "distributed_tasks.DistributedTasksGetHandler")
+	}
+	if o.ReplicationForceDeleteReplicationsHandler == nil {
+		unregistered = append(unregistered, "replication.ForceDeleteReplicationsHandler")
+	}
+	if o.ReplicationGetCollectionShardingStateHandler == nil {
+		unregistered = append(unregistered, "replication.GetCollectionShardingStateHandler")
+	}
+	if o.AuthzGetGroupsHandler == nil {
+		unregistered = append(unregistered, "authz.GetGroupsHandler")
+	}
+	if o.AuthzGetGroupsForRoleHandler == nil {
+		unregistered = append(unregistered, "authz.GetGroupsForRoleHandler")
+	}
+	if o.UsersGetOwnInfoHandler == nil {
+		unregistered = append(unregistered, "users.GetOwnInfoHandler")
+	}
+	if o.ReplicationGetReplicationScalePlanHandler == nil {
+		unregistered = append(unregistered, "replication.GetReplicationScalePlanHandler")
 	}
 	if o.AuthzGetRoleHandler == nil {
 		unregistered = append(unregistered, "authz.GetRoleHandler")
@@ -606,14 +807,23 @@ func (o *WeaviateAPI) Validate() error {
 	if o.AuthzGetRolesHandler == nil {
 		unregistered = append(unregistered, "authz.GetRolesHandler")
 	}
-	if o.AuthzGetRolesForOwnUserHandler == nil {
-		unregistered = append(unregistered, "authz.GetRolesForOwnUserHandler")
+	if o.AuthzGetRolesForGroupHandler == nil {
+		unregistered = append(unregistered, "authz.GetRolesForGroupHandler")
 	}
 	if o.AuthzGetRolesForUserHandler == nil {
 		unregistered = append(unregistered, "authz.GetRolesForUserHandler")
 	}
+	if o.AuthzGetRolesForUserDeprecatedHandler == nil {
+		unregistered = append(unregistered, "authz.GetRolesForUserDeprecatedHandler")
+	}
+	if o.UsersGetUserInfoHandler == nil {
+		unregistered = append(unregistered, "users.GetUserInfoHandler")
+	}
 	if o.AuthzGetUsersForRoleHandler == nil {
 		unregistered = append(unregistered, "authz.GetUsersForRoleHandler")
+	}
+	if o.AuthzGetUsersForRoleDeprecatedHandler == nil {
+		unregistered = append(unregistered, "authz.GetUsersForRoleDeprecatedHandler")
 	}
 	if o.GraphqlGraphqlBatchHandler == nil {
 		unregistered = append(unregistered, "graphql.GraphqlBatchHandler")
@@ -623,6 +833,12 @@ func (o *WeaviateAPI) Validate() error {
 	}
 	if o.AuthzHasPermissionHandler == nil {
 		unregistered = append(unregistered, "authz.HasPermissionHandler")
+	}
+	if o.UsersListAllUsersHandler == nil {
+		unregistered = append(unregistered, "users.ListAllUsersHandler")
+	}
+	if o.ReplicationListReplicationHandler == nil {
+		unregistered = append(unregistered, "replication.ListReplicationHandler")
 	}
 	if o.MetaMetaGetHandler == nil {
 		unregistered = append(unregistered, "meta.MetaGetHandler")
@@ -693,8 +909,20 @@ func (o *WeaviateAPI) Validate() error {
 	if o.AuthzRemovePermissionsHandler == nil {
 		unregistered = append(unregistered, "authz.RemovePermissionsHandler")
 	}
-	if o.AuthzRevokeRoleHandler == nil {
-		unregistered = append(unregistered, "authz.RevokeRoleHandler")
+	if o.ReplicationReplicateHandler == nil {
+		unregistered = append(unregistered, "replication.ReplicateHandler")
+	}
+	if o.ReplicationReplicationDetailsHandler == nil {
+		unregistered = append(unregistered, "replication.ReplicationDetailsHandler")
+	}
+	if o.AuthzRevokeRoleFromGroupHandler == nil {
+		unregistered = append(unregistered, "authz.RevokeRoleFromGroupHandler")
+	}
+	if o.AuthzRevokeRoleFromUserHandler == nil {
+		unregistered = append(unregistered, "authz.RevokeRoleFromUserHandler")
+	}
+	if o.UsersRotateUserAPIKeyHandler == nil {
+		unregistered = append(unregistered, "users.RotateUserAPIKeyHandler")
 	}
 	if o.SchemaSchemaDumpHandler == nil {
 		unregistered = append(unregistered, "schema.SchemaDumpHandler")
@@ -854,11 +1082,43 @@ func (o *WeaviateAPI) initHandlerCache() {
 	if o.handlers["POST"] == nil {
 		o.handlers["POST"] = make(map[string]http.Handler)
 	}
+	o.handlers["POST"]["/users/db/{user_id}/activate"] = users.NewActivateUser(o.context, o.UsersActivateUserHandler)
+	if o.handlers["POST"] == nil {
+		o.handlers["POST"] = make(map[string]http.Handler)
+	}
 	o.handlers["POST"]["/authz/roles/{id}/add-permissions"] = authz.NewAddPermissions(o.context, o.AuthzAddPermissionsHandler)
 	if o.handlers["POST"] == nil {
 		o.handlers["POST"] = make(map[string]http.Handler)
 	}
-	o.handlers["POST"]["/authz/users/{id}/assign"] = authz.NewAssignRole(o.context, o.AuthzAssignRoleHandler)
+	o.handlers["POST"]["/aliases"] = schema.NewAliasesCreate(o.context, o.SchemaAliasesCreateHandler)
+	if o.handlers["DELETE"] == nil {
+		o.handlers["DELETE"] = make(map[string]http.Handler)
+	}
+	o.handlers["DELETE"]["/aliases/{aliasName}"] = schema.NewAliasesDelete(o.context, o.SchemaAliasesDeleteHandler)
+	if o.handlers["GET"] == nil {
+		o.handlers["GET"] = make(map[string]http.Handler)
+	}
+	o.handlers["GET"]["/aliases"] = schema.NewAliasesGet(o.context, o.SchemaAliasesGetHandler)
+	if o.handlers["GET"] == nil {
+		o.handlers["GET"] = make(map[string]http.Handler)
+	}
+	o.handlers["GET"]["/aliases/{aliasName}"] = schema.NewAliasesGetAlias(o.context, o.SchemaAliasesGetAliasHandler)
+	if o.handlers["PUT"] == nil {
+		o.handlers["PUT"] = make(map[string]http.Handler)
+	}
+	o.handlers["PUT"]["/aliases/{aliasName}"] = schema.NewAliasesUpdate(o.context, o.SchemaAliasesUpdateHandler)
+	if o.handlers["POST"] == nil {
+		o.handlers["POST"] = make(map[string]http.Handler)
+	}
+	o.handlers["POST"]["/replication/scale"] = replication.NewApplyReplicationScalePlan(o.context, o.ReplicationApplyReplicationScalePlanHandler)
+	if o.handlers["POST"] == nil {
+		o.handlers["POST"] = make(map[string]http.Handler)
+	}
+	o.handlers["POST"]["/authz/groups/{id}/assign"] = authz.NewAssignRoleToGroup(o.context, o.AuthzAssignRoleToGroupHandler)
+	if o.handlers["POST"] == nil {
+		o.handlers["POST"] = make(map[string]http.Handler)
+	}
+	o.handlers["POST"]["/authz/users/{id}/assign"] = authz.NewAssignRoleToUser(o.context, o.AuthzAssignRoleToUserHandler)
 	if o.handlers["DELETE"] == nil {
 		o.handlers["DELETE"] = make(map[string]http.Handler)
 	}
@@ -895,6 +1155,10 @@ func (o *WeaviateAPI) initHandlerCache() {
 		o.handlers["POST"] = make(map[string]http.Handler)
 	}
 	o.handlers["POST"]["/batch/references"] = batch.NewBatchReferencesCreate(o.context, o.BatchBatchReferencesCreateHandler)
+	if o.handlers["POST"] == nil {
+		o.handlers["POST"] = make(map[string]http.Handler)
+	}
+	o.handlers["POST"]["/replication/replicate/{id}/cancel"] = replication.NewCancelReplication(o.context, o.ReplicationCancelReplicationHandler)
 	if o.handlers["GET"] == nil {
 		o.handlers["GET"] = make(map[string]http.Handler)
 	}
@@ -911,10 +1175,58 @@ func (o *WeaviateAPI) initHandlerCache() {
 		o.handlers["POST"] = make(map[string]http.Handler)
 	}
 	o.handlers["POST"]["/authz/roles"] = authz.NewCreateRole(o.context, o.AuthzCreateRoleHandler)
+	if o.handlers["POST"] == nil {
+		o.handlers["POST"] = make(map[string]http.Handler)
+	}
+	o.handlers["POST"]["/users/db/{user_id}"] = users.NewCreateUser(o.context, o.UsersCreateUserHandler)
+	if o.handlers["POST"] == nil {
+		o.handlers["POST"] = make(map[string]http.Handler)
+	}
+	o.handlers["POST"]["/users/db/{user_id}/deactivate"] = users.NewDeactivateUser(o.context, o.UsersDeactivateUserHandler)
+	if o.handlers["DELETE"] == nil {
+		o.handlers["DELETE"] = make(map[string]http.Handler)
+	}
+	o.handlers["DELETE"]["/replication/replicate"] = replication.NewDeleteAllReplications(o.context, o.ReplicationDeleteAllReplicationsHandler)
+	if o.handlers["DELETE"] == nil {
+		o.handlers["DELETE"] = make(map[string]http.Handler)
+	}
+	o.handlers["DELETE"]["/replication/replicate/{id}"] = replication.NewDeleteReplication(o.context, o.ReplicationDeleteReplicationHandler)
 	if o.handlers["DELETE"] == nil {
 		o.handlers["DELETE"] = make(map[string]http.Handler)
 	}
 	o.handlers["DELETE"]["/authz/roles/{id}"] = authz.NewDeleteRole(o.context, o.AuthzDeleteRoleHandler)
+	if o.handlers["DELETE"] == nil {
+		o.handlers["DELETE"] = make(map[string]http.Handler)
+	}
+	o.handlers["DELETE"]["/users/db/{user_id}"] = users.NewDeleteUser(o.context, o.UsersDeleteUserHandler)
+	if o.handlers["GET"] == nil {
+		o.handlers["GET"] = make(map[string]http.Handler)
+	}
+	o.handlers["GET"]["/tasks"] = distributed_tasks.NewDistributedTasksGet(o.context, o.DistributedTasksDistributedTasksGetHandler)
+	if o.handlers["POST"] == nil {
+		o.handlers["POST"] = make(map[string]http.Handler)
+	}
+	o.handlers["POST"]["/replication/replicate/force-delete"] = replication.NewForceDeleteReplications(o.context, o.ReplicationForceDeleteReplicationsHandler)
+	if o.handlers["GET"] == nil {
+		o.handlers["GET"] = make(map[string]http.Handler)
+	}
+	o.handlers["GET"]["/replication/sharding-state"] = replication.NewGetCollectionShardingState(o.context, o.ReplicationGetCollectionShardingStateHandler)
+	if o.handlers["GET"] == nil {
+		o.handlers["GET"] = make(map[string]http.Handler)
+	}
+	o.handlers["GET"]["/authz/groups/{groupType}"] = authz.NewGetGroups(o.context, o.AuthzGetGroupsHandler)
+	if o.handlers["GET"] == nil {
+		o.handlers["GET"] = make(map[string]http.Handler)
+	}
+	o.handlers["GET"]["/authz/roles/{id}/group-assignments"] = authz.NewGetGroupsForRole(o.context, o.AuthzGetGroupsForRoleHandler)
+	if o.handlers["GET"] == nil {
+		o.handlers["GET"] = make(map[string]http.Handler)
+	}
+	o.handlers["GET"]["/users/own-info"] = users.NewGetOwnInfo(o.context, o.UsersGetOwnInfoHandler)
+	if o.handlers["GET"] == nil {
+		o.handlers["GET"] = make(map[string]http.Handler)
+	}
+	o.handlers["GET"]["/replication/scale"] = replication.NewGetReplicationScalePlan(o.context, o.ReplicationGetReplicationScalePlanHandler)
 	if o.handlers["GET"] == nil {
 		o.handlers["GET"] = make(map[string]http.Handler)
 	}
@@ -926,15 +1238,27 @@ func (o *WeaviateAPI) initHandlerCache() {
 	if o.handlers["GET"] == nil {
 		o.handlers["GET"] = make(map[string]http.Handler)
 	}
-	o.handlers["GET"]["/authz/users/own-roles"] = authz.NewGetRolesForOwnUser(o.context, o.AuthzGetRolesForOwnUserHandler)
+	o.handlers["GET"]["/authz/groups/{id}/roles/{groupType}"] = authz.NewGetRolesForGroup(o.context, o.AuthzGetRolesForGroupHandler)
 	if o.handlers["GET"] == nil {
 		o.handlers["GET"] = make(map[string]http.Handler)
 	}
-	o.handlers["GET"]["/authz/users/{id}/roles"] = authz.NewGetRolesForUser(o.context, o.AuthzGetRolesForUserHandler)
+	o.handlers["GET"]["/authz/users/{id}/roles/{userType}"] = authz.NewGetRolesForUser(o.context, o.AuthzGetRolesForUserHandler)
 	if o.handlers["GET"] == nil {
 		o.handlers["GET"] = make(map[string]http.Handler)
 	}
-	o.handlers["GET"]["/authz/roles/{id}/users"] = authz.NewGetUsersForRole(o.context, o.AuthzGetUsersForRoleHandler)
+	o.handlers["GET"]["/authz/users/{id}/roles"] = authz.NewGetRolesForUserDeprecated(o.context, o.AuthzGetRolesForUserDeprecatedHandler)
+	if o.handlers["GET"] == nil {
+		o.handlers["GET"] = make(map[string]http.Handler)
+	}
+	o.handlers["GET"]["/users/db/{user_id}"] = users.NewGetUserInfo(o.context, o.UsersGetUserInfoHandler)
+	if o.handlers["GET"] == nil {
+		o.handlers["GET"] = make(map[string]http.Handler)
+	}
+	o.handlers["GET"]["/authz/roles/{id}/user-assignments"] = authz.NewGetUsersForRole(o.context, o.AuthzGetUsersForRoleHandler)
+	if o.handlers["GET"] == nil {
+		o.handlers["GET"] = make(map[string]http.Handler)
+	}
+	o.handlers["GET"]["/authz/roles/{id}/users"] = authz.NewGetUsersForRoleDeprecated(o.context, o.AuthzGetUsersForRoleDeprecatedHandler)
 	if o.handlers["POST"] == nil {
 		o.handlers["POST"] = make(map[string]http.Handler)
 	}
@@ -947,6 +1271,14 @@ func (o *WeaviateAPI) initHandlerCache() {
 		o.handlers["POST"] = make(map[string]http.Handler)
 	}
 	o.handlers["POST"]["/authz/roles/{id}/has-permission"] = authz.NewHasPermission(o.context, o.AuthzHasPermissionHandler)
+	if o.handlers["GET"] == nil {
+		o.handlers["GET"] = make(map[string]http.Handler)
+	}
+	o.handlers["GET"]["/users/db"] = users.NewListAllUsers(o.context, o.UsersListAllUsersHandler)
+	if o.handlers["GET"] == nil {
+		o.handlers["GET"] = make(map[string]http.Handler)
+	}
+	o.handlers["GET"]["/replication/replicate/list"] = replication.NewListReplication(o.context, o.ReplicationListReplicationHandler)
 	if o.handlers["GET"] == nil {
 		o.handlers["GET"] = make(map[string]http.Handler)
 	}
@@ -1042,7 +1374,23 @@ func (o *WeaviateAPI) initHandlerCache() {
 	if o.handlers["POST"] == nil {
 		o.handlers["POST"] = make(map[string]http.Handler)
 	}
-	o.handlers["POST"]["/authz/users/{id}/revoke"] = authz.NewRevokeRole(o.context, o.AuthzRevokeRoleHandler)
+	o.handlers["POST"]["/replication/replicate"] = replication.NewReplicate(o.context, o.ReplicationReplicateHandler)
+	if o.handlers["GET"] == nil {
+		o.handlers["GET"] = make(map[string]http.Handler)
+	}
+	o.handlers["GET"]["/replication/replicate/{id}"] = replication.NewReplicationDetails(o.context, o.ReplicationReplicationDetailsHandler)
+	if o.handlers["POST"] == nil {
+		o.handlers["POST"] = make(map[string]http.Handler)
+	}
+	o.handlers["POST"]["/authz/groups/{id}/revoke"] = authz.NewRevokeRoleFromGroup(o.context, o.AuthzRevokeRoleFromGroupHandler)
+	if o.handlers["POST"] == nil {
+		o.handlers["POST"] = make(map[string]http.Handler)
+	}
+	o.handlers["POST"]["/authz/users/{id}/revoke"] = authz.NewRevokeRoleFromUser(o.context, o.AuthzRevokeRoleFromUserHandler)
+	if o.handlers["POST"] == nil {
+		o.handlers["POST"] = make(map[string]http.Handler)
+	}
+	o.handlers["POST"]["/users/db/{user_id}/rotate-key"] = users.NewRotateUserAPIKey(o.context, o.UsersRotateUserAPIKeyHandler)
 	if o.handlers["GET"] == nil {
 		o.handlers["GET"] = make(map[string]http.Handler)
 	}

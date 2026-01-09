@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+
 	"github.com/weaviate/weaviate/entities/filters"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema"
@@ -286,7 +287,7 @@ func Test_ExtractFlatFilters(t *testing.T) {
 		for _, test := range tests {
 			t.Run(test.name, func(t *testing.T) {
 				filter, err := Parse(test.input, "Todo")
-				assert.Equal(t, test.expectedErr, err)
+				assert.ErrorAs(t, err, &test.expectedErr)
 				assert.Equal(t, test.expectedFilter, filter)
 			})
 		}
@@ -425,6 +426,38 @@ func Test_ExtractFlatFilters(t *testing.T) {
 								},
 								Value: &filters.Value{
 									Value: 43,
+									Type:  schema.DataTypeInt,
+								},
+							},
+						},
+					},
+				},
+			},
+			{
+				name: "chained together using not",
+				input: &models.WhereFilter{
+					Operator: "Not",
+					Operands: []*models.WhereFilter{
+						inputIntFilterWithValueAndPath(44,
+							[]string{"hasAction", "SomeAction", "intField"}),
+					},
+				},
+				expectedFilter: &filters.LocalFilter{
+					Root: &filters.Clause{
+						Operator: filters.OperatorNot,
+						Operands: []filters.Clause{
+							{
+								Operator: filters.OperatorEqual,
+								On: &filters.Path{
+									Class:    schema.AssertValidClassName("Todo"),
+									Property: schema.AssertValidPropertyName("hasAction"),
+									Child: &filters.Path{
+										Class:    schema.AssertValidClassName("SomeAction"),
+										Property: schema.AssertValidPropertyName("intField"),
+									},
+								},
+								Value: &filters.Value{
+									Value: 44,
 									Type:  schema.DataTypeInt,
 								},
 							},

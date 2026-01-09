@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -16,19 +16,23 @@ import (
 	"errors"
 	"fmt"
 	"net"
-
-	enterrors "github.com/weaviate/weaviate/entities/errors"
+	"strings"
 
 	grpc_middleware "github.com/grpc-ecosystem/go-grpc-middleware"
 	grpc_sentry "github.com/johnbellone/grpc-middleware-sentry"
 	"github.com/sirupsen/logrus"
-	cmd "github.com/weaviate/weaviate/cluster/proto/api"
-	"github.com/weaviate/weaviate/cluster/schema"
-	"github.com/weaviate/weaviate/cluster/types"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+
+	cmd "github.com/weaviate/weaviate/cluster/proto/api"
+	"github.com/weaviate/weaviate/cluster/schema"
+	"github.com/weaviate/weaviate/cluster/types"
+	enterrors "github.com/weaviate/weaviate/entities/errors"
+	"github.com/weaviate/weaviate/usecases/monitoring"
 )
+
+const NotLeaderRPCCode = codes.ResourceExhausted
 
 type raftPeers interface {
 	Join(id string, addr string, voter bool) error
@@ -51,12 +55,21 @@ type Server struct {
 	sentryEnabled      bool
 
 	grpcServer *grpc.Server
+	metrics    *monitoring.GRPCServerMetrics
 }
 
 // NewServer returns the Server implementing the RPC interface for RAFT peers management and execute/query commands.
 // The server must subsequently be started with Open().
 // The server will be configure the gRPC service with grpcMessageMaxSize.
-func NewServer(raftPeers raftPeers, raftFSM raftFSM, listenAddress string, log *logrus.Logger, grpcMessageMaxSize int, sentryEnabled bool) *Server {
+func NewServer(
+	raftPeers raftPeers,
+	raftFSM raftFSM,
+	listenAddress string,
+	grpcMessageMaxSize int,
+	sentryEnabled bool,
+	metrics *monitoring.GRPCServerMetrics,
+	log *logrus.Logger,
+) *Server {
 	return &Server{
 		raftPeers:          raftPeers,
 		raftFSM:            raftFSM,
@@ -64,6 +77,7 @@ func NewServer(raftPeers raftPeers, raftFSM raftFSM, listenAddress string, log *
 		log:                log,
 		grpcMessageMaxSize: grpcMessageMaxSize,
 		sentryEnabled:      sentryEnabled,
+		metrics:            metrics,
 	}
 }
 
@@ -145,6 +159,14 @@ func (s *Server) Open() error {
 				grpc_sentry.UnaryServerInterceptor(),
 			)))
 	}
+
+	if s.metrics != nil {
+		options = append(options, monitoring.InstrumentGrpc(s.metrics)...)
+	}
+
+	// Add OpenTelemetry tracing interceptors
+	options = monitoring.AddTracingToGRPCOptions(options, s.log)
+
 	s.grpcServer = grpc.NewServer(options...)
 	cmd.RegisterClusterServiceServer(s.grpcServer, s)
 	enterrors.GoWrapper(func() {
@@ -159,7 +181,7 @@ func (s *Server) Open() error {
 // Close closes the server and free any used ressources.
 func (s *Server) Close() {
 	if s.grpcServer != nil {
-		s.grpcServer.Stop()
+		s.grpcServer.GracefulStop()
 	}
 }
 
@@ -172,11 +194,13 @@ func toRPCError(err error) error {
 	var ec codes.Code
 	switch {
 	case errors.Is(err, types.ErrNotLeader), errors.Is(err, types.ErrLeaderNotFound):
-		ec = codes.ResourceExhausted
+		ec = NotLeaderRPCCode
 	case errors.Is(err, types.ErrNotOpen):
 		ec = codes.Unavailable
 	case errors.Is(err, schema.ErrMTDisabled):
 		ec = codes.FailedPrecondition
+	case strings.Contains(err.Error(), types.ErrNotFound.Error()):
+		ec = codes.NotFound
 	default:
 		ec = codes.Internal
 	}

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,50 +14,48 @@ package dynamic
 import (
 	"context"
 	"encoding/binary"
+	simpleErrors "errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
-	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
+	"go.etcd.io/bbolt"
+
 	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
 	"github.com/weaviate/weaviate/adapters/repos/db/lsmkv"
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/common"
+	"github.com/weaviate/weaviate/adapters/repos/db/vector/compressionhelpers"
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/flat"
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/hnsw"
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/hnsw/distancer"
-	entcfg "github.com/weaviate/weaviate/entities/config"
 	"github.com/weaviate/weaviate/entities/cyclemanager"
-	werrors "github.com/weaviate/weaviate/entities/errors"
+	enterrors "github.com/weaviate/weaviate/entities/errors"
 	schemaconfig "github.com/weaviate/weaviate/entities/schema/config"
 	ent "github.com/weaviate/weaviate/entities/vectorindex/dynamic"
-	hnswent "github.com/weaviate/weaviate/entities/vectorindex/hnsw"
+	"github.com/weaviate/weaviate/usecases/memwatch"
 	"github.com/weaviate/weaviate/usecases/monitoring"
-	bolt "go.etcd.io/bbolt"
 )
 
-const composerUpgradedKey = "upgraded"
+const (
+	composerUpgradedKey = "upgraded"
+	batchSize           = 500
+)
 
 var dynamicBucket = []byte("dynamic")
 
-type MultiVectorIndex interface {
-	AddMulti(ctx context.Context, docId uint64, vector [][]float32) error
-	AddMultiBatch(ctx context.Context, docIds []uint64, vectors [][][]float32) error
-	DeleteMulti(id ...uint64) error
-	SearchByMultiVector(ctx context.Context, vector [][]float32, k int, allow helpers.AllowList) ([]uint64, []float32, error)
-	GetKeys(id uint64) (uint64, uint64, error)
-	ValidateMultiBeforeInsert(vector [][]float32) error
+type Index interface {
+	// UnderlyingIndex returns the underlying index type (flat or hnsw)
+	UnderlyingIndex() common.IndexType
+	IsUpgraded() bool
 }
 
 type VectorIndex interface {
-	MultiVectorIndex
-	Dump(labels ...string)
 	Add(ctx context.Context, id uint64, vector []float32) error
 	AddBatch(ctx context.Context, id []uint64, vector [][]float32) error
 	Delete(id ...uint64) error
@@ -65,60 +63,64 @@ type VectorIndex interface {
 	SearchByVectorDistance(ctx context.Context, vector []float32, dist float32,
 		maxLimit int64, allow helpers.AllowList) ([]uint64, []float32, error)
 	UpdateUserConfig(updated schemaconfig.VectorIndexConfig, callback func()) error
-	Drop(ctx context.Context) error
+	Drop(ctx context.Context, keepFiles bool) error
 	Shutdown(ctx context.Context) error
 	Flush() error
 	SwitchCommitLogs(ctx context.Context) error
 	ListFiles(ctx context.Context, basePath string) ([]string, error)
-	PostStartup()
+	PostStartup(ctx context.Context)
 	Compressed() bool
 	Multivector() bool
 	ValidateBeforeInsert(vector []float32) error
-	DistanceBetweenVectors(x, y []float32) (float32, error)
-	ContainsNode(id uint64) bool
-	DistancerProvider() distancer.Provider
-	AlreadyIndexed() uint64
+	ContainsDoc(docID uint64) bool
+	Preload(id uint64, vector []float32)
 	QueryVectorDistancer(queryVector []float32) common.QueryVectorDistancer
-	// Iterate over all nodes in the index.
-	// Consistency is not guaranteed, as the
-	// index may be concurrently modified.
+	// Iterate over all indexed document ids in the index.
+	// Consistency or order is not guaranteed, as the index may be concurrently modified.
 	// If the callback returns false, the iteration will stop.
-	Iterate(fn func(id uint64) bool)
-	Stats() (common.IndexStats, error)
+	Iterate(fn func(docID uint64) bool)
+	Type() common.IndexType
 }
 
 type upgradableIndexer interface {
 	Upgraded() bool
 	Upgrade(callback func()) error
 	ShouldUpgrade() (bool, int)
+	AlreadyIndexed() uint64
 }
 
 type dynamic struct {
 	sync.RWMutex
-	id                    string
-	targetVector          string
-	store                 *lsmkv.Store
-	logger                logrus.FieldLogger
-	rootPath              string
-	shardName             string
-	className             string
-	prometheusMetrics     *monitoring.PrometheusMetrics
-	vectorForIDThunk      common.VectorForID[float32]
-	tempVectorForIDThunk  common.TempVectorForID[float32]
-	distanceProvider      distancer.Provider
-	makeCommitLoggerThunk hnsw.MakeCommitLogger
-	threshold             uint64
-	index                 VectorIndex
-	upgraded              atomic.Bool
-	tombstoneCallbacks    cyclemanager.CycleCallbackGroup
-	hnswUC                hnswent.UserConfig
-	db                    *bolt.DB
+	id                      string
+	targetVector            string
+	store                   *lsmkv.Store
+	logger                  logrus.FieldLogger
+	rootPath                string
+	shardName               string
+	className               string
+	prometheusMetrics       *monitoring.PrometheusMetrics
+	vectorForIDThunk        common.VectorForID[float32]
+	tempVectorForIDThunk    common.TempVectorForID[float32]
+	distanceProvider        distancer.Provider
+	makeCommitLoggerThunk   hnsw.MakeCommitLogger
+	threshold               uint64
+	index                   VectorIndex
+	upgraded                atomic.Bool
+	upgradeOnce             sync.Once
+	tombstoneCallbacks      cyclemanager.CycleCallbackGroup
+	uc                      ent.UserConfig
+	db                      *bbolt.DB
+	ctx                     context.Context
+	cancel                  context.CancelFunc
+	hnswDisableSnapshots    bool
+	hnswSnapshotOnStartup   bool
+	hnswWaitForCachePrefill bool
+	AllocChecker            memwatch.AllocChecker
+	MakeBucketOptions       lsmkv.MakeBucketOptions
+	AsyncIndexingEnabled    bool
 }
 
 func New(cfg Config, uc ent.UserConfig, store *lsmkv.Store) (*dynamic, error) {
-	if !entcfg.Enabled(os.Getenv("ASYNC_INDEXING")) {
-		return nil, errors.New("the dynamic index can only be created under async indexing environment")
-	}
 	if err := cfg.Validate(); err != nil {
 		return nil, errors.Wrap(err, "invalid config")
 	}
@@ -131,61 +133,49 @@ func New(cfg Config, uc ent.UserConfig, store *lsmkv.Store) (*dynamic, error) {
 	}
 
 	flatConfig := flat.Config{
-		ID:               cfg.ID,
-		RootPath:         cfg.RootPath,
-		TargetVector:     cfg.TargetVector,
-		Logger:           cfg.Logger,
-		DistanceProvider: cfg.DistanceProvider,
+		ID:                cfg.ID,
+		RootPath:          cfg.RootPath,
+		TargetVector:      cfg.TargetVector,
+		Logger:            cfg.Logger,
+		DistanceProvider:  cfg.DistanceProvider,
+		AllocChecker:      cfg.AllocChecker,
+		MakeBucketOptions: cfg.MakeBucketOptions,
 	}
+
+	ctx, cancel := context.WithCancel(context.Background())
 
 	index := &dynamic{
-		id:                    cfg.ID,
-		targetVector:          cfg.TargetVector,
-		logger:                logger,
-		rootPath:              cfg.RootPath,
-		shardName:             cfg.ShardName,
-		className:             cfg.ClassName,
-		prometheusMetrics:     cfg.PrometheusMetrics,
-		vectorForIDThunk:      cfg.VectorForIDThunk,
-		tempVectorForIDThunk:  cfg.TempVectorForIDThunk,
-		distanceProvider:      cfg.DistanceProvider,
-		makeCommitLoggerThunk: cfg.MakeCommitLoggerThunk,
-		store:                 store,
-		threshold:             uc.Threshold,
-		tombstoneCallbacks:    cfg.TombstoneCallbacks,
-		hnswUC:                uc.HnswUC,
+		id:                      cfg.ID,
+		targetVector:            cfg.TargetVector,
+		logger:                  logger,
+		rootPath:                cfg.RootPath,
+		shardName:               cfg.ShardName,
+		className:               cfg.ClassName,
+		prometheusMetrics:       cfg.PrometheusMetrics,
+		vectorForIDThunk:        cfg.VectorForIDThunk,
+		tempVectorForIDThunk:    cfg.TempVectorForIDThunk,
+		distanceProvider:        cfg.DistanceProvider,
+		makeCommitLoggerThunk:   cfg.MakeCommitLoggerThunk,
+		store:                   store,
+		threshold:               uc.Threshold,
+		tombstoneCallbacks:      cfg.TombstoneCallbacks,
+		uc:                      uc,
+		db:                      cfg.SharedDB,
+		ctx:                     ctx,
+		cancel:                  cancel,
+		hnswDisableSnapshots:    cfg.HNSWDisableSnapshots,
+		hnswSnapshotOnStartup:   cfg.HNSWSnapshotOnStartup,
+		hnswWaitForCachePrefill: cfg.HNSWWaitForCachePrefill,
+		AllocChecker:            cfg.AllocChecker,
+		MakeBucketOptions:       cfg.MakeBucketOptions,
+		AsyncIndexingEnabled:    cfg.AsyncIndexingEnabled,
 	}
 
-	path := filepath.Join(cfg.RootPath, "index.db")
-
-	db, err := bolt.Open(path, 0o600, nil)
-	if err != nil {
-		return nil, errors.Wrapf(err, "open %q", path)
-	}
-	err = db.Update(func(tx *bolt.Tx) error {
-		_, err := tx.CreateBucketIfNotExists(dynamicBucket)
-		return err
-	})
+	upgraded, err := index.init(&cfg)
 	if err != nil {
 		return nil, err
 	}
 
-	upgraded := false
-	err = db.View(func(tx *bolt.Tx) error {
-		b := tx.Bucket(dynamicBucket)
-		v := b.Get([]byte(composerUpgradedKey))
-		if v == nil {
-			return nil
-		}
-
-		upgraded = v[0] != 0
-		return nil
-	})
-	if err != nil {
-		return nil, errors.Wrap(err, "get dynamic state")
-	}
-
-	index.db = db
 	if upgraded {
 		index.upgraded.Store(true)
 		hnsw, err := hnsw.New(
@@ -200,8 +190,14 @@ func New(cfg Config, uc ent.UserConfig, store *lsmkv.Store) (*dynamic, error) {
 				TempVectorForIDThunk:  index.tempVectorForIDThunk,
 				DistanceProvider:      index.distanceProvider,
 				MakeCommitLoggerThunk: index.makeCommitLoggerThunk,
+				DisableSnapshots:      index.hnswDisableSnapshots,
+				SnapshotOnStartup:     index.hnswSnapshotOnStartup,
+				WaitForCachePrefill:   index.hnswWaitForCachePrefill,
+				AllocChecker:          index.AllocChecker,
+				MakeBucketOptions:     index.MakeBucketOptions,
+				AsyncIndexingEnabled:  index.AsyncIndexingEnabled,
 			},
-			index.hnswUC,
+			index.uc.HnswUC,
 			index.tombstoneCallbacks,
 			index.store,
 		)
@@ -218,6 +214,96 @@ func New(cfg Config, uc ent.UserConfig, store *lsmkv.Store) (*dynamic, error) {
 	}
 
 	return index, nil
+}
+
+func (dynamic *dynamic) Type() common.IndexType {
+	return common.IndexTypeDynamic
+}
+
+func (dynamic *dynamic) dbKey() []byte {
+	var key []byte
+	if dynamic.targetVector != "" {
+		key = make([]byte, 0, len(composerUpgradedKey)+len(dynamic.targetVector)+1)
+		key = append(key, composerUpgradedKey...)
+		key = append(key, '_')
+		key = append(key, dynamic.targetVector...)
+	} else {
+		key = []byte(composerUpgradedKey)
+	}
+
+	return key
+}
+
+func (dynamic *dynamic) getBucketName() string {
+	if dynamic.targetVector != "" {
+		return fmt.Sprintf("%s_%s", helpers.VectorsBucketLSM, dynamic.targetVector)
+	}
+
+	return helpers.VectorsBucketLSM
+}
+
+func (dynamic *dynamic) init(cfg *Config) (bool, error) {
+	upgraded := false
+
+	hnswDirExists := false
+	_, err := os.Stat(hnswCommitLogDirectory(cfg.RootPath, cfg.ID))
+	if err == nil {
+		hnswDirExists = true
+	}
+
+	dbKey := dynamic.dbKey()
+	err = cfg.SharedDB.Update(func(tx *bbolt.Tx) error {
+		b, err := tx.CreateBucketIfNotExists(dynamicBucket)
+		if err != nil {
+			return err
+		}
+
+		if cfg.TargetVector == "" {
+			v := b.Get(dbKey)
+			if v == nil {
+				return nil
+			}
+
+			upgraded = v[0] != 0
+			return nil
+		}
+
+		// a bug in earlier versions caused target vectors to all use the same key.
+		// this is a mitigation to preserve existing upgraded state and migrate to
+		// target-vector-specific keys going forward.
+
+		// first, check if there's an entry for this specific target vector
+		v := b.Get(dbKey)
+		if v != nil {
+			upgraded = v[0] != 0
+			return nil
+		}
+
+		// if not, let's create one by default
+		// and infer the upgraded state from the existence of the HNSW dir
+		if hnswDirExists {
+			err = b.Put(dbKey, []byte{1})
+		} else {
+			err = b.Put(dbKey, []byte{0})
+		}
+		if err != nil {
+			return errors.Wrap(err, "migrate dynamic state for target vector")
+		}
+
+		// if the HNSW dir exists, we assume it was upgraded
+		upgraded = hnswDirExists
+
+		return nil
+	})
+	if err != nil {
+		return false, errors.Wrap(err, "get dynamic state")
+	}
+
+	return upgraded, nil
+}
+
+func (dynamic *dynamic) getCompressedBucketName() string {
+	return helpers.GetCompressedBucketName(dynamic.targetVector)
 }
 
 func (dynamic *dynamic) Compressed() bool {
@@ -238,22 +324,10 @@ func (dynamic *dynamic) AddBatch(ctx context.Context, ids []uint64, vectors [][]
 	return dynamic.index.AddBatch(ctx, ids, vectors)
 }
 
-func (dynamic *dynamic) AddMultiBatch(ctx context.Context, ids []uint64, vectors [][][]float32) error {
-	dynamic.RLock()
-	defer dynamic.RUnlock()
-	return dynamic.index.AddMultiBatch(ctx, ids, vectors)
-}
-
 func (dynamic *dynamic) Add(ctx context.Context, id uint64, vector []float32) error {
 	dynamic.RLock()
 	defer dynamic.RUnlock()
 	return dynamic.index.Add(ctx, id, vector)
-}
-
-func (dynamic *dynamic) AddMulti(ctx context.Context, docId uint64, vectors [][]float32) error {
-	dynamic.RLock()
-	defer dynamic.RUnlock()
-	return dynamic.index.AddMulti(ctx, docId, vectors)
 }
 
 func (dynamic *dynamic) Delete(ids ...uint64) error {
@@ -262,22 +336,10 @@ func (dynamic *dynamic) Delete(ids ...uint64) error {
 	return dynamic.index.Delete(ids...)
 }
 
-func (dynamic *dynamic) DeleteMulti(ids ...uint64) error {
-	dynamic.RLock()
-	defer dynamic.RUnlock()
-	return dynamic.index.DeleteMulti(ids...)
-}
-
 func (dynamic *dynamic) SearchByVector(ctx context.Context, vector []float32, k int, allow helpers.AllowList) ([]uint64, []float32, error) {
 	dynamic.RLock()
 	defer dynamic.RUnlock()
 	return dynamic.index.SearchByVector(ctx, vector, k, allow)
-}
-
-func (dynamic *dynamic) SearchByMultiVector(ctx context.Context, vectors [][]float32, k int, allow helpers.AllowList) ([]uint64, []float32, error) {
-	dynamic.RLock()
-	defer dynamic.RUnlock()
-	return dynamic.index.SearchByMultiVector(ctx, vectors, k, allow)
 }
 
 func (dynamic *dynamic) SearchByVectorDistance(ctx context.Context, vector []float32, targetDistance float32, maxLimit int64, allow helpers.AllowList) ([]uint64, []float32, error) {
@@ -297,7 +359,7 @@ func (dynamic *dynamic) UpdateUserConfig(updated schemaconfig.VectorIndexConfig,
 		defer dynamic.RUnlock()
 		dynamic.index.UpdateUserConfig(parsed.HnswUC, callback)
 	} else {
-		dynamic.hnswUC = parsed.HnswUC
+		dynamic.uc = parsed
 		dynamic.RLock()
 		defer dynamic.RUnlock()
 		dynamic.index.UpdateUserConfig(parsed.FlatUC, callback)
@@ -305,20 +367,26 @@ func (dynamic *dynamic) UpdateUserConfig(updated schemaconfig.VectorIndexConfig,
 	return nil
 }
 
-func (dynamic *dynamic) GetKeys(id uint64) (uint64, uint64, error) {
-	dynamic.RLock()
-	defer dynamic.RUnlock()
-	return dynamic.index.GetKeys(id)
-}
+func (dynamic *dynamic) Drop(ctx context.Context, keepFiles bool) error {
+	if dynamic.ctx.Err() != nil {
+		// already dropped
+		return nil
+	}
 
-func (dynamic *dynamic) Drop(ctx context.Context) error {
-	dynamic.RLock()
-	defer dynamic.RUnlock()
+	// cancel the context before locking to stop any ongoing operations
+	// and prevent new ones from starting
+	dynamic.cancel()
+
+	dynamic.Lock()
+	defer dynamic.Unlock()
 	if err := dynamic.db.Close(); err != nil {
 		return err
 	}
-	os.Remove(filepath.Join(dynamic.rootPath, "index.db"))
-	return dynamic.index.Drop(ctx)
+	if !keepFiles {
+		os.Remove(filepath.Join(dynamic.rootPath, "index.db"))
+	}
+
+	return dynamic.index.Drop(ctx, keepFiles)
 }
 
 func (dynamic *dynamic) Flush() error {
@@ -328,11 +396,18 @@ func (dynamic *dynamic) Flush() error {
 }
 
 func (dynamic *dynamic) Shutdown(ctx context.Context) error {
-	dynamic.RLock()
-	defer dynamic.RUnlock()
-	if err := dynamic.db.Close(); err != nil {
-		return err
+	if dynamic.ctx.Err() != nil {
+		// already closed
+		return nil
 	}
+
+	// cancel the context before locking to stop any ongoing operations
+	// and prevent new ones from starting
+	dynamic.cancel()
+
+	dynamic.Lock()
+	defer dynamic.Unlock()
+
 	return dynamic.index.Shutdown(ctx)
 }
 
@@ -354,50 +429,28 @@ func (dynamic *dynamic) ValidateBeforeInsert(vector []float32) error {
 	return dynamic.index.ValidateBeforeInsert(vector)
 }
 
-func (dynamic *dynamic) ValidateMultiBeforeInsert(vector [][]float32) error {
-	dynamic.RLock()
-	defer dynamic.RUnlock()
-	return dynamic.index.ValidateMultiBeforeInsert(vector)
-}
-
-func (dynamic *dynamic) PostStartup() {
+func (dynamic *dynamic) PostStartup(ctx context.Context) {
 	dynamic.Lock()
 	defer dynamic.Unlock()
-	dynamic.index.PostStartup()
+	dynamic.index.PostStartup(ctx)
 }
 
-func (dynamic *dynamic) Dump(labels ...string) {
-	if len(labels) > 0 {
-		fmt.Printf("--------------------------------------------------\n")
-		fmt.Printf("--  %s\n", strings.Join(labels, ", "))
-	}
-	fmt.Printf("--------------------------------------------------\n")
-	fmt.Printf("ID: %s\n", dynamic.id)
-	fmt.Printf("--------------------------------------------------\n")
-}
-
-func (dynamic *dynamic) DistanceBetweenVectors(x, y []float32) (float32, error) {
+func (dynamic *dynamic) ContainsDoc(docID uint64) bool {
 	dynamic.RLock()
 	defer dynamic.RUnlock()
-	return dynamic.index.DistanceBetweenVectors(x, y)
+	return dynamic.index.ContainsDoc(docID)
 }
 
-func (dynamic *dynamic) ContainsNode(id uint64) bool {
+func (dynamic *dynamic) Preload(id uint64, vector []float32) {
 	dynamic.RLock()
 	defer dynamic.RUnlock()
-	return dynamic.index.ContainsNode(id)
+	dynamic.index.Preload(id, vector)
 }
 
 func (dynamic *dynamic) AlreadyIndexed() uint64 {
 	dynamic.RLock()
 	defer dynamic.RUnlock()
-	return dynamic.index.AlreadyIndexed()
-}
-
-func (dynamic *dynamic) DistancerProvider() distancer.Provider {
-	dynamic.RLock()
-	defer dynamic.RUnlock()
-	return dynamic.index.DistancerProvider()
+	return (dynamic.index).(upgradableIndexer).AlreadyIndexed()
 }
 
 func (dynamic *dynamic) QueryVectorDistancer(queryVector []float32) common.QueryVectorDistancer {
@@ -429,11 +482,38 @@ func float32SliceFromByteSlice(vector []byte, slice []float32) []float32 {
 }
 
 func (dynamic *dynamic) Upgrade(callback func()) error {
-	dynamic.Lock()
-	defer dynamic.Unlock()
+	if dynamic.ctx.Err() != nil {
+		// already closed
+		return dynamic.ctx.Err()
+	}
+
 	if dynamic.upgraded.Load() {
 		return dynamic.index.(upgradableIndexer).Upgrade(callback)
 	}
+
+	dynamic.upgradeOnce.Do(func() {
+		enterrors.GoWrapper(func() {
+			defer callback()
+			dynamic.logger.WithField("shard", dynamic.shardName).WithField("class", dynamic.className).Debugf("upgrade to HNSW started")
+
+			err := dynamic.doUpgrade()
+			if err != nil {
+				dynamic.logger.WithError(err).Error("failed to upgrade index")
+				return
+			}
+			dynamic.logger.WithField("shard", dynamic.shardName).WithField("class", dynamic.className).Debugf("upgrade to HNSW completed")
+		}, dynamic.logger)
+	})
+
+	return nil
+}
+
+func (dynamic *dynamic) doUpgrade() error {
+	// Start with a read lock to prevent reading from the index
+	// while it's being dropped or closed.
+	// This allows search operations to continue while the index is being
+	// upgraded.
+	dynamic.RLock()
 
 	index, err := hnsw.New(
 		hnsw.Config{
@@ -447,75 +527,144 @@ func (dynamic *dynamic) Upgrade(callback func()) error {
 			TempVectorForIDThunk:  dynamic.tempVectorForIDThunk,
 			DistanceProvider:      dynamic.distanceProvider,
 			MakeCommitLoggerThunk: dynamic.makeCommitLoggerThunk,
+			DisableSnapshots:      dynamic.hnswDisableSnapshots,
+			SnapshotOnStartup:     dynamic.hnswSnapshotOnStartup,
+			WaitForCachePrefill:   dynamic.hnswWaitForCachePrefill,
+			AllocChecker:          dynamic.AllocChecker,
+			MakeBucketOptions:     dynamic.MakeBucketOptions,
+			AsyncIndexingEnabled:  dynamic.AsyncIndexingEnabled,
 		},
-		dynamic.hnswUC,
+		dynamic.uc.HnswUC,
 		dynamic.tombstoneCallbacks,
 		dynamic.store,
 	)
 	if err != nil {
-		callback()
+		dynamic.RUnlock()
 		return err
 	}
 
-	bucket := dynamic.store.Bucket(helpers.VectorsBucketLSM)
-
-	g := werrors.NewErrorGroupWrapper(dynamic.logger)
-	workerCount := runtime.GOMAXPROCS(0)
-	type task struct {
-		id     uint64
-		vector []float32
-	}
-
-	ch := make(chan task, workerCount)
-
-	// For now use an unlimited context here – for backward compatibility. This
-	// is probably not ideal and I assume also an upgrade operation should have
-	// some sort of a timeout.
-	ctx := context.TODO()
-
-	for i := 0; i < workerCount; i++ {
-		g.Go(func() error {
-			for t := range ch {
-				err := index.Add(ctx, t.id, t.vector)
-				if err != nil {
-					return err
-				}
-			}
-
-			return nil
-		})
-	}
-
-	cursor := bucket.Cursor()
-
-	for k, v := cursor.First(); k != nil; k, v = cursor.Next() {
-		id := binary.BigEndian.Uint64(k)
-		vc := make([]float32, len(v)/4)
-		float32SliceFromByteSlice(v, vc)
-
-		ch <- task{id: id, vector: vc}
-	}
-	cursor.Close()
-
-	close(ch)
-
-	err = g.Wait()
+	err = dynamic.copyToVectorIndex(index)
 	if err != nil {
-		callback()
-		return errors.Wrap(err, "upgrade")
+		dynamic.RUnlock()
+		return err
 	}
 
-	err = dynamic.db.Update(func(tx *bolt.Tx) error {
+	// end of read-only zone
+	dynamic.RUnlock()
+
+	// Lock the index for writing but check if it was already
+	// closed in the meantime
+	dynamic.Lock()
+	defer dynamic.Unlock()
+
+	if err := dynamic.ctx.Err(); err != nil {
+		// already closed
+		return errors.Wrap(err, "index was closed while upgrading")
+	}
+
+	err = dynamic.db.Update(func(tx *bbolt.Tx) error {
 		b := tx.Bucket(dynamicBucket)
-		return b.Put([]byte(composerUpgradedKey), []byte{1})
+		return b.Put(dynamic.dbKey(), []byte{1})
 	})
 	if err != nil {
 		return errors.Wrap(err, "update dynamic")
 	}
 
+	dynamic.index.Drop(dynamic.ctx, false)
 	dynamic.index = index
 	dynamic.upgraded.Store(true)
-	callback()
+
+	var errs []error
+	bDir := dynamic.store.Bucket(dynamic.getBucketName()).GetDir()
+	err = dynamic.store.ShutdownBucket(dynamic.ctx, dynamic.getBucketName())
+	if err != nil {
+		errs = append(errs, err)
+	}
+	err = os.RemoveAll(bDir)
+	if err != nil {
+		errs = append(errs, err)
+	}
+	// Due to the potential for a different quantizer using a different endianness
+	// we remove the bucket here if needed
+	removeCompressedBucket := false
+	if dynamic.uc.FlatUC.BQ.Enabled || dynamic.uc.FlatUC.RQ.Enabled {
+		if !dynamic.uc.HnswUC.BQ.Enabled && !dynamic.uc.HnswUC.RQ.Enabled {
+			removeCompressedBucket = true
+		}
+	}
+
+	if removeCompressedBucket {
+		bDir = dynamic.store.Bucket(dynamic.getCompressedBucketName()).GetDir()
+		err = dynamic.store.ShutdownBucket(dynamic.ctx, dynamic.getCompressedBucketName())
+		if err != nil {
+			errs = append(errs, err)
+		}
+		err = os.RemoveAll(bDir)
+		if err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if len(errs) > 0 {
+		dynamic.logger.Warn(simpleErrors.Join(errs...))
+	}
+
+	return nil
+}
+
+// Loop over the store and add each vector to the HNSW.
+// This can take a while, so we use short-lived cursors to not block
+// other operations on the KV store (e.g. flush)
+func (dynamic *dynamic) copyToVectorIndex(index VectorIndex) error {
+	bucket := dynamic.store.Bucket(dynamic.getBucketName())
+
+	var k, v []byte
+
+	var ids []uint64
+	var vectors [][]float32
+
+	for {
+		ids = ids[:0]
+		vectors = vectors[:0]
+
+		cursor := bucket.Cursor()
+
+		if len(k) == 0 {
+			k, v = cursor.First()
+		} else {
+			k, v = cursor.Seek(k)
+		}
+
+		var i int
+		for k != nil && i < batchSize {
+			if err := dynamic.ctx.Err(); err != nil {
+				cursor.Close()
+				// context was cancelled, stop processing
+				return err
+			}
+
+			id := binary.BigEndian.Uint64(k)
+			vc := make([]float32, len(v)/4)
+			float32SliceFromByteSlice(v, vc)
+
+			ids = append(ids, id)
+			vectors = append(vectors, vc)
+
+			k, v = cursor.Next()
+			i++
+		}
+
+		cursor.Close()
+
+		err := index.AddBatch(dynamic.ctx, ids, vectors)
+		if err != nil {
+			dynamic.logger.WithError(err).Error("failed to add vectors")
+		}
+
+		if k == nil {
+			break
+		}
+	}
+
 	return nil
 }
 
@@ -523,8 +672,46 @@ func (dynamic *dynamic) Iterate(fn func(id uint64) bool) {
 	dynamic.index.Iterate(fn)
 }
 
-func (dynamic *dynamic) Stats() (common.IndexStats, error) {
-	return &DynamicStats{}, errors.New("Stats() is not implemented for dynamic index")
+type hnswStats interface {
+	Stats() (*hnsw.HnswStats, error)
+}
+
+func (dynamic *dynamic) Stats() (*hnsw.HnswStats, error) {
+	dynamic.RLock()
+	defer dynamic.RUnlock()
+
+	h, ok := dynamic.index.(hnswStats)
+	if !ok {
+		return nil, errors.New("index is not hnsw")
+	}
+	return h.Stats()
+}
+
+func (dynamic *dynamic) CompressionStats() compressionhelpers.CompressionStats {
+	dynamic.RLock()
+	defer dynamic.RUnlock()
+
+	// Delegate to the underlying index (flat or hnsw)
+	if vectorIndex, ok := dynamic.index.(compressionhelpers.CompressionStats); ok {
+		return vectorIndex
+	}
+
+	// Fallback: return uncompressed stats if the underlying index doesn't support CompressionStats
+	return compressionhelpers.UncompressedStats{}
+}
+
+// UnderlyingIndex returns the underlying index type (flat or hnsw)
+// for dynamic indexes.
+func (dynamic *dynamic) UnderlyingIndex() common.IndexType {
+	dynamic.RLock()
+	defer dynamic.RUnlock()
+	return dynamic.index.Type()
+}
+
+func (dynamic *dynamic) IsUpgraded() bool {
+	dynamic.RLock()
+	defer dynamic.RUnlock()
+	return dynamic.upgraded.Load()
 }
 
 type DynamicStats struct{}
@@ -532,3 +719,10 @@ type DynamicStats struct{}
 func (s *DynamicStats) IndexType() common.IndexType {
 	return common.IndexTypeDynamic
 }
+
+func hnswCommitLogDirectory(rootPath, name string) string {
+	return fmt.Sprintf("%s/%s.hnsw.commitlog.d", rootPath, name)
+}
+
+// to make sure the dynamic index satisfies the Index interface
+var _ = Index(&dynamic{})

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,8 +14,8 @@ package common_filters
 import (
 	"testing"
 
-	"github.com/tailor-inc/graphql/gqlerrors"
-	"github.com/tailor-inc/graphql/language/location"
+	"github.com/tailor-platform/graphql/gqlerrors"
+	"github.com/tailor-platform/graphql/language/location"
 	test_helper "github.com/weaviate/weaviate/adapters/handlers/graphql/test/helper"
 	"github.com/weaviate/weaviate/entities/filters"
 	"github.com/weaviate/weaviate/entities/models"
@@ -334,7 +334,7 @@ func TestExtractNearVector(t *testing.T) {
 
 		query := `{ SomeAction(nearVector: {vector: [1, 2, 3], certainty: 0.7})}`
 		expectedparams := searchparams.NearVector{
-			Vectors:   [][]float32{{1, 2, 3}},
+			Vectors:   []models.Vector{[]float32{1, 2, 3}},
 			Certainty: 0.7,
 		}
 
@@ -351,7 +351,7 @@ func TestExtractNearVector(t *testing.T) {
 
 		query := `{ SomeAction(nearVector: {vector: [1, 2, 3], distance: 0.4})}`
 		expectedparams := searchparams.NearVector{
-			Vectors:      [][]float32{{1, 2, 3}},
+			Vectors:      []models.Vector{[]float32{1, 2, 3}},
 			Distance:     0.4,
 			WithDistance: true,
 		}

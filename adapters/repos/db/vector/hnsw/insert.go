@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -13,14 +13,27 @@ package hnsw
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"math"
 	"sync/atomic"
 	"time"
 
 	"github.com/pkg/errors"
+
 	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
+	"github.com/weaviate/weaviate/adapters/repos/db/vector/common"
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/compressionhelpers"
+	"github.com/weaviate/weaviate/adapters/repos/db/vector/hnsw/packedconn"
+	"github.com/weaviate/weaviate/adapters/repos/db/vector/multivector"
+)
+
+const (
+	// bytesPerFloat32 represents the number of bytes used by a float32 value.
+	bytesPerFloat32 = 4
+
+	// overheadPerVector represents the estimated overhead in bytes per vector (e.g., slice header, etc.).
+	overheadPerVector = 30
 )
 
 func (h *hnsw) ValidateBeforeInsert(vector []float32) error {
@@ -28,13 +41,20 @@ func (h *hnsw) ValidateBeforeInsert(vector []float32) error {
 
 	// no vectors exist
 	if dims == 0 {
+		if err := h.validatePQSegments(len(vector)); err != nil {
+			return err
+		}
 		return nil
 	}
 
 	// check if vector length is the same as existing nodes
 	if dims != len(vector) {
-		return fmt.Errorf("new node has a vector with length %v. "+
+		return errors.Wrapf(common.ErrWrongDimensions, "new node has a vector with length %v. "+
 			"Existing nodes have vectors with length %v", len(vector), dims)
+	}
+
+	if err := h.validatePQSegments(dims); err != nil {
+		return err
 	}
 
 	return nil
@@ -45,15 +65,42 @@ func (h *hnsw) ValidateMultiBeforeInsert(vector [][]float32) error {
 
 	// no vectors exist
 	if dims == 0 {
+		vecDimensions := make(map[int]struct{})
+		for i := range vector {
+			vecDimensions[len(vector[i])] = struct{}{}
+		}
+		if len(vecDimensions) > 1 {
+			return fmt.Errorf("multi vector array consists of vectors with varying dimensions")
+		}
+		if err := h.validatePQSegments(len(vector[0])); err != nil {
+			return err
+		}
 		return nil
 	}
 
-	// check if vector length is the same as existing nodes
-	if dims != len(vector) {
-		return fmt.Errorf("new node has a multi vector with length %v. "+
-			"Existing nodes have vectors with length %v", len(vector), dims)
+	if h.muvera.Load() {
+		dims = h.muveraEncoder.Dimensions()
 	}
 
+	// check if vector length is the same as existing nodes
+	for i := range vector {
+		if dims != len(vector[i]) {
+			return fmt.Errorf("new node has a multi vector with length %v at position %v. "+
+				"Existing nodes have vectors with length %v", len(vector[i]), i, dims)
+		}
+	}
+
+	if err := h.validatePQSegments(dims); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func (h *hnsw) validatePQSegments(dims int) error {
+	if h.pqConfig.Enabled && h.pqConfig.Segments != 0 && dims%h.pqConfig.Segments != 0 {
+		return fmt.Errorf("pq segments must be a divisor of the vector dimensions")
+	}
 	return nil
 }
 
@@ -61,7 +108,13 @@ func (h *hnsw) AddBatch(ctx context.Context, ids []uint64, vectors [][]float32) 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if h.multivector.Load() {
+
+	if err := h.allocChecker.CheckAlloc(estimateBatchMemory(vectors)); err != nil {
+		h.metrics.MemoryAllocationRejected()
+		return fmt.Errorf("add batch of %d vectors: %w", len(vectors), err)
+	}
+
+	if h.multivector.Load() && !h.muvera.Load() {
 		return errors.Errorf("AddBatch called on multivector index")
 	}
 	if len(ids) != len(vectors) {
@@ -70,16 +123,53 @@ func (h *hnsw) AddBatch(ctx context.Context, ids []uint64, vectors [][]float32) 
 	if len(ids) == 0 {
 		return errors.Errorf("insertBatch called with empty lists")
 	}
+
+	var err error
 	h.trackDimensionsOnce.Do(func() {
-		atomic.StoreInt32(&h.dims, int32(len(vectors[0])))
+		dims := len(vectors[0])
+		for _, vec := range vectors {
+			if len(vec) != dims {
+				err = errors.Errorf("addBatch called with vectors of different lengths")
+				return
+			}
+		}
+		if err == nil {
+			atomic.StoreInt32(&h.dims, int32(len(vectors[0])))
+		}
 	})
-	levels := make([]int, len(ids))
+
+	if err != nil {
+		return err
+	}
+
+	if h.rqConfig.Enabled && h.rqActive {
+		h.trackRQOnce.Do(func() {
+			h.compressor, err = compressionhelpers.NewRQCompressor(
+				h.distancerProvider, 1e12, h.logger, h.store,
+				h.allocChecker, h.makeBucketOptions, int(h.rqConfig.Bits), int(h.dims), h.getTargetVector())
+
+			if err == nil {
+				h.Lock()
+				defer h.Unlock()
+				h.compressed.Store(true)
+				if h.cache != nil {
+					h.cache.Drop()
+				}
+				h.cache = nil
+				h.compressor.PersistCompression(h.commitLog)
+			}
+		})
+		if err != nil {
+			return err
+		}
+	}
+	levels := make([]uint8, len(ids))
 	maxId := uint64(0)
 	for i, id := range ids {
 		if maxId < id {
 			maxId = id
 		}
-		levels[i] = int(math.Floor(-math.Log(h.randFunc()) * h.levelNormalizer))
+		levels[i] = h.generateLevel()
 	}
 	h.RLock()
 	if maxId >= uint64(len(h.nodes)) {
@@ -105,7 +195,7 @@ func (h *hnsw) AddBatch(ctx context.Context, ids []uint64, vectors [][]float32) 
 		vector := vectors[i]
 		node := &vertex{
 			id:    ids[i],
-			level: levels[i],
+			level: int(levels[i]),
 		}
 		globalBefore := time.Now()
 		if len(vector) == 0 {
@@ -130,24 +220,97 @@ func (h *hnsw) AddMultiBatch(ctx context.Context, docIDs []uint64, vectors [][][
 		return err
 	}
 	if !h.multivector.Load() {
-		return errors.Errorf("AddMultiBatch called on non-multivector index")
+		return errors.Errorf("addMultiBatch called on non-multivector index")
 	}
 	if len(docIDs) != len(vectors) {
 		return errors.Errorf("ids and vectors sizes does not match")
 	}
 	if len(docIDs) == 0 {
-		return errors.Errorf("insertBatch called with empty lists")
+		return errors.Errorf("addMultiBatch called with empty lists")
 	}
 
+	if h.muvera.Load() {
+		h.trackMuveraOnce.Do(func() {
+			h.muveraEncoder.InitEncoder(len(vectors[0][0]))
+			h.Lock()
+			if err := h.muveraEncoder.PersistMuvera(h.commitLog); err != nil {
+				h.Unlock()
+				h.logger.WithField("action", "persist muvera").Error(err)
+				return
+			}
+			h.Unlock()
+		})
+		// Process all vectors
+		processedVectors := make([][]float32, len(vectors))
+		for i, v := range vectors {
+			processedVectors[i] = h.muveraEncoder.EncodeDoc(v)
+			docIDBytes := make([]byte, 8)
+			binary.BigEndian.PutUint64(docIDBytes, docIDs[i])
+			muveraBytes := multivector.MuveraBytesFromFloat32(processedVectors[i])
+			if err := h.store.Bucket(h.id+"_muvera_vectors").Put(docIDBytes, muveraBytes); err != nil {
+				return errors.Wrap(err, fmt.Sprintf("failed to put %s_muvera_vectors into the bucket", h.id))
+			}
+		}
+		// Replace original vectors with processed ones
+		return h.AddBatch(ctx, docIDs, processedVectors)
+	}
+
+	var err error
 	h.trackDimensionsOnce.Do(func() {
-		atomic.StoreInt32(&h.dims, int32(len(vectors[0][0])))
+		dim := len(vectors[0][0])
+		for _, doc := range vectors {
+			for _, vec := range doc {
+				if len(vec) != dim {
+					err = errors.Errorf("addMultiBatch called with vectors of different lengths")
+					return
+				}
+			}
+		}
+		if err == nil {
+			atomic.StoreInt32(&h.dims, int32(len(vectors[0][0])))
+		}
 	})
+
+	if err != nil {
+		return err
+	}
+	if h.rqConfig.Enabled && h.rqActive {
+		h.trackRQOnce.Do(func() {
+			h.compressor, err = compressionhelpers.NewRQMultiCompressor(
+				h.distancerProvider, 1e12, h.logger, h.store,
+				h.allocChecker, h.makeBucketOptions, int(h.rqConfig.Bits), int(h.dims), h.getTargetVector())
+
+			if err == nil {
+				h.Lock()
+				data := h.cache.All()
+				h.compressor.GrowCache(h.vecIDcounter)
+				compressionhelpers.Concurrently(h.logger, uint64(len(data)),
+					func(index uint64) {
+						if len(data[index]) == 0 {
+							return
+						}
+						docID, relativeID := h.cache.GetKeys(index)
+						h.compressor.PreloadPassage(index, docID, relativeID, data[index])
+					})
+				h.compressed.Store(true)
+				h.cache.Drop()
+				h.compressor.PersistCompression(h.commitLog)
+				h.Unlock()
+			}
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if err != nil {
+		return err
+	}
 
 	for i, docID := range docIDs {
 		numVectors := len(vectors[i])
-		levels := make([]int, numVectors)
+		levels := make([]uint8, numVectors)
 		for j := range numVectors {
-			levels[j] = int(math.Floor(-math.Log(h.randFunc()) * h.levelNormalizer))
+			levels[j] = h.generateLevel()
 		}
 
 		h.Lock()
@@ -166,23 +329,6 @@ func (h *hnsw) AddMultiBatch(ctx context.Context, docIDs []uint64, vectors [][][
 				if err != nil {
 					h.Unlock()
 					return errors.Wrapf(err, "grow HNSW index to accommodate node %d", maxId)
-				}
-			}
-			h.Unlock()
-		} else {
-			h.RUnlock()
-		}
-
-		h.RLock()
-		if docID >= h.maxDocID {
-			h.RUnlock()
-			h.Lock()
-			if docID >= h.maxDocID {
-				h.maxDocID = docID
-				if h.compressed.Load() {
-					h.compressor.GrowMultiCache(docID)
-				} else {
-					h.cache.GrowMultiCache(docID)
 				}
 			}
 			h.Unlock()
@@ -220,14 +366,23 @@ func (h *hnsw) AddMultiBatch(ctx context.Context, docIDs []uint64, vectors [][][
 
 			node := &vertex{
 				id:    uint64(nodeId),
-				level: levels[j],
+				level: int(levels[j]),
 			}
 
 			h.Lock()
 			h.docIDVectors[docID] = append(h.docIDVectors[docIDs[i]], nodeId)
 			h.Unlock()
 
-			err := h.addOne(ctx, vector, node)
+			nodeIDBytes := make([]byte, 8)
+			binary.BigEndian.PutUint64(nodeIDBytes, nodeId)
+			docIDBytes := make([]byte, 8)
+			binary.BigEndian.PutUint64(docIDBytes, docID)
+			err := h.store.Bucket(h.id+"_mv_mappings").Put(nodeIDBytes, docIDBytes)
+			if err != nil {
+				return errors.Wrap(err, fmt.Sprintf("failed to put %s_mv_mappings into the bucket", h.id))
+			}
+
+			err = h.addOne(ctx, vector, node)
 			if err != nil {
 				return err
 			}
@@ -279,18 +434,13 @@ func (h *hnsw) addOne(ctx context.Context, vector []float32, node *vertex) error
 	h.RUnlock()
 
 	targetLevel := node.level
-	node.connections = make([][]uint64, targetLevel+1)
-
-	for i := targetLevel; i >= 0; i-- {
-		capacity := h.maximumConnections
-		if i == 0 {
-			capacity = h.maximumConnectionsLayerZero
-		}
-
-		node.connections[i] = make([]uint64, 0, capacity)
+	var err error
+	node.connections, err = packedconn.NewWithMaxLayer(uint8(targetLevel))
+	if err != nil {
+		return err
 	}
 
-	if err := h.commitLog.AddNode(node); err != nil {
+	if err = h.commitLog.AddNode(node); err != nil {
 		return err
 	}
 
@@ -300,18 +450,18 @@ func (h *hnsw) addOne(ctx context.Context, vector []float32, node *vertex) error
 	h.nodes[nodeId] = node
 	h.shardedNodeLocks.Unlock(nodeId)
 
-	if h.compressed.Load() && !h.multivector.Load() {
-		h.compressor.Preload(node.id, vector)
-	} else {
-		if !h.multivector.Load() {
-			h.cache.Preload(node.id, vector)
+	singleVector := !h.multivector.Load() || h.muvera.Load()
+	if singleVector {
+		if h.compressed.Load() {
+			h.compressor.Preload(nodeId, vector)
+		} else {
+			h.cache.Preload(nodeId, vector)
 		}
 	}
 
 	h.insertMetrics.prepareAndInsertNode(before)
 	before = time.Now()
 
-	var err error
 	var distancer compressionhelpers.CompressorDistancer
 	var returnFn compressionhelpers.ReturnDistancerFn
 	if h.compressed.Load() {
@@ -378,15 +528,19 @@ func (h *hnsw) insertInitialElement(node *vertex, nodeVec []float32) error {
 
 	h.entryPointID = node.id
 	h.currentMaximumLayer = 0
-	node.connections = [][]uint64{
+	conns, err := packedconn.NewWithElements([][]uint64{
 		make([]uint64, 0, h.maximumConnectionsLayerZero),
+	})
+	if err != nil {
+		return err
 	}
+	node.connections = conns
 	node.level = 0
 	if err := h.commitLog.AddNode(node); err != nil {
 		return err
 	}
 
-	err := h.growIndexToAccomodateNode(node.id, h.logger)
+	err = h.growIndexToAccomodateNode(node.id, h.logger)
 	if err != nil {
 		return errors.Wrapf(err, "grow HNSW index to accommodate node %d", node.id)
 	}
@@ -395,14 +549,33 @@ func (h *hnsw) insertInitialElement(node *vertex, nodeVec []float32) error {
 	h.nodes[node.id] = node
 	h.shardedNodeLocks.Unlock(node.id)
 
-	if h.compressed.Load() && !h.multivector.Load() {
-		h.compressor.Preload(node.id, nodeVec)
-	} else {
-		if !h.multivector.Load() {
-			h.cache.Preload(node.id, nodeVec)
-		}
-	}
+	h.Preload(node.id, nodeVec)
 
 	// go h.insertHook(node.id, 0, node.connections)
 	return nil
+}
+
+func (h *hnsw) generateLevel() uint8 {
+	return uint8(math.Floor(-math.Log(max(h.randFunc(), 1e-19)) * h.levelNormalizer))
+}
+
+func (h *hnsw) Preload(id uint64, vector []float32) {
+	singleVector := !h.multivector.Load() || h.muvera.Load()
+	if singleVector {
+		if h.compressed.Load() {
+			h.compressor.Preload(id, vector)
+		} else {
+			h.cache.Preload(id, vector)
+		}
+	}
+}
+
+func estimateBatchMemory(vecs [][]float32) int64 {
+	var sum int64
+	for _, item := range vecs {
+		// use same logic as in memwatch.EstimateObjectMemory
+		sum += int64(len(item))*bytesPerFloat32 + overheadPerVector
+	}
+
+	return sum
 }

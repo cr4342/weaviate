@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,10 +14,11 @@ package modulecapabilities
 import (
 	"context"
 
+	"github.com/weaviate/weaviate/entities/dto"
 	"github.com/weaviate/weaviate/entities/models"
 
-	"github.com/tailor-inc/graphql"
-	"github.com/tailor-inc/graphql/language/ast"
+	"github.com/tailor-platform/graphql"
+	"github.com/tailor-platform/graphql/language/ast"
 	"github.com/weaviate/weaviate/entities/moduletools"
 	"github.com/weaviate/weaviate/entities/search"
 )
@@ -26,19 +27,19 @@ import (
 type GraphQLFieldFn = func(classname string) *graphql.Field
 
 // ExtractAdditionalFn extracts parameters from graphql queries
-type ExtractAdditionalFn = func(param []*ast.Argument, class *models.Class) interface{}
+type ExtractAdditionalFn = func(param []*ast.Argument, class *models.Class) any
 
 // AdditionalPropertyWithSearchVector defines additional property params
 // with the ability to pass search vector
-type AdditionalPropertyWithSearchVector interface {
-	SetSearchVector(vector []float32)
+type AdditionalPropertyWithSearchVector[T dto.Embedding] interface {
+	SetSearchVector(vector T)
 }
 
 // AdditionalPropertyFn defines interface for additional property
 // functions performing given logic
 type AdditionalPropertyFn = func(ctx context.Context,
-	in []search.Result, params interface{}, limit *int,
-	argumentModuleParams map[string]interface{}, cfg moduletools.ClassConfig) ([]search.Result, error)
+	in []search.Result, params any, limit *int,
+	argumentModuleParams map[string]any, cfg moduletools.ClassConfig) ([]search.Result, error)
 
 // AdditionalSearch defines on which type of query a given
 // additional logic can be performed
@@ -53,7 +54,7 @@ type AdditionalSearch struct {
 // to be set in order to add the additional property to Weaviate
 type AdditionalProperty struct {
 	RestNames              []string
-	DefaultValue           interface{}
+	DefaultValue           any
 	GraphQLNames           []string
 	GraphQLFieldFunction   GraphQLFieldFn
 	GraphQLExtractFunction ExtractAdditionalFn

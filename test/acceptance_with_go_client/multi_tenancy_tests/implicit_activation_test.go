@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -20,9 +20,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	wvt "github.com/weaviate/weaviate-go-client/v4/weaviate"
-	"github.com/weaviate/weaviate-go-client/v4/weaviate/fault"
-	"github.com/weaviate/weaviate-go-client/v4/weaviate/graphql"
+	wvt "github.com/weaviate/weaviate-go-client/v5/weaviate"
+	"github.com/weaviate/weaviate-go-client/v5/weaviate/fault"
+	"github.com/weaviate/weaviate-go-client/v5/weaviate/graphql"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/test/docker"
 )
@@ -86,17 +86,15 @@ func autoTenantActivationJourney(t *testing.T,
 		err = client.Schema().ClassUpdater().WithClass(c).Do(ctx)
 		require.Nil(t, err)
 
-		// These kind of schema changes are not expected to be strongly
-		// consistent, so we wait a bit. This is fine as this setting should very
-		// rarely change.
-		time.Sleep(1 * time.Second)
 	})
 
 	t.Run("assert all tenants are queryable despite originally being COLD", func(t *testing.T) {
-		for _, tenantName := range tenantNames {
-			assertActiveTenantObjects(t, client, className, tenantName,
-				[]string{fixtures.PIZZA_FRUTTI_DI_MARE_ID})
-		}
+		assert.EventuallyWithT(t, func(t *assert.CollectT) {
+			for _, tenantName := range tenantNames {
+				assertActiveTenantObjectsNoRequire(t, client, className, tenantName,
+					[]string{fixtures.PIZZA_FRUTTI_DI_MARE_ID})
+			}
+		}, 5*time.Second, 300*time.Millisecond)
 	})
 
 	t.Run("assert all tenants are reporting as HOT now", func(t *testing.T) {
@@ -151,7 +149,7 @@ func TestImplicitActivation(t *testing.T) {
 			require.Nil(t, err)
 		}
 
-		return
+		return client, cleanupFn
 	}
 
 	t.Run("without replication", func(t *testing.T) {

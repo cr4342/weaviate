@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -20,6 +20,7 @@ import (
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+
 	command "github.com/weaviate/weaviate/cluster/proto/api"
 	clusterSchema "github.com/weaviate/weaviate/cluster/schema"
 	"github.com/weaviate/weaviate/entities/models"
@@ -29,10 +30,9 @@ import (
 	"github.com/weaviate/weaviate/usecases/auth/authorization"
 	"github.com/weaviate/weaviate/usecases/auth/authorization/mocks"
 	"github.com/weaviate/weaviate/usecases/config"
+	"github.com/weaviate/weaviate/usecases/config/runtime"
 	"github.com/weaviate/weaviate/usecases/fakes"
-	"github.com/weaviate/weaviate/usecases/scaler"
 	"github.com/weaviate/weaviate/usecases/sharding"
-	shardingConfig "github.com/weaviate/weaviate/usecases/sharding/config"
 )
 
 func newTestHandler(t *testing.T, db clusterSchema.Indexer) (*Handler, *fakeSchemaManager) {
@@ -45,11 +45,15 @@ func newTestHandler(t *testing.T, db clusterSchema.Indexer) (*Handler, *fakeSche
 		DefaultVectorizerModule:     config.VectorizerModuleNone,
 		DefaultVectorDistanceMetric: "cosine",
 	}
+	fakeClusterState := fakes.NewFakeClusterState()
+	fakeValidator := &fakeValidator{}
+	schemaParser := NewParser(fakeClusterState, dummyParseVectorConfig, fakeValidator, fakeModulesProvider{}, nil)
 	handler, err := NewHandler(
-		schemaManager, schemaManager, &fakeValidator{}, logger, mocks.NewMockAuthorizer(),
-		cfg, dummyParseVectorConfig, vectorizerValidator, dummyValidateInvertedConfig,
-		&fakeModuleConfig{}, fakes.NewFakeClusterState(), &fakeScaleOutManager{}, nil)
-	require.Nil(t, err)
+		schemaManager, schemaManager, fakeValidator, logger, mocks.NewMockAuthorizer(),
+		&cfg.SchemaHandlerConfig, cfg, dummyParseVectorConfig, vectorizerValidator, dummyValidateInvertedConfig,
+		&fakeModuleConfig{}, fakeClusterState, nil, *schemaParser, nil)
+	require.NoError(t, err)
+	handler.schemaConfig.MaximumAllowedCollectionsCount = runtime.NewDynamicValue(-1)
 	return &handler, schemaManager
 }
 
@@ -62,10 +66,13 @@ func newTestHandlerWithCustomAuthorizer(t *testing.T, db clusterSchema.Indexer, 
 			"model1", "model2",
 		},
 	}
+	fakeClusterState := fakes.NewFakeClusterState()
+	fakeValidator := &fakeValidator{}
+	schemaParser := NewParser(fakeClusterState, dummyParseVectorConfig, fakeValidator, nil, nil)
 	handler, err := NewHandler(
-		metaHandler, metaHandler, &fakeValidator{}, logger, authorizer,
-		cfg, dummyParseVectorConfig, vectorizerValidator, dummyValidateInvertedConfig,
-		&fakeModuleConfig{}, fakes.NewFakeClusterState(), &fakeScaleOutManager{}, nil)
+		metaHandler, metaHandler, fakeValidator, logger, authorizer,
+		&cfg.SchemaHandlerConfig, cfg, dummyParseVectorConfig, vectorizerValidator, dummyValidateInvertedConfig,
+		&fakeModuleConfig{}, fakeClusterState, nil, *schemaParser, nil)
 	require.Nil(t, err)
 	return &handler, metaHandler
 }
@@ -88,6 +95,20 @@ func (f *fakeDB) AddClass(cmd command.AddClassRequest) error {
 
 func (f *fakeDB) RestoreClassDir(class string) error {
 	return nil
+}
+
+func (f *fakeDB) AddReplicaToShard(class string, shard string, targetNode string) error {
+	return nil
+}
+
+func (f *fakeDB) DeleteReplicaFromShard(class string, shard string, targetNode string) error {
+	return nil
+}
+
+func (f *fakeDB) LoadShard(class string, shard string) {
+}
+
+func (f *fakeDB) ShutdownShard(class string, shard string) {
 }
 
 func (f *fakeDB) UpdateClass(cmd command.UpdateClassRequest) error {
@@ -122,7 +143,7 @@ func (f *fakeDB) UpdateTenantsProcess(class string, req *command.TenantProcessRe
 	return nil
 }
 
-func (f *fakeDB) DeleteTenants(class string, cmd *command.DeleteTenantsRequest) error {
+func (f *fakeDB) DeleteTenants(class string, tenants []*models.Tenant) error {
 	return nil
 }
 
@@ -137,17 +158,6 @@ func (f *fakeDB) GetShardsStatus(class, tenant string) (models.ShardStatusList, 
 
 func (f *fakeDB) TriggerSchemaUpdateCallbacks() {
 	f.Called()
-}
-
-type fakeScaleOutManager struct{}
-
-func (f *fakeScaleOutManager) Scale(ctx context.Context,
-	className string, updated shardingConfig.Config, _, _ int64,
-) (*sharding.State, error) {
-	return nil, nil
-}
-
-func (f *fakeScaleOutManager) SetSchemaReader(sr scaler.SchemaReader) {
 }
 
 type fakeValidator struct{}
@@ -274,8 +284,8 @@ func (f *fakeMigrator) GetShardsQueueSize(ctx context.Context, className, tenant
 	return nil, nil
 }
 
-func (f *fakeMigrator) AddClass(ctx context.Context, cls *models.Class, ss *sharding.State) error {
-	args := f.Called(ctx, cls, ss)
+func (f *fakeMigrator) AddClass(ctx context.Context, cls *models.Class) error {
+	args := f.Called(ctx, cls)
 	return args.Error(0)
 }
 
@@ -289,6 +299,21 @@ func (f *fakeMigrator) AddProperty(ctx context.Context, className string, prop .
 	return args.Error(0)
 }
 
+func (f *fakeMigrator) LoadShard(ctx context.Context, class string, shard string) error {
+	args := f.Called(ctx, class, shard)
+	return args.Error(0)
+}
+
+func (f *fakeMigrator) DropShard(ctx context.Context, class string, shard string) error {
+	args := f.Called(ctx, class, shard)
+	return args.Error(0)
+}
+
+func (f *fakeMigrator) ShutdownShard(ctx context.Context, class string, shard string) error {
+	args := f.Called(ctx, class, shard)
+	return args.Error(0)
+}
+
 func (f *fakeMigrator) UpdateProperty(ctx context.Context, className string, propName string, newName *string) error {
 	return nil
 }
@@ -298,12 +323,12 @@ func (f *fakeMigrator) NewTenants(ctx context.Context, class *models.Class, crea
 	return args.Error(0)
 }
 
-func (f *fakeMigrator) UpdateTenants(ctx context.Context, class *models.Class, updates []*UpdateTenantPayload) error {
+func (f *fakeMigrator) UpdateTenants(ctx context.Context, class *models.Class, updates []*UpdateTenantPayload, implicitUpdate bool) error {
 	args := f.Called(ctx, class, updates)
 	return args.Error(0)
 }
 
-func (f *fakeMigrator) DeleteTenants(ctx context.Context, class string, tenants []string) error {
+func (f *fakeMigrator) DeleteTenants(ctx context.Context, class string, tenants []*models.Tenant) error {
 	args := f.Called(ctx, class, tenants)
 	return args.Error(0)
 }

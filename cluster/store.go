@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -18,22 +18,33 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"sync"
 	"sync/atomic"
 	"time"
 
-	enterrors "github.com/weaviate/weaviate/entities/errors"
-	"github.com/weaviate/weaviate/usecases/auth/authorization"
-	"github.com/weaviate/weaviate/usecases/cluster"
-
 	"github.com/hashicorp/raft"
 	raftbolt "github.com/hashicorp/raft-boltdb/v2"
+	"github.com/jonboulle/clockwork"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 	"github.com/sirupsen/logrus"
+
+	"github.com/weaviate/weaviate/cluster/distributedtask"
+	"github.com/weaviate/weaviate/cluster/dynusers"
+	"github.com/weaviate/weaviate/cluster/fsm"
 	"github.com/weaviate/weaviate/cluster/log"
-	"github.com/weaviate/weaviate/cluster/rbac"
+	rbacRaft "github.com/weaviate/weaviate/cluster/rbac"
+	"github.com/weaviate/weaviate/cluster/replication"
+	replicationTypes "github.com/weaviate/weaviate/cluster/replication/types"
 	"github.com/weaviate/weaviate/cluster/resolver"
 	"github.com/weaviate/weaviate/cluster/schema"
 	"github.com/weaviate/weaviate/cluster/types"
+	enterrors "github.com/weaviate/weaviate/entities/errors"
+	"github.com/weaviate/weaviate/usecases/auth/authentication/apikey"
+	"github.com/weaviate/weaviate/usecases/auth/authorization"
+	"github.com/weaviate/weaviate/usecases/auth/authorization/rbac"
+	"github.com/weaviate/weaviate/usecases/cluster"
+	"github.com/weaviate/weaviate/usecases/config"
+	"github.com/weaviate/weaviate/usecases/config/runtime"
 )
 
 const (
@@ -61,6 +72,8 @@ type Config struct {
 	NodeID string
 	// Host is this node host name
 	Host string
+	// BindAddr is the address to bind to
+	BindAddr string
 	// RaftPort is used by internal RAFT communication
 	RaftPort int
 	// RPCPort is used by weaviate internal gRPC communication
@@ -80,6 +93,12 @@ type Config struct {
 	// ElectionTimeout specifies the time in candidate state without contact
 	// from a leader before we attempt an election.
 	ElectionTimeout time.Duration
+	// LeaderLeaseTimeout specifies the time in leader state without contact
+	// from a follower before we attempt an election.
+	LeaderLeaseTimeout time.Duration
+	// TimeoutsMultiplier is the multiplier for the timeout values for
+	// raft election, heartbeat, and leader lease
+	TimeoutsMultiplier int
 
 	// Raft snapshot related settings
 
@@ -96,6 +115,12 @@ type Config struct {
 	// ReloadConfig.
 	SnapshotInterval time.Duration
 
+	// TrailingLogs controls how many logs we leave after a snapshot. This is used
+	// so that we can quickly replay logs on a follower instead of being forced to
+	// send an entire snapshot. The value passed here is the initial setting used.
+	// This can be tuned during operation using ReloadConfig.
+	TrailingLogs uint64
+
 	// Cluster bootstrap related settings
 
 	// BootstrapTimeout is the time a node will notify other node that it is ready to bootstrap a cluster if it can't
@@ -107,7 +132,6 @@ type Config struct {
 
 	// ConsistencyWaitTimeout is the duration we will wait for a schema version to land on that node
 	ConsistencyWaitTimeout time.Duration
-	NodeToAddressResolver  resolver.NodeToAddress
 	// NodeSelector is the memberlist interface to RAFT
 	NodeSelector cluster.NodeSelector
 	Logger       *logrus.Logger
@@ -122,8 +146,6 @@ type Config struct {
 	Parser schema.Parser
 	// LoadLegacySchema is responsible for loading old schema from boltDB
 	LoadLegacySchema schema.LoadLegacySchema
-	// SaveLegacySchema is responsible for loading new schema into boltDB
-	SaveLegacySchema schema.SaveLegacySchema
 	// IsLocalHost only required when running Weaviate from the console in localhost
 	IsLocalHost bool
 
@@ -139,10 +161,31 @@ type Config struct {
 	// WARNING: This should be run on *actual* one node cluster only.
 	ForceOneNodeRecovery bool
 
-	EnableFQDNResolver bool
-	FQDNResolverTLD    string
-
+	// 	AuthzController to manage RBAC commands and apply it to casbin
 	AuthzController authorization.Controller
+	AuthNConfig     config.Authentication
+	RBAC            *rbac.Manager
+
+	DynamicUserController *apikey.DBUser
+
+	// ReplicaCopier copies shard replicas between nodes
+	ReplicaCopier replicationTypes.ReplicaCopier
+
+	// ReplicationEngineMaxWorkers is the maximum number of workers for the replication engine
+	ReplicationEngineMaxWorkers int
+
+	// DistributedTasks is the configuration for the distributed task manager.
+	DistributedTasks config.DistributedTasksConfig
+
+	ReplicaMovementEnabled bool
+
+	// ReplicaMovementMinimumAsyncWait is the minimum time bound that replica movement operations will wait before
+	// async replication can complete.
+	ReplicaMovementMinimumAsyncWait *runtime.DynamicValue[time.Duration]
+
+	// DrainSleep is the time the node will wait for the cluster to process any ongoing
+	// operations before shutting down.
+	DrainSleep time.Duration
 }
 
 // Store is the implementation of RAFT on this local node. It will handle the local schema and RAFT operations (startup,
@@ -177,8 +220,7 @@ type Store struct {
 	logCache *raft.LogCache
 
 	// cluster bootstrap related attributes
-	bootstrapMutex sync.Mutex
-	candidates     map[string]string
+	candidates map[string]string
 	// bootstrapped is set once the node has either bootstrapped or recovered from RAFT log entries
 	bootstrapped atomic.Bool
 
@@ -187,43 +229,112 @@ type Store struct {
 	schemaManager *schema.SchemaManager
 
 	// authZManager is responsible for applying/querying changes committed by RAFT to the rbac representation
-	authZManager *rbac.Manager
+	authZManager *rbacRaft.Manager
+
+	// authZManager is responsible for applying/querying changes committed by RAFT to the rbac representation
+	dynUserManager *dynusers.Manager
+
+	// replicationManager is responsible for applying/querying the replication FSM used to handle replication operations
+	replicationManager *replication.Manager
+
+	// distributedTaskManager is responsible for applying/querying the distributed task FSM used to handle distributed tasks.
+	distributedTasksManager *distributedtask.Manager
 
 	// lastAppliedIndexToDB represents the index of the last applied command when the store is opened.
 	lastAppliedIndexToDB atomic.Uint64
-	// / lastAppliedIndex index of latest update to the store
+	// lastAppliedIndex index of latest update to the store
 	lastAppliedIndex atomic.Uint64
+
+	// snapshotter is the snapshotter for the store
+	snapshotter fsm.Snapshotter
+
+	// authZController is the authz controller for the store
+	authZController authorization.Controller
+
+	metrics *storeMetrics
 }
 
-func NewFSM(cfg Config) Store {
-	// We have different resolver in raft so that depending on the environment we can resolve a node-id to an IP using
-	// different methods.
-	var raftResolver types.RaftResolver
-	raftResolver = resolver.NewRaft(resolver.RaftConfig{
-		NodeToAddress:     cfg.NodeToAddressResolver,
-		RaftPort:          cfg.RaftPort,
-		IsLocalHost:       cfg.IsLocalHost,
-		NodeNameToPortMap: cfg.NodeNameToPortMap,
-	})
-	if cfg.EnableFQDNResolver {
-		raftResolver = resolver.NewFQDN(resolver.FQDNConfig{
-			TLD:               cfg.FQDNResolverTLD,
-			RaftPort:          cfg.RaftPort,
-			IsLocalHost:       cfg.IsLocalHost,
-			NodeNameToPortMap: cfg.NodeNameToPortMap,
-		})
-	}
+// storeMetrics exposes RAFT store related prometheus metrics
+type storeMetrics struct {
+	applyDuration prometheus.Histogram
+	applyFailures prometheus.Counter
 
-	schemaManager := schema.NewSchemaManager(cfg.NodeID, cfg.DB, cfg.Parser, cfg.Logger)
+	// raftLastAppliedIndex represents current applied index of a raft cluster in local node.
+	// This includes every commands including config changes
+	raftLastAppliedIndex prometheus.Gauge
+
+	// fsmLastAppliedIndex represents current applied index of cluster store FSM in local node.
+	// This includes commands without config changes
+	fsmLastAppliedIndex prometheus.Gauge
+
+	// fsmStartupAppliedIndex represents previous applied index of the cluster store FSM in local node
+	// that any restart would try to catch up
+	fsmStartupAppliedIndex prometheus.Gauge
+}
+
+// newStoreMetrics cretes and registers the store related metrics on
+// given prometheus registry.
+func newStoreMetrics(nodeID string, reg prometheus.Registerer) *storeMetrics {
+	r := promauto.With(reg)
+	return &storeMetrics{
+		applyDuration: r.NewHistogram(prometheus.HistogramOpts{
+			Name:        "weaviate_cluster_store_fsm_apply_duration_seconds",
+			Help:        "Time to apply cluster store FSM state in local node",
+			ConstLabels: prometheus.Labels{"nodeID": nodeID},
+			Buckets:     prometheus.ExponentialBuckets(0.001, 5, 5), // 1ms, 5ms, 25ms, 125ms, 625ms
+		}),
+		applyFailures: r.NewCounter(prometheus.CounterOpts{
+			Name:        "weaviate_cluster_store_fsm_apply_failures_total",
+			Help:        "Total failure count of cluster store FSM state apply in local node",
+			ConstLabels: prometheus.Labels{"nodeID": nodeID},
+		}),
+		raftLastAppliedIndex: r.NewGauge(prometheus.GaugeOpts{
+			Name:        "weaviate_cluster_store_raft_last_applied_index",
+			Help:        "Current applied index of a raft cluster in local node. This includes every commands including config changes",
+			ConstLabels: prometheus.Labels{"nodeID": nodeID},
+		}),
+		fsmLastAppliedIndex: r.NewGauge(prometheus.GaugeOpts{
+			Name:        "weaviate_cluster_store_fsm_last_applied_index",
+			Help:        "Current applied index of cluster store FSM in local node. This includes commands without config changes",
+			ConstLabels: prometheus.Labels{"nodeID": nodeID},
+		}),
+		fsmStartupAppliedIndex: r.NewGauge(prometheus.GaugeOpts{
+			Name:        "weaviate_cluster_store_fsm_startup_applied_index",
+			Help:        "Previous applied index of the cluster store FSM in local node that any restart would try to catch up",
+			ConstLabels: prometheus.Labels{"nodeID": nodeID},
+		}),
+	}
+}
+
+func NewFSM(cfg Config, authZController authorization.Controller, snapshotter fsm.Snapshotter, reg prometheus.Registerer) Store {
+	schemaManager := schema.NewSchemaManager(cfg.NodeID, cfg.DB, cfg.Parser, reg, cfg.Logger)
+	replicationManager := replication.NewManager(schemaManager.NewSchemaReader(), cfg.NodeSelector, reg)
+	schemaManager.SetReplicationFSM(replicationManager.GetReplicationFSM())
 
 	return Store{
-		cfg:           cfg,
-		log:           cfg.Logger,
-		candidates:    make(map[string]string, cfg.BootstrapExpect),
-		applyTimeout:  time.Second * 20,
-		raftResolver:  raftResolver,
-		schemaManager: schemaManager,
-		authZManager:  rbac.NewManager(cfg.AuthzController, cfg.Logger),
+		cfg:          cfg,
+		log:          cfg.Logger,
+		candidates:   make(map[string]string, cfg.BootstrapExpect),
+		applyTimeout: time.Second * 20,
+		raftResolver: resolver.NewRaft(resolver.RaftConfig{
+			ClusterStateReader: cfg.NodeSelector,
+			RaftPort:           cfg.RaftPort,
+			IsLocalHost:        cfg.IsLocalHost,
+			NodeNameToPortMap:  cfg.NodeNameToPortMap,
+			LocalName:          cfg.NodeID,
+			LocalAddress:       fmt.Sprintf("%s:%d", cfg.Host, cfg.RaftPort),
+		}),
+		schemaManager:      schemaManager,
+		snapshotter:        snapshotter,
+		authZController:    authZController,
+		authZManager:       rbacRaft.NewManager(cfg.RBAC, cfg.AuthNConfig, snapshotter, cfg.Logger),
+		dynUserManager:     dynusers.NewManager(cfg.DynamicUserController, cfg.Logger),
+		replicationManager: replicationManager,
+		distributedTasksManager: distributedtask.NewManager(distributedtask.ManagerParameters{
+			Clock:            clockwork.NewRealClock(),
+			CompletedTaskTTL: cfg.DistributedTasks.CompletedTaskTTL,
+		}),
+		metrics: newStoreMetrics(cfg.NodeID, reg),
 	}
 }
 
@@ -259,7 +370,9 @@ func (st *Store) Open(ctx context.Context) (err error) {
 		return fmt.Errorf("initialize raft store: %w", err)
 	}
 
-	st.lastAppliedIndexToDB.Store(st.lastIndex())
+	li := st.lastIndex()
+	st.lastAppliedIndexToDB.Store(li)
+	st.metrics.fsmStartupAppliedIndex.Set(float64(li))
 
 	// we have to open the DB before constructing new raft in case of restore calls
 	st.openDatabase(ctx)
@@ -322,27 +435,30 @@ func (st *Store) init() error {
 	}
 
 	// file snapshot store
-	st.snapshotStore, err = raft.NewFileSnapshotStore(st.cfg.WorkDir, nRetainedSnapShots, os.Stdout)
+	st.snapshotStore, err = raft.NewFileSnapshotStore(st.cfg.WorkDir, nRetainedSnapShots, st.log.Out)
 	if err != nil {
 		return fmt.Errorf("file snapshot store: %w", err)
 	}
 
 	// tcp transport
-	address := fmt.Sprintf("%s:%d", st.cfg.Host, st.cfg.RaftPort)
-	tcpAddr, err := net.ResolveTCPAddr("tcp", address)
+	advertiseAddress := fmt.Sprintf("%s:%d", st.cfg.Host, st.cfg.RaftPort)
+	tcpAddr, err := net.ResolveTCPAddr("tcp", advertiseAddress)
 	if err != nil {
-		return fmt.Errorf("net.resolve tcp address=%v: %w", address, err)
+		return fmt.Errorf("net.resolve tcp address=%v: %w", advertiseAddress, err)
 	}
 
-	st.raftTransport, err = st.raftResolver.NewTCPTransport(address, tcpAddr, tcpMaxPool, tcpTimeout, st.log)
+	bindAddress := fmt.Sprintf("%s:%d", st.cfg.BindAddr, st.cfg.RaftPort)
+	st.raftTransport, err = st.raftResolver.NewTCPTransport(bindAddress, tcpAddr, tcpMaxPool, tcpTimeout, st.log)
 	if err != nil {
-		return fmt.Errorf("raft transport address=%v tcpAddress=%v maxPool=%v timeOut=%v: %w", address, tcpAddr, tcpMaxPool, tcpTimeout, err)
+		return fmt.Errorf("raft transport address=%v tcpAddress=%v maxPool=%v timeOut=%v: %w", bindAddress, tcpAddr, tcpMaxPool, tcpTimeout, err)
 	}
 	st.log.WithFields(logrus.Fields{
-		"address":    address,
-		"tcpMaxPool": tcpMaxPool,
-		"tcpTimeout": tcpTimeout,
-	}).Info("tcp transport")
+		"action":                 "raft_tcp_transport",
+		"raft_bind_address":      bindAddress,
+		"raft_advertise_address": advertiseAddress,
+		"raft_tcp_max_pool":      tcpMaxPool,
+		"raft_tcp_timeout":       tcpTimeout,
+	}).Info("TCP transport")
 
 	return err
 }
@@ -353,8 +469,11 @@ func (st *Store) onLeaderFound(timeout time.Duration) {
 	defer t.Stop()
 	for range t.C {
 
-		if leader := st.Leader(); leader != "" {
-			st.log.WithField("address", leader).Info("current Leader")
+		if leaderAddr := st.Leader(); leaderAddr != "" {
+			st.log.WithFields(logrus.Fields{
+				"action":         "leader_found",
+				"leader_address": leaderAddr,
+			}).Info("current leader")
 		} else {
 			continue
 		}
@@ -398,11 +517,6 @@ func (st *Store) onLeaderFound(timeout time.Duration) {
 	}
 }
 
-// StoreSchemaV1() is responsible for saving new schema (RAFT) to boltDB
-func (st *Store) StoreSchemaV1() error {
-	return st.cfg.SaveLegacySchema(st.schemaManager.NewSchemaReader().States())
-}
-
 func (st *Store) Close(ctx context.Context) error {
 	if !st.open.Load() {
 		return nil
@@ -410,7 +524,7 @@ func (st *Store) Close(ctx context.Context) error {
 
 	// transfer leadership: it stops accepting client requests, ensures
 	// the target server is up to date and initiates the transfer
-	if st.IsLeader() {
+	if st.IsLeader() && len(st.raft.GetConfiguration().Configuration().Servers) > 1 {
 		st.log.Info("transferring leadership to another server")
 		if err := st.raft.LeadershipTransfer().Error(); err != nil {
 			st.log.WithError(err).Error("transferring leadership")
@@ -419,19 +533,27 @@ func (st *Store) Close(ctx context.Context) error {
 		}
 	}
 
+	// Shutdown memberlist after leave to clean up resources and connections
+	if err := st.cfg.NodeSelector.Shutdown(); err != nil {
+		st.log.WithError(err).Error("shutdown node from cluster")
+	}
+
+	// close transport to stop accepting new connections
+	// this prevents "transport shutdown" errors during raft shutdown
+	st.log.Info("closing raft transport ...")
+	if err := st.raftTransport.Close(); err != nil {
+		st.log.WithError(err).Warn("failed to close raft transport")
+	}
+
+	// shutdown raft after transport is closed to ensure clean termination
+	st.log.Info("shutting down raft ...")
 	if err := st.raft.Shutdown().Error(); err != nil {
-		return err
+		st.log.WithError(err).Warn("raft shutdown failed")
 	}
 
 	st.open.Store(false)
 
-	st.log.Info("closing raft-net ...")
-	if err := st.raftTransport.Close(); err != nil {
-		// it's not that fatal if we weren't able to close
-		// the transport, that's why just warn
-		st.log.WithError(err).Warn("close raft-net")
-	}
-
+	// close log store after raft shutdown to persist final log entries
 	st.log.Info("closing log store ...")
 	if err := st.logStore.Close(); err != nil {
 		return fmt.Errorf("close log store: %w", err)
@@ -612,11 +734,25 @@ func (st *Store) assertFuture(fut raft.IndexFuture) error {
 
 func (st *Store) raftConfig() *raft.Config {
 	cfg := raft.DefaultConfig()
+	// If the TimeoutsMultiplier is set, use it to multiply the timeout values
+	// This is used to speed up the raft election, heartbeat, and leader lease
+	// in a multi-node cluster.
+	// the default value is 1
+	// for production requirement,it's recommended to set it to 5
+	// this in order to tolerate the network delay and avoid extensive leader election triggered more frequently
+	// example : https://developer.hashicorp.com/consul/docs/reference/architecture/server#production-server-requirements
+	timeOutMultiplier := 1
+	if st.cfg.TimeoutsMultiplier > 1 {
+		timeOutMultiplier = st.cfg.TimeoutsMultiplier
+	}
 	if st.cfg.HeartbeatTimeout > 0 {
 		cfg.HeartbeatTimeout = st.cfg.HeartbeatTimeout
 	}
 	if st.cfg.ElectionTimeout > 0 {
 		cfg.ElectionTimeout = st.cfg.ElectionTimeout
+	}
+	if st.cfg.LeaderLeaseTimeout > 0 {
+		cfg.LeaderLeaseTimeout = st.cfg.LeaderLeaseTimeout
 	}
 	if st.cfg.SnapshotInterval > 0 {
 		cfg.SnapshotInterval = st.cfg.SnapshotInterval
@@ -624,13 +760,27 @@ func (st *Store) raftConfig() *raft.Config {
 	if st.cfg.SnapshotThreshold > 0 {
 		cfg.SnapshotThreshold = st.cfg.SnapshotThreshold
 	}
-
+	if st.cfg.TrailingLogs > 0 {
+		cfg.TrailingLogs = st.cfg.TrailingLogs
+	}
+	cfg.HeartbeatTimeout *= time.Duration(timeOutMultiplier)
+	cfg.ElectionTimeout *= time.Duration(timeOutMultiplier)
+	cfg.LeaderLeaseTimeout *= time.Duration(timeOutMultiplier)
 	cfg.LocalID = raft.ServerID(st.cfg.NodeID)
 	cfg.LogLevel = st.cfg.Logger.GetLevel().String()
+	cfg.NoLegacyTelemetry = true
 
 	logger := log.NewHCLogrusLogger("raft", st.log)
 	cfg.Logger = logger
 
+	st.log.WithFields(logrus.Fields{
+		"heartbeat_timeout":    cfg.HeartbeatTimeout,
+		"election_timeout":     cfg.ElectionTimeout,
+		"leader_lease_timeout": cfg.LeaderLeaseTimeout,
+		"snapshot_interval":    cfg.SnapshotInterval,
+		"snapshot_threshold":   cfg.SnapshotThreshold,
+		"trailing_logs":        cfg.TrailingLogs,
+	}).Debug("current raft config")
 	return cfg
 }
 
@@ -677,7 +827,14 @@ func (st *Store) reloadDBFromSchema() {
 	if err != nil {
 		st.log.WithField("error", err).Warn("can't detect the last applied command, setting the lastLogApplied to 0")
 	}
-	st.lastAppliedIndexToDB.Store(max(lastSnapshotIndex(st.snapshotStore), lastLogApplied))
+
+	val := max(lastSnapshotIndex(st.snapshotStore), lastLogApplied)
+	st.lastAppliedIndexToDB.Store(val)
+	st.metrics.fsmStartupAppliedIndex.Set(float64(val))
+}
+
+func (st *Store) FSMHasCaughtUp() bool {
+	return st.lastAppliedIndex.Load() >= st.lastAppliedIndexToDB.Load()
 }
 
 type Response struct {
@@ -687,8 +844,12 @@ type Response struct {
 
 var _ raft.FSM = &Store{}
 
-func lastSnapshotIndex(ss *raft.FileSnapshotStore) uint64 {
-	ls, err := ss.List()
+func lastSnapshotIndex(snapshotStore *raft.FileSnapshotStore) uint64 {
+	if snapshotStore == nil {
+		return 0
+	}
+
+	ls, err := snapshotStore.List()
 	if err != nil || len(ls) == 0 {
 		return 0
 	}
@@ -744,17 +905,12 @@ func (st *Store) recoverSingleNode(force bool) error {
 	// the restore to avoid any data change.
 	recoveryConfig.MetadataOnlyVoters = true
 	recoveryConfig.DB = nil
-	if err := raft.RecoverCluster(st.raftConfig(), &Store{
-		cfg:           recoveryConfig,
-		log:           st.log,
-		raftResolver:  st.raftResolver,
-		raftTransport: st.raftTransport,
-		applyTimeout:  st.applyTimeout,
-		snapshotStore: st.snapshotStore,
-		schemaManager: st.schemaManager,
-		logStore:      st.logStore,
-		logCache:      st.logCache,
-	}, st.logCache,
+	// we don't use actual registry here, because we don't want to register metrics, it's already registered
+	// in actually FSM and this is FSM is temporary for recovery.
+	tempFSM := NewFSM(recoveryConfig, st.authZController, st.snapshotter, prometheus.NewPedanticRegistry())
+	if err := raft.RecoverCluster(st.raftConfig(),
+		&tempFSM,
+		st.logCache,
 		st.logStore,
 		st.snapshotStore,
 		st.raftTransport,

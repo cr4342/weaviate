@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -19,21 +19,27 @@ import (
 	"reflect"
 	"strings"
 
-	entcfg "github.com/weaviate/weaviate/entities/config"
-	"github.com/weaviate/weaviate/entities/replication"
-
 	"github.com/pkg/errors"
 	"github.com/prometheus/client_golang/prometheus"
-	"github.com/sirupsen/logrus"
+	"github.com/weaviate/weaviate/entities/modelsext"
+	schemaConfig "github.com/weaviate/weaviate/entities/schema/config"
+	"github.com/weaviate/weaviate/entities/vectorindex/dynamic"
+	"github.com/weaviate/weaviate/entities/vectorindex/flat"
+	"github.com/weaviate/weaviate/entities/vectorindex/hnsw"
+
 	"github.com/weaviate/weaviate/adapters/repos/db/inverted/stopwords"
+	"github.com/weaviate/weaviate/adapters/repos/db/ttl"
 	"github.com/weaviate/weaviate/entities/backup"
 	"github.com/weaviate/weaviate/entities/classcache"
+	entcfg "github.com/weaviate/weaviate/entities/config"
 	"github.com/weaviate/weaviate/entities/models"
+	"github.com/weaviate/weaviate/entities/replication"
 	"github.com/weaviate/weaviate/entities/schema"
 	"github.com/weaviate/weaviate/entities/vectorindex"
 	"github.com/weaviate/weaviate/entities/versioned"
 	"github.com/weaviate/weaviate/usecases/auth/authorization"
 	"github.com/weaviate/weaviate/usecases/config"
+	configRuntime "github.com/weaviate/weaviate/usecases/config/runtime"
 	"github.com/weaviate/weaviate/usecases/monitoring"
 	"github.com/weaviate/weaviate/usecases/replica"
 	"github.com/weaviate/weaviate/usecases/sharding"
@@ -41,7 +47,7 @@ import (
 )
 
 func (h *Handler) GetClass(ctx context.Context, principal *models.Principal, name string) (*models.Class, error) {
-	if err := h.Authorizer.Authorize(principal, authorization.READ, authorization.CollectionsMetadata(name)...); err != nil {
+	if err := h.Authorizer.Authorize(ctx, principal, authorization.READ, authorization.CollectionsMetadata(name)...); err != nil {
 		return nil, err
 	}
 	name = schema.UppercaseClassName(name)
@@ -53,11 +59,17 @@ func (h *Handler) GetClass(ctx context.Context, principal *models.Principal, nam
 func (h *Handler) GetConsistentClass(ctx context.Context, principal *models.Principal,
 	name string, consistency bool,
 ) (*models.Class, uint64, error) {
-	if err := h.Authorizer.Authorize(principal, authorization.READ, authorization.CollectionsMetadata(name)...); err != nil {
-		return nil, 0, err
+	// NOTE: Support getting class via alias name
+	// Also we resolve before doing `Authorize` so that Authorizer will work
+	// with correct `collectionName` for permissions and errors UX
+	name = schema.UppercaseClassName(name)
+	if rname := h.schemaReader.ResolveAlias(name); rname != "" {
+		name = rname
 	}
 
-	name = schema.UppercaseClassName(name)
+	if err := h.Authorizer.Authorize(ctx, principal, authorization.READ, authorization.CollectionsMetadata(name)...); err != nil {
+		return nil, 0, err
+	}
 
 	if consistency {
 		vclasses, err := h.schemaManager.QueryReadOnlyClasses(name)
@@ -67,36 +79,27 @@ func (h *Handler) GetConsistentClass(ctx context.Context, principal *models.Prin
 	return class, 0, err
 }
 
+// GetCachedClass will return the class from the cache if it exists. Note that the context cache
+// will likely be at the "request" or "operation" level and not be shared between requests.
+// Uses the Handler's getClassMethod to determine how to get the class data.
 func (h *Handler) GetCachedClass(ctxWithClassCache context.Context,
 	principal *models.Principal, names ...string,
 ) (map[string]versioned.Class, error) {
-	if err := h.Authorizer.Authorize(principal, authorization.READ, authorization.CollectionsMetadata(names...)...); err != nil {
+	if err := h.Authorizer.Authorize(ctxWithClassCache, principal, authorization.READ, authorization.CollectionsMetadata(names...)...); err != nil {
 		return nil, err
 	}
 
 	return classcache.ClassesFromContext(ctxWithClassCache, func(names ...string) (map[string]versioned.Class, error) {
-		vclasses, err := h.schemaManager.QueryReadOnlyClasses(names...)
-		if err != nil {
-			return nil, err
-		}
+		return h.classGetter.getClasses(names)
+	}, names...)
+}
 
-		if len(vclasses) == 0 {
-			return nil, nil
-		}
-
-		for _, vclass := range vclasses {
-			if err := h.parser.ParseClass(vclass.Class); err != nil {
-				// remove invalid classes
-				h.logger.WithFields(logrus.Fields{
-					"Class": vclass.Class.Class,
-					"Error": err,
-				}).Warn("parsing class error")
-				delete(vclasses, vclass.Class.Class)
-				continue
-			}
-		}
-
-		return vclasses, nil
+// GetCachedClassNoAuth will return the class from the cache if it exists. Note that the context cache
+// will likely be at the "request" or "operation" level and not be shared between requests.
+// Uses the Handler's getClassMethod to determine how to get the class data.
+func (h *Handler) GetCachedClassNoAuth(ctxWithClassCache context.Context, names ...string) (map[string]versioned.Class, error) {
+	return classcache.ClassesFromContext(ctxWithClassCache, func(names ...string) (map[string]versioned.Class, error) {
+		return h.classGetter.getClasses(names)
 	}, names...)
 }
 
@@ -107,27 +110,16 @@ func (h *Handler) AddClass(ctx context.Context, principal *models.Principal,
 	cls.Class = schema.UppercaseClassName(cls.Class)
 	cls.Properties = schema.LowercaseAllPropertyNames(cls.Properties)
 
-	err := h.Authorizer.Authorize(principal, authorization.CREATE, authorization.CollectionsMetadata(cls.Class)...)
+	err := h.Authorizer.Authorize(ctx, principal, authorization.CREATE, authorization.CollectionsMetadata(cls.Class)...)
 	if err != nil {
-		return nil, 0, err
-	}
-	if err := h.Authorizer.Authorize(principal, authorization.READ, authorization.CollectionsMetadata(cls.Class)...); err != nil {
 		return nil, 0, err
 	}
 
 	classGetterWithAuth := func(name string) (*models.Class, error) {
-		if err := h.Authorizer.Authorize(principal, authorization.READ, authorization.CollectionsMetadata(name)...); err != nil {
+		if err := h.Authorizer.Authorize(ctx, principal, authorization.READ, authorization.CollectionsMetadata(name)...); err != nil {
 			return nil, err
 		}
 		return h.schemaReader.ReadOnlyClass(name), nil
-	}
-
-	if cls.ShardingConfig != nil && schema.MultiTenancyEnabled(cls) {
-		return nil, 0, fmt.Errorf("cannot have both shardingConfig and multiTenancyConfig")
-	} else if cls.MultiTenancyConfig == nil {
-		cls.MultiTenancyConfig = &models.MultiTenancyConfig{}
-	} else if cls.MultiTenancyConfig.Enabled {
-		cls.ShardingConfig = shardingcfg.Config{DesiredCount: 0} // tenant shards will be created dynamically
 	}
 
 	if err := h.setNewClassDefaults(cls, h.config.Replication); err != nil {
@@ -143,9 +135,20 @@ func (h *Handler) AddClass(ctx context.Context, principal *models.Principal,
 		return nil, 0, err
 	}
 
-	err = h.invertedConfigValidator(cls.InvertedIndexConfig)
+	existingCollectionsCount, err := h.schemaManager.QueryCollectionsCount()
 	if err != nil {
-		return nil, 0, err
+		h.logger.WithField("error", err).Error("could not query the collections count")
+	}
+
+	limit := h.schemaConfig.MaximumAllowedCollectionsCount.Get()
+
+	if limit != config.DefaultMaximumAllowedCollectionsCount && existingCollectionsCount >= limit {
+		return nil, 0, fmt.Errorf(
+			"cannot create collection: maximum number of collections (%d) reached - "+
+				"please consider switching to multi-tenancy or increasing the collection count limit - "+
+				"see https://weaviate.io/collections-count-limit to learn about available options and best practices "+
+				"when working with multiple collections and tenants",
+			limit)
 	}
 
 	shardState, err := sharding.InitState(cls.Class,
@@ -155,6 +158,10 @@ func (h *Handler) AddClass(ctx context.Context, principal *models.Principal,
 	if err != nil {
 		return nil, 0, errors.Wrap(err, "init sharding state")
 	}
+
+	defaultQuantization := h.config.DefaultQuantization
+	h.enableQuantization(cls, defaultQuantization)
+
 	version, err := h.schemaManager.AddClass(ctx, cls, shardState)
 	if err != nil {
 		return nil, 0, err
@@ -162,17 +169,57 @@ func (h *Handler) AddClass(ctx context.Context, principal *models.Principal,
 	return cls, version, err
 }
 
-func (h *Handler) RestoreClass(ctx context.Context, d *backup.ClassDescriptor, m map[string]string) error {
+func (h *Handler) enableQuantization(class *models.Class, defaultQuantization *configRuntime.DynamicValue[string]) {
+	compression := defaultQuantization.Get()
+	var err error
+	if !hasTargetVectors(class) || class.VectorIndexType != "" {
+		class.VectorIndexConfig, err = setDefaultQuantization(class.VectorIndexType, class.VectorIndexConfig.(schemaConfig.VectorIndexConfig), compression)
+		if err != nil {
+			h.logger.WithField("error", err).Error("error while setting default quantization")
+		}
+	}
+
+	for k, vectorConfig := range class.VectorConfig {
+		vectorConfig.VectorIndexConfig, err = setDefaultQuantization(vectorConfig.VectorIndexType, vectorConfig.VectorIndexConfig.(schemaConfig.VectorIndexConfig), compression)
+		class.VectorConfig[k] = vectorConfig
+		if err != nil {
+			h.logger.WithField("error", err).Error("error while setting default quantization")
+		}
+	}
+}
+
+func setDefaultQuantization(vectorIndexType string, vectorIndexConfig schemaConfig.VectorIndexConfig, compression string) (schemaConfig.VectorIndexConfig, error) {
+	if len(vectorIndexType) == 0 {
+		vectorIndexType = vectorindex.DefaultVectorIndexType
+	}
+	if vectorIndexType == vectorindex.VectorIndexTypeHNSW && vectorIndexConfig.IndexType() == vectorindex.VectorIndexTypeHNSW {
+		return hnsw.ParseDefaultQuantization(vectorIndexConfig, compression)
+	} else if vectorIndexType == vectorindex.VectorIndexTypeFLAT && vectorIndexConfig.IndexType() == vectorindex.VectorIndexTypeFLAT {
+		return flat.ParseDefaultQuantization(vectorIndexConfig, compression)
+	} else if vectorIndexType == vectorindex.VectorIndexTypeDYNAMIC && vectorIndexConfig.IndexType() == vectorindex.VectorIndexTypeDYNAMIC {
+		return dynamic.ParseDefaultQuantization(vectorIndexConfig, compression)
+	}
+	return vectorIndexConfig, nil
+}
+
+func (h *Handler) RestoreClass(ctx context.Context, d *backup.ClassDescriptor, m map[string]string, overwriteAlias bool) error {
 	// get schema and sharding state
 	class := &models.Class{}
 	if err := json.Unmarshal(d.Schema, &class); err != nil {
-		return fmt.Errorf("marshal class schema: %w", err)
+		return fmt.Errorf("unmarshal class schema: %w", err)
 	}
 	var shardingState sharding.State
 	if d.ShardingState != nil {
 		err := json.Unmarshal(d.ShardingState, &shardingState)
 		if err != nil {
-			return fmt.Errorf("marshal sharding state: %w", err)
+			return fmt.Errorf("unmarshal sharding state: %w", err)
+		}
+	}
+
+	aliases := make([]*models.Alias, 0)
+	if d.AliasesIncluded {
+		if err := json.Unmarshal(d.Aliases, &aliases); err != nil {
+			return fmt.Errorf("unmarshal aliases: %w", err)
 		}
 	}
 
@@ -194,7 +241,7 @@ func (h *Handler) RestoreClass(ctx context.Context, d *backup.ClassDescriptor, m
 		return h.schemaReader.ReadOnlyClass(name), nil
 	}
 
-	err = h.validateCanAddClass(ctx, class, classGetterWrapper, true)
+	err = h.validateClassInvariants(ctx, class, classGetterWrapper, true)
 	if err != nil {
 		return err
 	}
@@ -205,45 +252,81 @@ func (h *Handler) RestoreClass(ctx context.Context, d *backup.ClassDescriptor, m
 		return err
 	}
 
-	err = h.invertedConfigValidator(class.InvertedIndexConfig)
-	if err != nil {
-		return err
-	}
-
 	shardingState.MigrateFromOldFormat()
+	err = shardingState.MigrateShardingStateReplicationFactor()
+	if err != nil {
+		return fmt.Errorf("error while migrating replication factor: %w", err)
+	}
 	shardingState.ApplyNodeMapping(m)
 	_, err = h.schemaManager.RestoreClass(ctx, class, &shardingState)
-	return err
+	if err != nil {
+		return fmt.Errorf("error when trying to restore class: %w", err)
+	}
+
+	for _, alias := range aliases {
+		resolved := h.schemaReader.ResolveAlias(alias.Alias)
+
+		// Alias do exist and don't want to overwrite
+		if resolved != "" && !overwriteAlias {
+			continue
+		}
+
+		if resolved != "" {
+			_, err := h.schemaManager.DeleteAlias(ctx, alias.Alias)
+			if err != nil {
+				return fmt.Errorf("failed to restore alias for class: delete alias %s failed: %w", alias.Alias, err)
+			}
+		}
+
+		_, err := h.schemaManager.CreateAlias(ctx, alias.Alias, class)
+		if err != nil {
+			return fmt.Errorf("failed to restore alias for class: create alias %s failed: %w", alias.Alias, err)
+		}
+	}
+
+	return nil
 }
 
 // DeleteClass from the schema
 func (h *Handler) DeleteClass(ctx context.Context, principal *models.Principal, class string) error {
-	err := h.Authorizer.Authorize(principal, authorization.DELETE, authorization.CollectionsMetadata(class)...)
+	err := h.Authorizer.Authorize(ctx, principal, authorization.DELETE, authorization.CollectionsMetadata(class)...)
 	if err != nil {
-		return err
-	}
-	if err := h.Authorizer.Authorize(principal, authorization.READ, authorization.CollectionsMetadata(class)...); err != nil {
 		return err
 	}
 
 	class = schema.UppercaseClassName(class)
 
-	_, err = h.schemaManager.DeleteClass(ctx, class)
-	return err
+	if _, err = h.schemaManager.DeleteClass(ctx, class); err != nil {
+		return err
+	}
+
+	return nil
 }
 
 func (h *Handler) UpdateClass(ctx context.Context, principal *models.Principal,
 	className string, updated *models.Class,
 ) error {
-	err := h.Authorizer.Authorize(principal, authorization.UPDATE, authorization.CollectionsMetadata(className)...)
+	err := h.Authorizer.Authorize(ctx, principal, authorization.UPDATE, authorization.CollectionsMetadata(className)...)
 	if err != nil || updated == nil {
 		return err
 	}
 
+	return UpdateClassInternal(h, ctx, className, updated)
+}
+
+// bypass the auth check for internal class update requests
+func UpdateClassInternal(h *Handler, ctx context.Context, className string, updated *models.Class,
+) error {
 	// make sure unset optionals on 'updated' don't lead to an error, as all
 	// optionals would have been set with defaults on the initial already
 	if err := h.setClassDefaults(updated, h.config.Replication); err != nil {
 		return err
+	}
+
+	if ttlConfig, _, err := ttl.ValidateObjectTTLConfig(updated, true); err != nil {
+		return fmt.Errorf("ObjectTTLConfig: %w", err)
+	} else {
+		updated.ObjectTTLConfig = ttlConfig
 	}
 
 	if err := h.parser.ParseClass(updated); err != nil {
@@ -267,9 +350,7 @@ func (h *Handler) UpdateClass(ctx context.Context, principal *models.Principal,
 	}
 
 	initial := h.schemaReader.ReadOnlyClass(className)
-	var shardingState *sharding.State
 
-	// first layer of defense is basic validation if class already exists
 	if initial != nil {
 		_, err := validateUpdatingMT(initial, updated)
 		if err != nil {
@@ -279,16 +360,26 @@ func (h *Handler) UpdateClass(ctx context.Context, principal *models.Principal,
 		initialRF := initial.ReplicationConfig.Factor
 		updatedRF := updated.ReplicationConfig.Factor
 
-		if initialRF != updatedRF {
-			ss, _, err := h.schemaManager.QueryShardingState(className)
-			if err != nil {
-				return fmt.Errorf("query sharding state for %q: %w", className, err)
+		if updatedRF <= 0 {
+			return fmt.Errorf("replication factor must be at least 1, got %d", updatedRF)
+		}
+
+		if initialRF < updatedRF {
+			var shardingState *sharding.State
+			h.schemaReader.Read(className, true, func(c *models.Class, s *sharding.State) error {
+				stateCopy := s.DeepCopy()
+				shardingState = &stateCopy
+				return nil
+			})
+
+			if shardingState == nil {
+				return fmt.Errorf("sharding state not found for class %q", className)
 			}
-			shardingState, err = h.scaleOut.Scale(ctx, className, ss.Config, initialRF, updatedRF)
-			if err != nil {
-				return fmt.Errorf(
-					"scale %q from %d replicas to %d: %w",
-					className, initialRF, updatedRF, err)
+
+			for _, physical := range shardingState.Physical {
+				if int64(len(physical.BelongsToNodes)) < updatedRF {
+					return fmt.Errorf("not enough replicas in shard %q to increase replication factor to %d for class %q", physical.Name, updatedRF, className)
+				}
 			}
 		}
 
@@ -296,12 +387,21 @@ func (h *Handler) UpdateClass(ctx context.Context, principal *models.Principal,
 			return err
 		}
 	}
+	// A nil sharding state means that the sharding state will not be updated.
 
-	_, err = h.schemaManager.UpdateClass(ctx, updated, shardingState)
+	_, err := h.schemaManager.UpdateClass(ctx, updated, nil)
 	return err
 }
 
 func (m *Handler) setNewClassDefaults(class *models.Class, globalCfg replication.GlobalConfig) error {
+	if class.ShardingConfig != nil && schema.MultiTenancyEnabled(class) {
+		return fmt.Errorf("cannot have both shardingConfig and multiTenancyConfig")
+	} else if class.MultiTenancyConfig == nil {
+		class.MultiTenancyConfig = &models.MultiTenancyConfig{}
+	} else if class.MultiTenancyConfig.Enabled {
+		class.ShardingConfig = shardingcfg.Config{DesiredCount: 0} // tenant shards will be created dynamically
+	}
+
 	if err := m.setClassDefaults(class, globalCfg); err != nil {
 		return err
 	}
@@ -321,8 +421,10 @@ func (m *Handler) setNewClassDefaults(class *models.Class, globalCfg replication
 }
 
 func (h *Handler) setClassDefaults(class *models.Class, globalCfg replication.GlobalConfig) error {
-	// set only when no target vectors configured
-	if !hasTargetVectors(class) {
+	// set legacy vector index defaults only when:
+	// 	- no target vectors are configured
+	//  - OR, there are target vectors configured AND there is a legacy vector configured
+	if !hasTargetVectors(class) || modelsext.ClassHasLegacyVectorIndex(class) {
 		if class.Vectorizer == "" {
 			class.Vectorizer = h.config.DefaultVectorizerModule
 		}
@@ -572,7 +674,7 @@ func (h *Handler) validateProperty(
 		propertyDataType, err := schema.FindPropertyDataTypeWithRefsAndAuth(classGetterWithAuth, property.DataType,
 			relaxCrossRefValidation, schema.ClassName(class.Class))
 		if err != nil {
-			return errors.Wrapf(err, "property '%s': invalid dataType: %v", property.Name, property.DataType)
+			return fmt.Errorf("property '%s': invalid dataType: %v: %w", property.Name, property.DataType, err)
 		}
 
 		if propertyDataType.IsNested() {
@@ -606,6 +708,8 @@ func setInvertedConfigDefaults(class *models.Class) {
 	if class.InvertedIndexConfig == nil {
 		class.InvertedIndexConfig = &models.InvertedIndexConfig{}
 	}
+	// force the default in case it was not set, as empty bool == false
+	class.InvertedIndexConfig.UsingBlockMaxWAND = config.DefaultUsingBlockMaxWAND
 
 	if class.InvertedIndexConfig.CleanupIntervalSeconds == 0 {
 		class.InvertedIndexConfig.CleanupIntervalSeconds = config.DefaultCleanupIntervalSeconds
@@ -625,7 +729,17 @@ func setInvertedConfigDefaults(class *models.Class) {
 	}
 }
 
-func (h *Handler) validateCanAddClass(
+func (h *Handler) validateCanAddClass(ctx context.Context, class *models.Class, classGetterWithAuth func(string) (*models.Class, error),
+	relaxCrossRefValidation bool,
+) error {
+	if modelsext.ClassHasLegacyVectorIndex(class) && len(class.VectorConfig) > 0 {
+		return fmt.Errorf("creating a class with both a class level vector index and named vectors is forbidden")
+	}
+
+	return h.validateClassInvariants(ctx, class, classGetterWithAuth, relaxCrossRefValidation)
+}
+
+func (h *Handler) validateClassInvariants(
 	ctx context.Context, class *models.Class, classGetterWithAuth func(string) (*models.Class, error),
 	relaxCrossRefValidation bool,
 ) error {
@@ -657,6 +771,22 @@ func (h *Handler) validateCanAddClass(
 		return err
 	}
 
+	if ttlConfig, needsInvertedIndexTimestamp, err := ttl.ValidateObjectTTLConfig(class, false); err != nil {
+		return fmt.Errorf("ObjectTTLConfig: %w", err)
+	} else {
+		class.ObjectTTLConfig = ttlConfig
+		if needsInvertedIndexTimestamp {
+			if class.InvertedIndexConfig == nil {
+				class.InvertedIndexConfig = &models.InvertedIndexConfig{}
+			}
+			class.InvertedIndexConfig.IndexTimestamps = true
+		}
+	}
+
+	if err := h.invertedConfigValidator(class.InvertedIndexConfig); err != nil {
+		return err
+	}
+
 	// all is fine!
 	return nil
 }
@@ -683,6 +813,11 @@ func (h *Handler) validatePropertyTokenization(tokenization string, propertyData
 					return fmt.Errorf("the GSE tokenizer is not enabled; set 'ENABLE_TOKENIZER_GSE' to 'true' to enable")
 				}
 				return nil
+			case models.PropertyTokenizationGseCh:
+				if !entcfg.Enabled(os.Getenv("ENABLE_TOKENIZER_GSE_CH")) {
+					return fmt.Errorf("the Chinese tokenizer is not enabled; set 'ENABLE_TOKENIZER_GSE_CH' to 'true' to enable")
+				}
+				return nil
 			case models.PropertyTokenizationKagomeKr:
 				if !entcfg.Enabled(os.Getenv("ENABLE_TOKENIZER_KAGOME_KR")) {
 					return fmt.Errorf("the Korean tokenizer is not enabled; set 'ENABLE_TOKENIZER_KAGOME_KR' to 'true' to enable")
@@ -698,9 +833,9 @@ func (h *Handler) validatePropertyTokenization(tokenization string, propertyData
 			if tokenization == "" {
 				return nil
 			}
-			return fmt.Errorf("Tokenization is not allowed for data type '%s'", primitiveDataType)
+			return fmt.Errorf("tokenization is not allowed for data type '%s'", primitiveDataType)
 		}
-		return fmt.Errorf("Tokenization '%s' is not allowed for data type '%s'", tokenization, primitiveDataType)
+		return fmt.Errorf("tokenization '%s' is not allowed for data type '%s'", tokenization, primitiveDataType)
 	}
 
 	if tokenization == "" {
@@ -708,9 +843,9 @@ func (h *Handler) validatePropertyTokenization(tokenization string, propertyData
 	}
 
 	if propertyDataType.IsNested() {
-		return fmt.Errorf("Tokenization is not allowed for object/object[] data types")
+		return fmt.Errorf("tokenization is not allowed for object/object[] data types")
 	}
-	return fmt.Errorf("Tokenization is not allowed for reference data type")
+	return fmt.Errorf("tokenization is not allowed for reference data type")
 }
 
 func (h *Handler) validatePropertyIndexing(prop *models.Property) error {
@@ -755,21 +890,24 @@ func (h *Handler) validatePropertyIndexing(prop *models.Property) error {
 }
 
 func (h *Handler) validateVectorSettings(class *models.Class) error {
-	if !hasTargetVectors(class) {
-		if err := h.validateVectorizer(class.Vectorizer); err != nil {
-			return err
-		}
+	if modelsext.ClassHasLegacyVectorIndex(class) {
 		if err := h.validateVectorIndexType(class.VectorIndexType); err != nil {
 			return err
 		}
-		return nil
-	}
 
-	if class.Vectorizer != "" {
-		return fmt.Errorf("class.vectorizer %q can not be set if class.vectorConfig is configured", class.Vectorizer)
-	}
-	if class.VectorIndexType != "" {
-		return fmt.Errorf("class.vectorIndexType %q can not be set if class.vectorConfig is configured", class.VectorIndexType)
+		if err := h.validateVectorizer(class.Vectorizer); err != nil {
+			return err
+		}
+
+		if asMap, ok := class.VectorIndexConfig.(map[string]interface{}); ok && len(asMap) > 0 {
+			parsed, err := h.parser.parseGivenVectorIndexConfig(class.VectorIndexType, class.VectorIndexConfig, h.parser.modules.IsMultiVector(class.Vectorizer), h.config.DefaultQuantization)
+			if err != nil {
+				return fmt.Errorf("class.VectorIndexConfig can not parse: %w", err)
+			}
+			if parsed.IsMultiVector() {
+				return errors.New("class.VectorIndexConfig multi vector type index type is only configurable using named vectors")
+			}
+		}
 	}
 
 	for name, cfg := range class.VectorConfig {
@@ -803,7 +941,17 @@ func (h *Handler) validateVectorizer(vectorizer string) error {
 
 func (h *Handler) validateVectorIndexType(vectorIndexType string) error {
 	switch vectorIndexType {
-	case vectorindex.VectorIndexTypeHNSW, vectorindex.VectorIndexTypeFLAT, vectorindex.VectorIndexTypeDYNAMIC:
+	case vectorindex.VectorIndexTypeHNSW, vectorindex.VectorIndexTypeFLAT:
+		return nil
+	case vectorindex.VectorIndexTypeDYNAMIC:
+		if !h.asyncIndexingEnabled {
+			return fmt.Errorf("the dynamic index can only be created when async indexing is enabled")
+		}
+		return nil
+	case vectorindex.VectorIndexTypeHFresh:
+		if !h.config.HFreshEnabled {
+			return fmt.Errorf("the hfresh index is available only in experimental mode")
+		}
 		return nil
 	default:
 		return errors.Errorf("unrecognized or unsupported vectorIndexType %q",
@@ -837,7 +985,7 @@ func validateUpdatingMT(current, update *models.Class) (enabled bool, err error)
 		err = validateMT(update)
 	}
 
-	return
+	return enabled, err
 }
 
 func validateImmutableFields(initial, updated *models.Class) error {
@@ -854,11 +1002,31 @@ func validateImmutableFields(initial, updated *models.Class) error {
 
 	for k, v := range updated.VectorConfig {
 		if _, ok := initial.VectorConfig[k]; !ok {
-			return fmt.Errorf("vector config is immutable")
+			continue
 		}
+
 		if !reflect.DeepEqual(initial.VectorConfig[k].Vectorizer, v.Vectorizer) {
 			return fmt.Errorf("vectorizer config of vector %q is immutable", k)
 		}
+	}
+
+	// changing indexing not allowed
+	compareIndexSetting := func(name string, extractVal func(config *models.InvertedIndexConfig) bool) error {
+		initialVal := initial.InvertedIndexConfig != nil && extractVal(initial.InvertedIndexConfig)
+		updatedVal := updated.InvertedIndexConfig != nil && extractVal(updated.InvertedIndexConfig)
+		if initialVal != updatedVal {
+			return fmt.Errorf("%q setting is immutable. Value changed from \"%v\" to \"%v\"", name, initialVal, updatedVal)
+		}
+		return nil
+	}
+	if err := compareIndexSetting("indexTimestamp", func(config *models.InvertedIndexConfig) bool { return config.IndexTimestamps }); err != nil {
+		return err
+	}
+	if err := compareIndexSetting("indexNullState", func(config *models.InvertedIndexConfig) bool { return config.IndexNullState }); err != nil {
+		return err
+	}
+	if err := compareIndexSetting("indexPropertyLength", func(config *models.InvertedIndexConfig) bool { return config.IndexPropertyLength }); err != nil {
+		return err
 	}
 
 	return nil
@@ -883,7 +1051,7 @@ func validateImmutableTextFields(previous, next *models.Class,
 	return nil
 }
 
-func validateVectorIndexConfigImmutableFields(initial, updated *models.Class) error {
+func validateLegacyVectorIndexConfigImmutableFields(initial, updated *models.Class) error {
 	return validateImmutableTextFields(initial, updated, []immutableText{
 		{
 			name:     "vectorizer",

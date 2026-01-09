@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -35,23 +35,25 @@ func TestText2VecGoogle_VertexAI_SingleNode(t *testing.T) {
 	defer func() {
 		require.NoError(t, compose.Terminate(ctx))
 	}()
-	endpoint := compose.GetWeaviate().URI()
+	rest := compose.GetWeaviate().URI()
+	grpc := compose.GetWeaviate().GrpcURI()
 
-	t.Run("text2vec-google", testText2VecGoogle(endpoint, gcpProject, "text2vec-google"))
-	t.Run("text2vec-palm", testText2VecGoogle(endpoint, gcpProject, "text2vec-palm"))
+	t.Run("text2vec-google", testText2VecGoogle(rest, grpc, gcpProject, "text2vec-google"))
+	t.Run("text2vec-palm", testText2VecGoogle(rest, grpc, gcpProject, "text2vec-palm"))
 }
 
 func createSingleNodeEnvironment(ctx context.Context, googleApiKey string,
 ) (compose *docker.DockerCompose, err error) {
 	compose, err = composeModules(googleApiKey).
 		WithWeaviate().
+		WithWeaviateWithGRPC().
 		Start(ctx)
-	return
+	return compose, err
 }
 
 func composeModules(googleApiKey string) (composeModules *docker.Compose) {
 	composeModules = docker.New().
 		WithText2VecGoogle(googleApiKey).
 		WithGenerativeGoogle(googleApiKey)
-	return
+	return composeModules
 }

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -18,14 +18,18 @@ import (
 	"sync"
 
 	"github.com/weaviate/weaviate/adapters/repos/db/priorityqueue"
-	"github.com/weaviate/weaviate/entities/types"
+	"github.com/weaviate/weaviate/entities/dto"
 )
+
+var ErrWrongDimensions = errors.New("vector dimensions do not match the index dimensions")
 
 type VectorIndex interface {
 	AddBatch(ctx context.Context, ids []uint64, vector [][]float32) error
-	AddMultiBatch(ctx context.Context, docIds []uint64, vectors [][][]float32) error
-
 	ValidateBeforeInsert(vector []float32) error
+}
+
+type VectorIndexMulti interface {
+	AddMultiBatch(ctx context.Context, docIds []uint64, vectors [][][]float32) error
 	ValidateMultiBeforeInsert(vector [][]float32) error
 }
 
@@ -55,19 +59,30 @@ func AddVectorsToIndex(ctx context.Context, vectors []VectorRecord, vectorIndex 
 			ids[i] = v.(*Vector[[][]float32]).ID
 			vecs[i] = v.(*Vector[[][]float32]).Vector
 		}
-		return vectorIndex.AddMultiBatch(ctx, ids, vecs)
+		return vectorIndex.(VectorIndexMulti).AddMultiBatch(ctx, ids, vecs)
 	default:
 		return fmt.Errorf("unexpected vector type %T", vectors[0])
 	}
 }
 
-type Vector[T types.Embedding] struct {
+type Vector[T dto.Embedding] struct {
 	ID     uint64
 	Vector T
 }
 
 func (v *Vector[T]) Len() int {
-	return len(v.Vector)
+	switch any(v.Vector).(type) {
+	case []float32:
+		return len(v.Vector)
+	case [][]float32:
+		vec := any(v.Vector).([][]float32)
+		if len(vec) > 0 {
+			return len(vec[0])
+		}
+		return 0
+	default:
+		return 0
+	}
 }
 
 func (v *Vector[T]) Validate(vectorIndex VectorIndex) error {
@@ -80,7 +95,7 @@ func (v *Vector[T]) Validate(vectorIndex VectorIndex) error {
 	case []float32:
 		return vectorIndex.ValidateBeforeInsert(any(v.Vector).([]float32))
 	case [][]float32:
-		return vectorIndex.ValidateMultiBeforeInsert(any(v.Vector).([][]float32))
+		return vectorIndex.(VectorIndexMulti).ValidateMultiBeforeInsert(any(v.Vector).([][]float32))
 	default:
 		return fmt.Errorf("unexpected vector type %T", v.Vector)
 	}
@@ -98,9 +113,10 @@ type VectorUint64Slice struct {
 }
 
 type (
-	VectorForID[T []float32 | float32 | byte | uint64] func(ctx context.Context, id uint64) ([]T, error)
-	TempVectorForID[T []float32 | float32]             func(ctx context.Context, id uint64, container *VectorSlice) ([]T, error)
-	MultiVectorForID                                   func(ctx context.Context, ids []uint64) ([][]float32, []error)
+	VectorForID[T []float32 | []uint64 | float32 | byte | uint64] func(ctx context.Context, id uint64) ([]T, error)
+	MultipleVectorForID[T float32 | uint64 | byte]                func(ctx context.Context, id uint64, relativeID uint64) ([]T, error)
+	TempVectorForID[T []float32 | float32]                        func(ctx context.Context, id uint64, container *VectorSlice) ([]T, error)
+	MultiVectorForID                                              func(ctx context.Context, ids []uint64) ([][]float32, []error)
 )
 
 type TargetVectorForID[T []float32 | float32 | byte | uint64] struct {

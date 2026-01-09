@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -18,17 +18,19 @@ import (
 	"slices"
 	"sync"
 
-	"github.com/weaviate/weaviate/entities/dto"
-
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
-	"github.com/tailor-inc/graphql"
-	"github.com/tailor-inc/graphql/language/ast"
+	"github.com/tailor-platform/graphql"
+	"github.com/tailor-platform/graphql/language/ast"
+
+	"github.com/weaviate/weaviate/entities/dto"
 	"github.com/weaviate/weaviate/entities/models"
+	"github.com/weaviate/weaviate/entities/modelsext"
 	"github.com/weaviate/weaviate/entities/modulecapabilities"
 	"github.com/weaviate/weaviate/entities/moduletools"
 	"github.com/weaviate/weaviate/entities/schema"
 	"github.com/weaviate/weaviate/entities/search"
+	"github.com/weaviate/weaviate/usecases/config"
 	"github.com/weaviate/weaviate/usecases/modulecomponents"
 )
 
@@ -48,18 +50,20 @@ type Provider struct {
 	hasMultipleVectorizers    bool
 	targetVectorNameValidator *regexp.Regexp
 	logger                    logrus.FieldLogger
+	cfg                       config.Config
 }
 
 type schemaGetter interface {
 	ReadOnlyClass(name string) *models.Class
 }
 
-func NewProvider(logger logrus.FieldLogger) *Provider {
+func NewProvider(logger logrus.FieldLogger, cfg config.Config) *Provider {
 	return &Provider{
 		registered:                map[string]modulecapabilities.Module{},
 		altNames:                  map[string]string{},
 		targetVectorNameValidator: regexp.MustCompile(`^` + schema.TargetVectorNameRegex + `$`),
 		logger:                    logger,
+		cfg:                       cfg,
 	}
 }
 
@@ -93,6 +97,17 @@ func (p *Provider) GetAll() []modulecapabilities.Module {
 	return out
 }
 
+func (p *Provider) GetAllWithHTTPHandlers() []modulecapabilities.ModuleWithHTTPHandlers {
+	out := make([]modulecapabilities.ModuleWithHTTPHandlers, 0)
+	for _, mod := range p.registered {
+		if modWithHTTPHandlers, ok := mod.(modulecapabilities.ModuleWithHTTPHandlers); ok {
+			out = append(out, modWithHTTPHandlers)
+		}
+	}
+
+	return out
+}
+
 func (p *Provider) GetAllExclude(module string) []modulecapabilities.Module {
 	filtered := []modulecapabilities.Module{}
 	for _, mod := range p.GetAll() {
@@ -101,6 +116,18 @@ func (p *Provider) GetAllExclude(module string) []modulecapabilities.Module {
 		}
 	}
 	return filtered
+}
+
+func (p *Provider) Close() error {
+	for _, mod := range p.registered {
+		if m, ok := mod.(modulecapabilities.ModuleWithClose); ok {
+			if err := m.Close(); err != nil {
+				return err
+			}
+		}
+	}
+
+	return nil
 }
 
 func (p *Provider) SetSchemaGetter(sg schemaGetter) {
@@ -238,7 +265,7 @@ func (p *Provider) validateModules(name string, properties map[string][]string, 
 }
 
 func (p *Provider) moduleProvidesMultipleVectorizers(moduleType modulecapabilities.ModuleType) bool {
-	return moduleType == modulecapabilities.Text2MultiVec
+	return moduleType == modulecapabilities.Text2ManyVec
 }
 
 func (p *Provider) isOnlyOneModuleEnabledOfAGivenType(moduleType modulecapabilities.ModuleType) bool {
@@ -272,7 +299,7 @@ func (p *Provider) IsMultiVector(modName string) bool {
 	if mod == nil {
 		return false
 	}
-	return mod.Type() == modulecapabilities.Text2ColBERT
+	return mod.Type() == modulecapabilities.Text2Multivec || mod.Type() == modulecapabilities.Multi2Multivec
 }
 
 func (p *Provider) isVectorizerModule(moduleType modulecapabilities.ModuleType) bool {
@@ -280,9 +307,10 @@ func (p *Provider) isVectorizerModule(moduleType modulecapabilities.ModuleType) 
 	case modulecapabilities.Text2Vec,
 		modulecapabilities.Img2Vec,
 		modulecapabilities.Multi2Vec,
-		modulecapabilities.Text2MultiVec,
+		modulecapabilities.Text2ManyVec,
 		modulecapabilities.Ref2Vec,
-		modulecapabilities.Text2ColBERT:
+		modulecapabilities.Text2Multivec,
+		modulecapabilities.Multi2Multivec:
 		return true
 	default:
 		return false
@@ -661,7 +689,7 @@ func (p *Provider) ListObjectsAdditionalExtend(ctx context.Context,
 
 // GetExploreAdditionalExtend extends graphql api get queries with additional properties
 func (p *Provider) GetExploreAdditionalExtend(ctx context.Context, in []search.Result,
-	moduleParams map[string]interface{}, searchVector []float32,
+	moduleParams map[string]interface{}, searchVector models.Vector,
 	argumentModuleParams map[string]interface{},
 ) ([]search.Result, error) {
 	return p.additionalExtend(ctx, in, moduleParams, searchVector, "ExploreGet", argumentModuleParams)
@@ -672,7 +700,7 @@ func (p *Provider) ListExploreAdditionalExtend(ctx context.Context, in []search.
 	return p.additionalExtend(ctx, in, moduleParams, nil, "ExploreList", argumentModuleParams)
 }
 
-func (p *Provider) additionalExtend(ctx context.Context, in []search.Result, moduleParams map[string]interface{}, searchVector []float32, capability string, argumentModuleParams map[string]interface{}) ([]search.Result, error) {
+func (p *Provider) additionalExtend(ctx context.Context, in []search.Result, moduleParams map[string]interface{}, searchVector models.Vector, capability string, argumentModuleParams map[string]interface{}) ([]search.Result, error) {
 	toBeExtended := in
 	if len(toBeExtended) > 0 {
 		class, err := p.getClassFromSearchResult(toBeExtended)
@@ -713,14 +741,25 @@ func (p *Provider) additionalExtend(ctx context.Context, in []search.Result, mod
 			if err := p.checkCapabilities(allAdditionalProperties, moduleParams, capability); err != nil {
 				return nil, err
 			}
-			cfg := NewClassBasedModuleConfig(class, "", "", "")
+			cfg := NewClassBasedModuleConfig(class, "", "", "", &p.cfg)
 			for name, value := range moduleParams {
 				additionalPropertyFn := p.getAdditionalPropertyFn(allAdditionalProperties[name], capability)
 				if additionalPropertyFn != nil && value != nil {
 					searchValue := value
-					if searchVectorValue, ok := value.(modulecapabilities.AdditionalPropertyWithSearchVector); ok {
-						searchVectorValue.SetSearchVector(searchVector)
-						searchValue = searchVectorValue
+					if searchVectorValue, ok := value.(modulecapabilities.AdditionalPropertyWithSearchVector[[]float32]); ok {
+						if vec, ok := searchVector.([]float32); ok {
+							searchVectorValue.SetSearchVector(vec)
+							searchValue = searchVectorValue
+						} else {
+							return nil, errors.Errorf("extend %s: set search vector unrecongnized type: %T", name, searchVector)
+						}
+					} else if searchVectorValue, ok := value.(modulecapabilities.AdditionalPropertyWithSearchVector[[][]float32]); ok {
+						if vec, ok := searchVector.([][]float32); ok {
+							searchVectorValue.SetSearchVector(vec)
+							searchValue = searchVectorValue
+						} else {
+							return nil, errors.Errorf("extend %s: set search multi vector unrecongnized type: %T", name, searchVector)
+						}
 					}
 					resArray, err := additionalPropertyFn(ctx, toBeExtended, searchValue, nil, argumentModuleParams, cfg)
 					if err != nil {
@@ -827,6 +866,15 @@ func (p *Provider) TargetsFromSearchParam(className string, params interface{}) 
 	return targetVectors, nil
 }
 
+func (p *Provider) IsTargetVectorMultiVector(className, targetVector string) (bool, error) {
+	class, err := p.getClass(className)
+	if err != nil {
+		return false, err
+	}
+	targetModule := p.getModuleNameForTargetVector(class, targetVector)
+	return p.IsMultiVector(targetModule), nil
+}
+
 // VectorFromSearchParam gets a vector for a given argument. This is used in
 // Get { Class() } for example
 func (p *Provider) VectorFromSearchParam(ctx context.Context, className, targetVector, tenant, param string, params interface{},
@@ -840,7 +888,7 @@ func (p *Provider) VectorFromSearchParam(ctx context.Context, className, targetV
 	targetModule := p.getModuleNameForTargetVector(class, targetVector)
 
 	for _, mod := range p.GetAll() {
-		if found, vector, err := vectorFromSearchParam(ctx, class, mod, targetModule, targetVector, tenant, param, params, findVectorFn, p.isModuleNameEqual); found {
+		if found, vector, err := vectorFromSearchParam(ctx, class, mod, targetModule, targetVector, tenant, param, params, findVectorFn, p.isModuleNameEqual, &p.cfg); found {
 			return vector, err
 		}
 	}
@@ -861,7 +909,7 @@ func (p *Provider) MultiVectorFromSearchParam(ctx context.Context, className, ta
 	targetModule := p.getModuleNameForTargetVector(class, targetVector)
 
 	for _, mod := range p.GetAll() {
-		if found, vector, err := vectorFromSearchParam(ctx, class, mod, targetModule, targetVector, tenant, param, params, findVectorFn, p.isModuleNameEqual); found {
+		if found, vector, err := vectorFromSearchParam(ctx, class, mod, targetModule, targetVector, tenant, param, params, findVectorFn, p.isModuleNameEqual, &p.cfg); found {
 			return vector, err
 		}
 	}
@@ -877,7 +925,7 @@ func (p *Provider) CrossClassVectorFromSearchParam(ctx context.Context,
 	findVectorFn modulecapabilities.FindVectorFn[[]float32],
 ) ([]float32, string, error) {
 	for _, mod := range p.GetAll() {
-		if found, vector, targetVector, err := crossClassVectorFromSearchParam(ctx, mod, param, params, findVectorFn, p.getTargetVector); found {
+		if found, vector, targetVector, err := crossClassVectorFromSearchParam(ctx, mod, param, params, findVectorFn, p.getTargetVector, &p.cfg); found {
 			return vector, targetVector, err
 		}
 	}
@@ -893,7 +941,7 @@ func (p *Provider) MultiCrossClassVectorFromSearchParam(ctx context.Context,
 	findVectorFn modulecapabilities.FindVectorFn[[][]float32],
 ) ([][]float32, string, error) {
 	for _, mod := range p.GetAll() {
-		if found, vector, targetVector, err := crossClassVectorFromSearchParam(ctx, mod, param, params, findVectorFn, p.getTargetVector); found {
+		if found, vector, targetVector, err := crossClassVectorFromSearchParam(ctx, mod, param, params, findVectorFn, p.getTargetVector, &p.cfg); found {
 			return vector, targetVector, err
 		}
 	}
@@ -906,6 +954,10 @@ func (p *Provider) getTargetVector(class *models.Class, params interface{}) ([]s
 		return nearParam.GetTargetVectors(), nil
 	}
 	if class != nil {
+		if modelsext.ClassHasLegacyVectorIndex(class) {
+			return []string{""}, nil
+		}
+
 		if len(class.VectorConfig) > 1 {
 			return nil, fmt.Errorf("multiple vectorizers configuration found, please specify target vector name")
 		}
@@ -942,9 +994,9 @@ func (p *Provider) VectorFromInput(ctx context.Context,
 	targetModule := p.getModuleNameForTargetVector(class, targetVector)
 
 	for _, mod := range p.GetAll() {
-		if mod.Name() == targetModule {
+		if p.isModuleNameEqual(mod, targetModule) {
 			if p.shouldIncludeClassArgument(class, mod.Name(), mod.Type(), p.getModuleAltNames(mod)) {
-				if found, vector, err := vectorFromInput[[]float32](ctx, mod, class, input, targetModule); found {
+				if found, vector, err := vectorFromInput[[]float32](ctx, mod, class, input, targetVector, &p.cfg); found {
 					return vector, err
 				}
 			}
@@ -964,9 +1016,9 @@ func (p *Provider) MultiVectorFromInput(ctx context.Context,
 	targetModule := p.getModuleNameForTargetVector(class, targetVector)
 
 	for _, mod := range p.GetAll() {
-		if mod.Name() == targetModule {
+		if p.isModuleNameEqual(mod, targetModule) {
 			if p.shouldIncludeClassArgument(class, mod.Name(), mod.Type(), p.getModuleAltNames(mod)) {
-				if found, vector, err := vectorFromInput[[][]float32](ctx, mod, class, input, targetModule); found {
+				if found, vector, err := vectorFromInput[[][]float32](ctx, mod, class, input, targetVector, &p.cfg); found {
 					return vector, err
 				}
 			}
@@ -1087,4 +1139,13 @@ func (p *Provider) EnabledBackupBackends() []modulecapabilities.BackupBackend {
 		}
 	}
 	return backends
+}
+
+func (p *Provider) UsageEnabled() bool {
+	for _, module := range p.GetAll() {
+		if module.Type() == modulecapabilities.Usage {
+			return true
+		}
+	}
+	return false
 }

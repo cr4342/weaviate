@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -12,14 +12,16 @@
 package parameters
 
 import (
-	"github.com/tailor-inc/graphql/language/ast"
+	"github.com/tailor-platform/graphql/language/ast"
 	"github.com/weaviate/weaviate/usecases/modulecomponents/gqlparser"
 )
 
 type Params struct {
-	ApiEndpoint string
-	Model       string
-	Temperature *float64
+	ApiEndpoint     string
+	Model           string
+	Temperature     *float64
+	Images          []*string
+	ImageProperties []string
 }
 
 func extract(field *ast.ObjectField) interface{} {
@@ -34,6 +36,10 @@ func extract(field *ast.ObjectField) interface{} {
 				out.Model = gqlparser.GetValueAsStringOrEmpty(f)
 			case "temperature":
 				out.Temperature = gqlparser.GetValueAsFloat64(f)
+			case "images":
+				out.Images = gqlparser.GetValueAsStringPtrArray(f)
+			case "imageProperties":
+				out.ImageProperties = gqlparser.GetValueAsStringArray(f)
 			default:
 				// do nothing
 			}

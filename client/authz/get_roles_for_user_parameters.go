@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -25,6 +25,7 @@ import (
 	"github.com/go-openapi/runtime"
 	cr "github.com/go-openapi/runtime/client"
 	"github.com/go-openapi/strfmt"
+	"github.com/go-openapi/swag"
 )
 
 // NewGetRolesForUserParams creates a new GetRolesForUserParams object,
@@ -74,9 +75,21 @@ type GetRolesForUserParams struct {
 
 	/* ID.
 
-	   user name
+	   The name of the user.
 	*/
 	ID string
+
+	/* IncludeFullRoles.
+
+	   Whether to include detailed role information like its assigned permissions.
+	*/
+	IncludeFullRoles *bool
+
+	/* UserType.
+
+	   The type of the user.
+	*/
+	UserType string
 
 	timeout    time.Duration
 	Context    context.Context
@@ -95,7 +108,18 @@ func (o *GetRolesForUserParams) WithDefaults() *GetRolesForUserParams {
 //
 // All values with no default are reset to their zero value.
 func (o *GetRolesForUserParams) SetDefaults() {
-	// no default values defined for this parameter
+	var (
+		includeFullRolesDefault = bool(false)
+	)
+
+	val := GetRolesForUserParams{
+		IncludeFullRoles: &includeFullRolesDefault,
+	}
+
+	val.timeout = o.timeout
+	val.Context = o.Context
+	val.HTTPClient = o.HTTPClient
+	*o = val
 }
 
 // WithTimeout adds the timeout to the get roles for user params
@@ -142,6 +166,28 @@ func (o *GetRolesForUserParams) SetID(id string) {
 	o.ID = id
 }
 
+// WithIncludeFullRoles adds the includeFullRoles to the get roles for user params
+func (o *GetRolesForUserParams) WithIncludeFullRoles(includeFullRoles *bool) *GetRolesForUserParams {
+	o.SetIncludeFullRoles(includeFullRoles)
+	return o
+}
+
+// SetIncludeFullRoles adds the includeFullRoles to the get roles for user params
+func (o *GetRolesForUserParams) SetIncludeFullRoles(includeFullRoles *bool) {
+	o.IncludeFullRoles = includeFullRoles
+}
+
+// WithUserType adds the userType to the get roles for user params
+func (o *GetRolesForUserParams) WithUserType(userType string) *GetRolesForUserParams {
+	o.SetUserType(userType)
+	return o
+}
+
+// SetUserType adds the userType to the get roles for user params
+func (o *GetRolesForUserParams) SetUserType(userType string) {
+	o.UserType = userType
+}
+
 // WriteToRequest writes these params to a swagger request
 func (o *GetRolesForUserParams) WriteToRequest(r runtime.ClientRequest, reg strfmt.Registry) error {
 
@@ -152,6 +198,28 @@ func (o *GetRolesForUserParams) WriteToRequest(r runtime.ClientRequest, reg strf
 
 	// path param id
 	if err := r.SetPathParam("id", o.ID); err != nil {
+		return err
+	}
+
+	if o.IncludeFullRoles != nil {
+
+		// query param includeFullRoles
+		var qrIncludeFullRoles bool
+
+		if o.IncludeFullRoles != nil {
+			qrIncludeFullRoles = *o.IncludeFullRoles
+		}
+		qIncludeFullRoles := swag.FormatBool(qrIncludeFullRoles)
+		if qIncludeFullRoles != "" {
+
+			if err := r.SetQueryParam("includeFullRoles", qIncludeFullRoles); err != nil {
+				return err
+			}
+		}
+	}
+
+	// path param userType
+	if err := r.SetPathParam("userType", o.UserType); err != nil {
 		return err
 	}
 

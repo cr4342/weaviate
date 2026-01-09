@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -15,12 +15,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
+	"github.com/weaviate/weaviate/entities/schema"
 	"github.com/weaviate/weaviate/usecases/auth/authorization"
 
 	"github.com/go-openapi/strfmt"
 	"github.com/weaviate/weaviate/entities/additional"
 	"github.com/weaviate/weaviate/entities/classcache"
+	"github.com/weaviate/weaviate/entities/dto"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema/crossref"
 )
@@ -44,41 +47,48 @@ func (m *Manager) DeleteObjectReference(ctx context.Context, principal *models.P
 	defer m.metrics.DeleteReferenceDec()
 
 	ctx = classcache.ContextWithClassCache(ctx)
+	input.Class = schema.UppercaseClassName(input.Class)
+	input.Class, _ = m.resolveAlias(input.Class)
 
-	if err := m.authorizer.Authorize(principal, authorization.UPDATE, authorization.ShardsData(input.Class, tenant)...); err != nil {
+	// We are fetching the existing object and get to know if the UUID exists
+	if err := m.authorizer.Authorize(ctx, principal, authorization.READ, authorization.ShardsData(input.Class, tenant)...); err != nil {
 		return &Error{err.Error(), StatusForbidden, err}
 	}
-	if err := m.authorizer.Authorize(principal, authorization.READ, authorization.ShardsMetadata(input.Class, tenant)...); err != nil {
+	if err := m.authorizer.Authorize(ctx, principal, authorization.UPDATE, authorization.ShardsData(input.Class, tenant)...); err != nil {
 		return &Error{err.Error(), StatusForbidden, err}
 	}
 
 	deprecatedEndpoint := input.Class == ""
+	// we need to know which collection an object belongs to, so for the deprecated case we first need to fetch the
+	// object from any collection, to then know its collection to check for the correct permissions after wards
 	if deprecatedEndpoint {
-		if err := m.authorizer.Authorize(principal, authorization.READ, authorization.CollectionsData()...); err != nil {
+		if err := m.authorizer.Authorize(ctx, principal, authorization.READ, authorization.CollectionsData()...); err != nil {
 			return &Error{err.Error(), StatusForbidden, err}
 		}
-	}
-
-	beacon, err := crossref.Parse(input.Reference.Beacon.String())
-	if err != nil {
-		return &Error{"cannot parse beacon", StatusBadRequest, err}
-	}
-	if input.Class != "" && beacon.Class == "" {
-		toClass, toBeacon, replace, err := m.autodetectToClass(ctx, principal, input.Class, input.Property, beacon)
+		res, err := m.getObjectFromRepo(ctx, input.Class, input.ID, additional.Properties{}, nil, tenant)
 		if err != nil {
-			return err
+			errnf := ErrNotFound{}
+			if errors.As(err, &errnf) {
+				return &Error{"source object", StatusNotFound, err}
+			} else if errors.As(err, &ErrMultiTenancy{}) {
+				return &Error{"source object", StatusUnprocessableEntity, err}
+			}
+
+			return &Error{"source object", StatusInternalServerError, err}
 		}
-		if replace {
-			input.Reference.Class = toClass
-			input.Reference.Beacon = toBeacon
-		}
-	}
-	if err := m.authorizer.Authorize(principal, authorization.READ, authorization.ShardsMetadata(input.Reference.Class.String(), tenant)...); err != nil {
-		return &Error{err.Error(), StatusForbidden, err}
+		input.Class = res.ClassName
 	}
 
-	res, err := m.getObjectFromRepo(ctx, input.Class, input.ID,
-		additional.Properties{}, nil, tenant)
+	if err := validateReferenceName(input.Class, input.Property); err != nil {
+		return &Error{err.Error(), StatusBadRequest, err}
+	}
+
+	class, schemaVersion, _, typedErr := m.getAuthorizedFromClass(ctx, principal, input.Class)
+	if typedErr != nil {
+		return typedErr
+	}
+
+	res, err := m.getObjectFromRepo(ctx, input.Class, input.ID, additional.Properties{}, nil, tenant)
 	if err != nil {
 		errnf := ErrNotFound{}
 		if errors.As(err, &errnf) {
@@ -89,16 +99,23 @@ func (m *Manager) DeleteObjectReference(ctx context.Context, principal *models.P
 
 		return &Error{"source object", StatusInternalServerError, err}
 	}
-	input.Class = res.ClassName
 
-	unlock, err := m.locks.LockSchema()
+	beacon, err := crossref.Parse(input.Reference.Beacon.String())
 	if err != nil {
-		return &Error{"cannot lock", StatusInternalServerError, err}
+		return &Error{"cannot parse beacon", StatusBadRequest, err}
 	}
-	defer unlock()
+	if input.Class != "" && beacon.Class == "" {
+		toClass, toBeacon, replace, err := m.autodetectToClass(class, input.Property, beacon)
+		if err != nil {
+			return err
+		}
+		if replace {
+			input.Reference.Class = toClass
+			input.Reference.Beacon = toBeacon
+		}
+	}
 
-	class, schemaVersion, err := input.validate(ctx, principal, m.schemaManager)
-	if err != nil {
+	if err := input.validateSchema(class); err != nil {
 		if deprecatedEndpoint { // for backward comp reasons
 			return &Error{"bad inputs deprecated", StatusNotFound, err}
 		}
@@ -128,7 +145,11 @@ func (m *Manager) DeleteObjectReference(ctx context.Context, principal *models.P
 		}
 	}
 
-	err = m.vectorRepo.PutObject(ctx, obj, res.Vector, res.Vectors, repl, schemaVersion)
+	vectors, multiVectors, err := dto.GetVectors(res.Vectors)
+	if err != nil {
+		return &Error{"repo.putobject", StatusInternalServerError, fmt.Errorf("cannot get vectors: %w", err)}
+	}
+	err = m.vectorRepo.PutObject(ctx, obj, res.Vector, vectors, multiVectors, repl, schemaVersion)
 	if err != nil {
 		return &Error{"repo.putobject", StatusInternalServerError, err}
 	}
@@ -140,26 +161,13 @@ func (m *Manager) DeleteObjectReference(ctx context.Context, principal *models.P
 	return nil
 }
 
-func (req *DeleteReferenceInput) validate(
-	ctx context.Context,
-	principal *models.Principal,
-	sm schemaManager,
-) (*models.Class, uint64, error) {
-	if err := validateReferenceName(req.Class, req.Property); err != nil {
-		return nil, 0, err
-	}
-
-	vclasses, err := sm.GetCachedClass(ctx, principal, req.Class)
-	if err != nil {
-		return nil, 0, err
-	}
-	vclass := vclasses[req.Class]
-	return vclass.Class, vclass.Version, validateReferenceSchema(sm, vclass.Class, req.Property)
+func (req *DeleteReferenceInput) validateSchema(class *models.Class) error {
+	return validateReferenceSchema(class, req.Property)
 }
 
 // removeReference removes ref from object obj with property prop.
 // It returns ok (removal took place) and an error message
-func removeReference(obj *models.Object, prop string, ref *models.SingleRef) (ok bool, errmsg string) {
+func removeReference(obj *models.Object, prop string, remove *models.SingleRef) (ok bool, errmsg string) {
 	properties := obj.Properties.(map[string]interface{})
 	if properties == nil || properties[prop] == nil {
 		return false, ""
@@ -167,15 +175,16 @@ func removeReference(obj *models.Object, prop string, ref *models.SingleRef) (ok
 
 	refs, ok := properties[prop].(models.MultipleRef)
 	if !ok {
-		return false, "source list is not well formed"
+		return false, fmt.Sprintf("property %s of type %T is not a valid cross-reference", prop, refs)
 	}
 
-	newrefs := make(models.MultipleRef, 0, len(refs))
-	for _, r := range refs {
-		if r.Beacon != ref.Beacon {
-			newrefs = append(newrefs, r)
+	var removed bool
+	properties[prop] = slices.DeleteFunc(refs, func(ref *models.SingleRef) bool {
+		if ref.Beacon == remove.Beacon {
+			removed = removed || true
+			return true
 		}
-	}
-	properties[prop] = newrefs
-	return len(refs) != len(newrefs), ""
+		return false
+	})
+	return removed, ""
 }

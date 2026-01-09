@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -24,6 +24,7 @@ import (
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+
 	"github.com/weaviate/weaviate/entities/backup"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/usecases/auth/authorization"
@@ -107,6 +108,7 @@ func TestSchedulerValidateCreateBackup(t *testing.T) {
 
 	t.Run("GetMetadataFails", func(t *testing.T) {
 		fs := newFakeScheduler(nil)
+		fs.selector.On("ListClasses", ctx).Return([]string{cls})
 		fs.selector.On("Backupable", ctx, []string{cls}).Return(nil)
 		fs.backend.On("HomeDir", mock.Anything, mock.Anything, mock.Anything).Return(path)
 		fs.backend.On("GetObject", ctx, id, GlobalBackupFile).Return(nil, errors.New("can not be read"))
@@ -125,6 +127,7 @@ func TestSchedulerValidateCreateBackup(t *testing.T) {
 	})
 	t.Run("MetadataNotFound", func(t *testing.T) {
 		fs := newFakeScheduler(nil)
+		fs.selector.On("ListClasses", ctx).Return([]string{cls})
 		fs.selector.On("Backupable", ctx, []string{cls}).Return(nil)
 		fs.backend.On("HomeDir", mock.Anything, mock.Anything, mock.Anything).Return(path)
 		bytes := marshalMeta(backup.BackupDescriptor{ID: id})
@@ -317,6 +320,7 @@ func TestSchedulerCreateBackup(t *testing.T) {
 
 		fs := newFakeScheduler(newFakeNodeResolver([]string{node}))
 		// first
+		fs.selector.On("ListClasses", ctx).Return([]string{cls})
 		fs.selector.On("Backupable", ctx, req1.Include).Return(nil)
 		fs.selector.On("Shards", ctx, cls).Return([]string{node}, nil)
 
@@ -328,6 +332,7 @@ func TestSchedulerCreateBackup(t *testing.T) {
 		fs.client.On("Commit", any, node, sReq).Return(nil)
 		fs.client.On("Status", any, node, sReq).Return(sresp, nil)
 		fs.backend.On("PutObject", any, backupID, GlobalBackupFile, any).Return(nil).Twice()
+		fs.backend.On("GetObject", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil, backup.ErrNotFound{})
 		m := fs.scheduler()
 		resp1, err := m.Backup(ctx, nil, &req1)
 		assert.Nil(t, err)
@@ -367,6 +372,7 @@ func TestSchedulerCreateBackup(t *testing.T) {
 	t.Run("InitMetadata", func(t *testing.T) {
 		classes := []string{cls}
 		fs := newFakeScheduler(nil)
+		fs.selector.On("ListClasses", ctx).Return(classes)
 		fs.selector.On("Backupable", ctx, classes).Return(nil)
 		fs.backend.On("HomeDir", mock.Anything, mock.Anything, mock.Anything).Return(path)
 		fs.backend.On("GetObject", ctx, backupID, GlobalBackupFile).Return(nil, backup.NewErrNotFound(errors.New("not found")))
@@ -387,6 +393,7 @@ func TestSchedulerCreateBackup(t *testing.T) {
 
 	t.Run("Success", func(t *testing.T) {
 		fs := newFakeScheduler(newFakeNodeResolver([]string{node}))
+		fs.selector.On("ListClasses", ctx).Return([]string{cls})
 		fs.selector.On("Backupable", ctx, req.Include).Return(nil)
 		fs.selector.On("Shards", ctx, cls).Return([]string{node}, nil)
 
@@ -399,6 +406,9 @@ func TestSchedulerCreateBackup(t *testing.T) {
 		fs.client.On("Commit", any, node, sReq).Return(nil)
 		fs.client.On("Status", any, node, sReq).Return(sresp, nil)
 		fs.backend.On("PutObject", any, backupID, GlobalBackupFile, any).Return(nil).Twice()
+		bytes := marshalMeta(backup.BackupDescriptor{Status: string(backup.Success)})
+		fs.backend.On("GetObject", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(bytes, nil)
+
 		s := fs.scheduler()
 		resp, err := s.Backup(ctx, nil, &req)
 		assert.Nil(t, err)
@@ -418,8 +428,8 @@ func TestSchedulerCreateBackup(t *testing.T) {
 				break
 			}
 		}
-		assert.Equal(t, fs.backend.glMeta.Status, backup.Success)
-		assert.Equal(t, fs.backend.glMeta.Error, "")
+		assert.Equal(t, backup.Success, fs.backend.glMeta.Status)
+		assert.Equal(t, "", fs.backend.glMeta.Error)
 	})
 }
 
@@ -508,7 +518,7 @@ func TestSchedulerRestoration(t *testing.T) {
 		fs.client.On("Status", any, nodeB, sReq).Return(sresp, nil).After(time.Minute)
 
 		s := fs.scheduler()
-		resp, err := s.Restore(ctx, nil, &req1)
+		resp, err := s.Restore(ctx, nil, &req1, false)
 		assert.Nil(t, err)
 		status1 := string(backup.Started)
 		want1 := &models.BackupRestoreResponse{
@@ -520,7 +530,7 @@ func TestSchedulerRestoration(t *testing.T) {
 		}
 		assert.Equal(t, resp, want1)
 
-		resp, err = s.Restore(ctx, nil, &req1)
+		resp, err = s.Restore(ctx, nil, &req1, false)
 		assert.NotNil(t, err)
 		assert.Contains(t, err.Error(), "already in progress")
 		assert.IsType(t, backup.ErrUnprocessable{}, err)
@@ -551,7 +561,7 @@ func TestSchedulerRestoration(t *testing.T) {
 			fs.client.On("Status", any, nodeB, sReq).Return(sresp, nil)
 			fs.backend.On("PutObject", any, backupID, GlobalRestoreFile, any).Return(nil).Twice()
 			s := fs.scheduler()
-			resp, err := s.Restore(ctx, nil, &req)
+			resp, err := s.Restore(ctx, nil, &req, false)
 			assert.Nil(t, err)
 			status1 := string(backup.Started)
 			want1 := &models.BackupRestoreResponse{
@@ -620,7 +630,7 @@ func TestSchedulerRestoreRequestValidation(t *testing.T) {
 			ID:      id,
 			Include: []string{cls},
 			Exclude: []string{cls},
-		})
+		}, false)
 		assert.NotNil(t, err)
 	})
 
@@ -630,7 +640,7 @@ func TestSchedulerRestoreRequestValidation(t *testing.T) {
 			ID:      id,
 			Include: []string{"C1", "C2", "C1"},
 			Exclude: []string{},
-		})
+		}, false)
 		assert.NotNil(t, err)
 		assert.ErrorContains(t, err, "C1")
 	})
@@ -643,7 +653,7 @@ func TestSchedulerRestoreRequestValidation(t *testing.T) {
 			ID:      id,
 			Include: []string{cls},
 			Exclude: []string{},
-		})
+		}, false)
 		assert.NotNil(t, err)
 		assert.Contains(t, err.Error(), backendName)
 	})
@@ -655,7 +665,7 @@ func TestSchedulerRestoreRequestValidation(t *testing.T) {
 		fs.backend.On("GetObject", ctx, id, BackupFile).Return(nil, backup.ErrNotFound{})
 
 		fs.backend.On("HomeDir", mock.Anything, mock.Anything, mock.Anything).Return(path)
-		_, err := fs.scheduler().Restore(ctx, nil, req)
+		_, err := fs.scheduler().Restore(ctx, nil, req, false)
 		if err == nil || !strings.Contains(err.Error(), "find") {
 			t.Errorf("must return an error if it fails to get meta data: %v", err)
 		}
@@ -665,8 +675,8 @@ func TestSchedulerRestoreRequestValidation(t *testing.T) {
 		fs.backend.On("GetObject", ctx, id, GlobalBackupFile).Return(nil, backup.ErrNotFound{})
 		fs.backend.On("GetObject", ctx, id, BackupFile).Return(nil, backup.ErrNotFound{})
 
-		_, err = fs.scheduler().Restore(ctx, nil, req)
-		if _, ok := err.(backup.ErrNotFound); !ok {
+		_, err = fs.scheduler().Restore(ctx, nil, req, false)
+		if !errors.As(err, &backup.ErrNotFound{}) {
 			t.Errorf("must return an error if meta data doesn't exist: %v", err)
 		}
 	})
@@ -676,7 +686,7 @@ func TestSchedulerRestoreRequestValidation(t *testing.T) {
 		bytes := marshalMeta(backup.BackupDescriptor{ID: id, Status: string(backup.Failed)})
 		fs.backend.On("GetObject", ctx, id, GlobalBackupFile).Return(bytes, nil)
 		fs.backend.On("HomeDir", mock.Anything, mock.Anything, mock.Anything).Return(path)
-		_, err := fs.scheduler().Restore(ctx, nil, req)
+		_, err := fs.scheduler().Restore(ctx, nil, req, false)
 		assert.NotNil(t, err)
 		assert.Contains(t, err.Error(), backup.Failed)
 		assert.IsType(t, backup.ErrUnprocessable{}, err)
@@ -699,7 +709,7 @@ func TestSchedulerRestoreRequestValidation(t *testing.T) {
 		bytes := marshalCoordinatorMeta(meta)
 		fs.backend.On("GetObject", ctx, id, GlobalBackupFile).Return(bytes, nil)
 		fs.backend.On("HomeDir", mock.Anything, mock.Anything, mock.Anything).Return(path)
-		_, err := fs.scheduler().Restore(ctx, nil, req)
+		_, err := fs.scheduler().Restore(ctx, nil, req, false)
 		assert.NotNil(t, err)
 		assert.Contains(t, err.Error(), errMsgHigherVersion)
 		assert.IsType(t, backup.ErrUnprocessable{}, err)
@@ -710,7 +720,7 @@ func TestSchedulerRestoreRequestValidation(t *testing.T) {
 		bytes := marshalMeta(backup.BackupDescriptor{ID: id, Status: string(backup.Success)})
 		fs.backend.On("GetObject", ctx, id, GlobalBackupFile).Return(bytes, nil)
 		fs.backend.On("HomeDir", mock.Anything, mock.Anything, mock.Anything).Return(path)
-		_, err := fs.scheduler().Restore(ctx, nil, req)
+		_, err := fs.scheduler().Restore(ctx, nil, req, false)
 		assert.NotNil(t, err)
 		assert.IsType(t, backup.ErrUnprocessable{}, err)
 		assert.Contains(t, err.Error(), "corrupted")
@@ -722,7 +732,7 @@ func TestSchedulerRestoreRequestValidation(t *testing.T) {
 		bytes := marshalMeta(backup.BackupDescriptor{ID: "123", Status: string(backup.Success)})
 		fs.backend.On("GetObject", ctx, id, GlobalBackupFile).Return(bytes, nil)
 		fs.backend.On("HomeDir", mock.Anything, mock.Anything, mock.Anything).Return(path)
-		_, err := fs.scheduler().Restore(ctx, nil, req)
+		_, err := fs.scheduler().Restore(ctx, nil, req, false)
 		assert.NotNil(t, err)
 		assert.IsType(t, backup.ErrUnprocessable{}, err)
 		assert.Contains(t, err.Error(), "wrong backup file")
@@ -734,7 +744,7 @@ func TestSchedulerRestoreRequestValidation(t *testing.T) {
 		bytes := marshalCoordinatorMeta(meta)
 		fs.backend.On("GetObject", ctx, id, GlobalBackupFile).Return(bytes, nil)
 		fs.backend.On("HomeDir", mock.Anything, mock.Anything, mock.Anything).Return(path)
-		_, err := fs.scheduler().Restore(ctx, nil, &BackupRequest{ID: id, Include: []string{"unknown"}})
+		_, err := fs.scheduler().Restore(ctx, nil, &BackupRequest{ID: id, Include: []string{"unknown"}}, false)
 		assert.NotNil(t, err)
 		assert.Contains(t, err.Error(), "unknown")
 	})
@@ -745,9 +755,164 @@ func TestSchedulerRestoreRequestValidation(t *testing.T) {
 		bytes := marshalCoordinatorMeta(meta)
 		fs.backend.On("GetObject", ctx, id, GlobalBackupFile).Return(bytes, nil)
 		fs.backend.On("HomeDir", mock.Anything, mock.Anything, mock.Anything).Return(path)
-		_, err := fs.scheduler().Restore(ctx, nil, &BackupRequest{ID: id, Exclude: []string{cls}})
+		_, err := fs.scheduler().Restore(ctx, nil, &BackupRequest{ID: id, Exclude: []string{cls}}, false)
 		assert.NotNil(t, err)
 		assert.Contains(t, err.Error(), cls)
+	})
+}
+
+func TestSchedulerList(t *testing.T) {
+	t.Parallel()
+	var (
+		backendName         = "s3"
+		ctx                 = context.Background()
+		backupID1           = "backup-1"
+		backupID2           = "backup-2"
+		cls1                = "Class1"
+		cls2                = "Class2"
+		defaultListOrdering = func(s string) *string { return &s }("desc")
+	)
+
+	t.Run("BackendNotFound", func(t *testing.T) {
+		fs := newFakeScheduler(nil)
+		fs.backendErr = ErrAny
+		_, err := fs.scheduler().List(ctx, nil, backendName, defaultListOrdering)
+		assert.NotNil(t, err)
+	})
+
+	t.Run("AllBackupsFails", func(t *testing.T) {
+		fs := newFakeScheduler(nil)
+		fs.backend.On("AllBackups", mock.Anything).Return(nil, ErrAny)
+		_, err := fs.scheduler().List(ctx, nil, backendName, defaultListOrdering)
+		assert.NotNil(t, err)
+		assert.Equal(t, ErrAny, err)
+	})
+
+	t.Run("Success", func(t *testing.T) {
+		fs := newFakeScheduler(nil)
+		backups := []*backup.DistributedBackupDescriptor{
+			{
+				ID:     backupID1,
+				Status: backup.Success,
+				Nodes: map[string]*backup.NodeDescriptor{
+					"node1": {Classes: []string{cls1}},
+				},
+				PreCompressionSizeBytes: 16106127360, // 15 GB
+			},
+			{
+				ID:     backupID2,
+				Status: backup.Failed,
+				Nodes: map[string]*backup.NodeDescriptor{
+					"node2": {Classes: []string{cls2}},
+				},
+				PreCompressionSizeBytes: 2147483648, // 2 GB
+			},
+		}
+		fs.backend.On("AllBackups", mock.Anything).Return(backups, nil)
+
+		resp, err := fs.scheduler().List(ctx, nil, backendName, defaultListOrdering)
+		assert.Nil(t, err)
+		assert.NotNil(t, resp)
+		assert.Len(t, *resp, 2)
+
+		// Check first backup
+		assert.Equal(t, backupID1, (*resp)[0].ID)
+		assert.Equal(t, string(backup.Success), (*resp)[0].Status)
+		assert.Equal(t, []string{cls1}, (*resp)[0].Classes)
+		assert.Equal(t, float64(15), (*resp)[0].Size)
+
+		// Check second backup
+		assert.Equal(t, backupID2, (*resp)[1].ID)
+		assert.Equal(t, string(backup.Failed), (*resp)[1].Status)
+		assert.Equal(t, []string{cls2}, (*resp)[1].Classes)
+		assert.Equal(t, float64(2), (*resp)[1].Size)
+	})
+
+	t.Run("EmptyList", func(t *testing.T) {
+		fs := newFakeScheduler(nil)
+		fs.backend.On("AllBackups", mock.Anything).Return([]*backup.DistributedBackupDescriptor{}, nil)
+
+		resp, err := fs.scheduler().List(ctx, nil, backendName, defaultListOrdering)
+		assert.Nil(t, err)
+		assert.NotNil(t, resp)
+		assert.Len(t, *resp, 0)
+	})
+
+	t.Run("SortedList", func(t *testing.T) {
+		timestamp := time.Now()
+
+		fs := newFakeScheduler(nil)
+		backups := []*backup.DistributedBackupDescriptor{
+			{
+				ID:                      "mock-backup-0",
+				Status:                  backup.Success,
+				PreCompressionSizeBytes: 100,
+				StartedAt:               timestamp.Add(-5 * time.Minute),
+			},
+			{
+				ID:                      "mock-backup-4",
+				Status:                  backup.Started,
+				PreCompressionSizeBytes: 10,
+				StartedAt:               timestamp.Add(-1 * time.Minute),
+			},
+			{
+				ID:                      "mock-backup-2",
+				Status:                  backup.Failed,
+				PreCompressionSizeBytes: 0,
+				StartedAt:               timestamp.Add(-3 * time.Minute),
+			},
+			{
+				ID:                      "mock-backup-1",
+				Status:                  backup.Failed,
+				PreCompressionSizeBytes: 0,
+				StartedAt:               timestamp.Add(-4 * time.Minute),
+			},
+			{
+				ID:                      "mock-backup-3",
+				Status:                  backup.Success,
+				PreCompressionSizeBytes: 120,
+				StartedAt:               timestamp.Add(-2 * time.Minute),
+			},
+		}
+		fs.backend.On("AllBackups", mock.Anything).Return(backups, nil)
+
+		t.Run("return results sorted by default (desc)", func(t *testing.T) {
+			resp, err := fs.scheduler().List(ctx, nil, backendName, defaultListOrdering)
+			assert.Nil(t, err)
+			assert.NotNil(t, resp)
+			assert.Len(t, *resp, 5)
+
+			expectedOrder := []string{
+				"mock-backup-4",
+				"mock-backup-3",
+				"mock-backup-2",
+				"mock-backup-1",
+				"mock-backup-0",
+			}
+
+			for i, backup := range *resp {
+				assert.Equal(t, expectedOrder[i], backup.ID, "backups are not in expected order")
+			}
+		})
+
+		t.Run("return results sorted (asc)", func(t *testing.T) {
+			resp, err := fs.scheduler().List(ctx, nil, backendName, func(s string) *string { return &s }("asc"))
+			assert.Nil(t, err)
+			assert.NotNil(t, resp)
+			assert.Len(t, *resp, 5)
+
+			expectedOrder := []string{
+				"mock-backup-0",
+				"mock-backup-1",
+				"mock-backup-2",
+				"mock-backup-3",
+				"mock-backup-4",
+			}
+
+			for i, backup := range *resp {
+				assert.Equal(t, expectedOrder[i], backup.ID, "backups are not in expected order")
+			}
+		})
 	})
 }
 
@@ -842,5 +1007,65 @@ func TestCancellingBackup(t *testing.T) {
 		assert.NotNil(t, err)
 		assert.Equal(t, fmt.Sprintf("backup %q already succeeded", backupID), err.Error())
 		fakeScheduler.backend.AssertExpectations(t)
+	})
+}
+
+func TestWildcardExpansion(t *testing.T) {
+	t.Parallel()
+
+	t.Run("MatchesWildcard", func(t *testing.T) {
+		tests := []struct {
+			pattern   string
+			className string
+			expected  bool
+		}{
+			{"data-202212*", "data-20221223", true},
+			{"data-202212*", "data-20221122", false},
+			{"data-*", "data-20221223", true},
+			{"*-December", "Backup-December", true},
+			{"Class?", "ClassA", true},
+			{"Class?", "ClassAB", false},
+			{"ExactMatch", "ExactMatch", true},
+			{"ExactMatch", "NotMatch", false},
+		}
+		for _, tc := range tests {
+			got := matchesWildcard(tc.pattern, tc.className)
+			assert.Equal(t, tc.expected, got, "pattern=%s class=%s", tc.pattern, tc.className)
+		}
+	})
+
+	t.Run("ExpandWildcards", func(t *testing.T) {
+		candidates := []string{
+			"data-20221122",
+			"data-20221223",
+			"data-20221224",
+			"data-20221225",
+			"Article",
+			"Blog",
+		}
+
+		tests := []struct {
+			patterns []string
+			expected []string
+		}{
+			// Empty patterns returns empty
+			{[]string{}, []string{}},
+			// Exact match, no wildcards
+			{[]string{"Article"}, []string{"Article"}},
+			// Wildcard matching December dates
+			{[]string{"data-202212*"}, []string{"data-20221223", "data-20221224", "data-20221225"}},
+			// Wildcard matching all data classes
+			{[]string{"data-*"}, []string{"data-20221122", "data-20221223", "data-20221224", "data-20221225"}},
+			// Mixed: exact and wildcard
+			{[]string{"Article", "data-202212*"}, []string{"Article", "data-20221223", "data-20221224", "data-20221225"}},
+			// Pattern that matches nothing (stays as-is for non-wildcard)
+			{[]string{"NonExistent"}, []string{"NonExistent"}},
+			// Wildcard that matches nothing returns empty for that pattern
+			{[]string{"nothing-*"}, []string{}},
+		}
+		for _, tc := range tests {
+			got := expandWildcards(tc.patterns, candidates)
+			assert.ElementsMatch(t, tc.expected, got, "patterns=%v", tc.patterns)
+		}
 	})
 }

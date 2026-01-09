@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,16 +14,7 @@ package roaringset
 import (
 	"sync"
 
-	"github.com/sirupsen/logrus"
-	"github.com/weaviate/weaviate/entities/concurrency"
-	enterrors "github.com/weaviate/weaviate/entities/errors"
-
 	"github.com/weaviate/sroar"
-)
-
-var (
-	prefillBufferSize  = 65_536
-	prefillMaxRoutines = 4
 )
 
 func NewBitmap(values ...uint64) *sroar.Bitmap {
@@ -53,160 +44,115 @@ func Condense(bm *sroar.Bitmap) *sroar.Bitmap {
 	return condensed
 }
 
-// NewInvertedBitmap creates a bitmap that as all IDs filled from 0 to maxVal.
-// Then the source bitmap is subtracted (AndNot) from the all-ids bitmap,
-// resulting in a bitmap containing all ids from 0 to maxVal except the ones
-// that were set on the source.
-func NewInvertedBitmap(source *sroar.Bitmap, maxVal uint64, logger logrus.FieldLogger) *sroar.Bitmap {
-	bm := NewBitmapPrefill(maxVal, logger)
-	bm.AndNot(source)
-	return bm
-}
+// defaultIdIncrement  is the amount of bits greater than <maxId>
+// to reduce the amount of times BitmapFactory has to reallocate.
+const defaultIdIncrement = uint64(1024)
 
-// Creates prefilled bitmap with values from 0 to maxVal (included).
-//
-// It is designed to be more performant both
-// time-wise (compared to Set/SetMany)
-// and memory-wise (compared to FromSortedList accepting entire slice of elements)
-// Method creates multiple small bitmaps using FromSortedList (slice is reusable)
-// and ORs them together to get final bitmap.
-// For maxVal > prefillBufferSize (65_536) and multiple CPUs available task is performed
-// by up to prefillMaxRoutines (4) goroutines.
-func NewBitmapPrefill(maxVal uint64, logger logrus.FieldLogger) *sroar.Bitmap {
-	routinesLimit := concurrency.NoMoreThanNUMCPU(prefillMaxRoutines)
-	if routinesLimit == 1 || maxVal <= uint64(prefillBufferSize) {
-		return newBitmapPrefillSequential(maxVal)
-	}
-	return newBitmapPrefillParallel(maxVal, routinesLimit, logger)
-}
+type MaxIdGetterFunc func() uint64
 
-func newBitmapPrefillSequential(maxVal uint64) *sroar.Bitmap {
-	inc := uint64(prefillBufferSize)
-	buf := make([]uint64, prefillBufferSize)
-	finalBM := sroar.NewBitmap()
-
-	for i := uint64(0); i <= maxVal; i += inc {
-		j := uint64(0)
-		for ; j < inc && i+j <= maxVal; j++ {
-			buf[j] = i + j
-		}
-		finalBM.Or(sroar.FromSortedList(buf[:j]))
-	}
-	return finalBM
-}
-
-func newBitmapPrefillParallel(maxVal uint64, routinesLimit int, logger logrus.FieldLogger) *sroar.Bitmap {
-	inc := uint64(prefillBufferSize / routinesLimit)
-	lock := new(sync.Mutex)
-	ch := make(chan uint64, routinesLimit)
-	wg := new(sync.WaitGroup)
-	wg.Add(routinesLimit)
-	finalBM := sroar.NewBitmap()
-
-	for r := 0; r < routinesLimit; r++ {
-		f := func() {
-			buf := make([]uint64, inc)
-
-			for i := range ch {
-				j := uint64(0)
-				for ; j < inc && i+j <= maxVal; j++ {
-					buf[j] = i + j
-				}
-				bm := sroar.FromSortedList(buf[:j])
-
-				lock.Lock()
-				finalBM.Or(bm)
-				lock.Unlock()
-			}
-			wg.Done()
-		}
-		enterrors.GoWrapper(f, logger)
-	}
-
-	for i := uint64(0); i <= maxVal; i += inc {
-		ch <- i
-	}
-	close(ch)
-	wg.Wait()
-	return finalBM
-}
-
-type MaxValGetterFunc func() uint64
-
-const (
-	// DefaultBufferIncrement  is the amount of bits greater than <maxVal>
-	// to reduce the amount of times BitmapFactory has to reallocate.
-	DefaultBufferIncrement = uint64(100)
-)
-
-// BitmapFactory exists to prevent an expensive call to
-// NewBitmapPrefill each time NewInvertedBitmap is invoked
+// BitmapFactory exists to provide prefilled bitmaps using pool (reducing allocation of memory)
+// and favor cloning (faster) over prefilling bitmap from scratch each time bitmap is requested
 type BitmapFactory struct {
-	bitmap        *sroar.Bitmap
-	maxValGetter  MaxValGetterFunc
-	currentMaxVal uint64
-	lock          sync.RWMutex
+	bufPool        BitmapBufPool
+	maxIdGetter    MaxIdGetterFunc
+	lock           *sync.RWMutex
+	prefilled      *sroar.Bitmap
+	prefilledMaxId uint64
 }
 
-func NewBitmapFactory(maxValGetter MaxValGetterFunc, logger logrus.FieldLogger) *BitmapFactory {
-	maxVal := maxValGetter() + DefaultBufferIncrement
+func NewBitmapFactory(bufPool BitmapBufPool, maxIdGetter MaxIdGetterFunc) *BitmapFactory {
+	prefilledMaxId := maxIdGetter() + defaultIdIncrement
+
 	return &BitmapFactory{
-		bitmap:        NewBitmapPrefill(maxVal, logger),
-		maxValGetter:  maxValGetter,
-		currentMaxVal: maxVal,
+		bufPool:        bufPool,
+		maxIdGetter:    maxIdGetter,
+		lock:           new(sync.RWMutex),
+		prefilled:      sroar.Prefill(prefilledMaxId),
+		prefilledMaxId: prefilledMaxId,
 	}
 }
 
 // GetBitmap returns a prefilled bitmap, which is cloned from a shared internal.
 // This method is safe to call concurrently. The purpose behind sharing an
-// internal bitmap, is that a Clone() operation is much cheaper than prefilling
-// a map up to <maxDocID> elements is an expensive operation, and this way we
-// only have to do it once.
-func (bmf *BitmapFactory) GetBitmap() *sroar.Bitmap {
-	bmf.lock.RLock()
-	maxVal := bmf.maxValGetter()
+// internal bitmap, is that a Clone() operation is cheaper than prefilling
+// a bitmap up to <maxDocID>
+func (bmf *BitmapFactory) GetBitmap() (cloned *sroar.Bitmap, release func()) {
+	var maxId, prefilledMaxId uint64
 
-	// We don't need to expand, maxVal is unchanged
-	{
-		if maxVal <= bmf.currentMaxVal {
-			cloned := bmf.bitmap.Clone()
-			bmf.lock.RUnlock()
-			return cloned
+	cloned, release = func() (*sroar.Bitmap, func()) {
+		bmf.lock.RLock()
+		defer bmf.lock.RUnlock()
+
+		maxId = bmf.maxIdGetter()
+		prefilledMaxId = bmf.prefilledMaxId
+
+		// No need to expand, maxId is included
+		if maxId <= prefilledMaxId {
+			return bmf.bufPool.CloneToBuf(bmf.prefilled)
 		}
-	}
+		return nil, nil
+	}()
 
-	bmf.lock.RUnlock()
+	if cloned == nil {
+		cloned, release = func() (*sroar.Bitmap, func()) {
+			bmf.lock.Lock()
+			defer bmf.lock.Unlock()
+
+			maxId = bmf.maxIdGetter()
+			prefilledMaxId = bmf.prefilledMaxId
+
+			// 2nd check to ensure bitmap wasn't expanded by
+			// concurrent request white waiting for write lock
+			if maxId <= prefilledMaxId {
+				return bmf.bufPool.CloneToBuf(bmf.prefilled)
+			}
+
+			// expand bitmap with additional ids
+			prefilledMaxId = maxId + defaultIdIncrement
+			bmf.prefilled.FillUp(prefilledMaxId)
+			bmf.prefilledMaxId = prefilledMaxId
+			return bmf.bufPool.CloneToBuf(bmf.prefilled)
+		}()
+	}
+	cloned.RemoveRange(maxId+1, prefilledMaxId+1)
+	return cloned, release
+}
+
+func (bmf *BitmapFactory) Remove(ids *sroar.Bitmap) {
 	bmf.lock.Lock()
 	defer bmf.lock.Unlock()
 
-	// 2nd check to ensure bitmap wasn't expanded by
-	// concurrent request white waiting for write lock
-	{
-		maxVal = bmf.maxValGetter()
-		if maxVal <= bmf.currentMaxVal {
-			return bmf.bitmap.Clone()
-		}
-	}
-
-	// maxVal has grown to exceed even the buffer,
-	// time to expand
-	{
-		length := maxVal + DefaultBufferIncrement - bmf.currentMaxVal
-		list := make([]uint64, length)
-		for i := uint64(0); i < length; i++ {
-			list[i] = bmf.currentMaxVal + i + 1
-		}
-
-		bmf.bitmap.Or(sroar.FromSortedList(list))
-		bmf.currentMaxVal = maxVal + DefaultBufferIncrement
-	}
-
-	return bmf.bitmap.Clone()
+	bmf.prefilled.AndNot(ids)
 }
 
-// ActualMaxVal returns the highest value in the bitmap not including the buffer
-func (bmf *BitmapFactory) ActualMaxVal() uint64 {
-	bmf.lock.RLock()
-	defer bmf.lock.RUnlock()
-	return bmf.maxValGetter()
+// ----------------------------------------------------------------------------
+
+type Iterator struct {
+	bm      *sroar.Bitmap
+	it      *sroar.Iterator
+	started bool
+}
+
+func NewIterator(bm *sroar.Bitmap) *Iterator {
+	return &Iterator{
+		bm:      bm,
+		it:      bm.NewIterator(),
+		started: false,
+	}
+}
+
+func (it *Iterator) Next() (val uint64, ok bool) {
+	val = it.it.Next()
+
+	if !it.started {
+		it.started = true
+		return val, val != 0 || !it.bm.IsEmpty()
+	}
+	return val, val != 0
+}
+
+func (it *Iterator) Reset() *Iterator {
+	it.started = false
+	it.it = it.bm.NewIterator()
+	return it
 }

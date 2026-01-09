@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -28,6 +28,8 @@ func testGenerativeGoogle(rest, grpc, gcpProject, generativeGoogle string) func(
 	return func(t *testing.T) {
 		helper.SetupClient(rest)
 		helper.SetupGRPCClient(t, grpc)
+		// Define path to test/helper/sample-schema/planets/data folder
+		dataFolderPath := "../../../test/helper/sample-schema/planets/data"
 		// Data
 		data := planets.Planets
 		// Define class
@@ -39,7 +41,7 @@ func testGenerativeGoogle(rest, grpc, gcpProject, generativeGoogle string) func(
 						"properties":         []interface{}{"description"},
 						"vectorizeClassName": false,
 						"projectId":          gcpProject,
-						"modelId":            "textembedding-gecko@001",
+						"modelId":            "text-embedding-005",
 					},
 				},
 				VectorIndexType: "flat",
@@ -51,69 +53,29 @@ func testGenerativeGoogle(rest, grpc, gcpProject, generativeGoogle string) func(
 			frequencyPenalty   *float64
 			presencePenalty    *float64
 			absentModuleConfig bool
+			withImages         bool
 		}{
 			{
-				name:             "chat-bison",
-				generativeModel:  "chat-bison",
+				name:             "gemini-2.0-flash-lite-001",
+				generativeModel:  "gemini-2.0-flash-lite-001",
 				frequencyPenalty: grpchelper.ToPtr(0.5),
 				presencePenalty:  grpchelper.ToPtr(0.5),
 			},
 			{
-				name:             "chat-bison-32k",
-				generativeModel:  "chat-bison-32k",
+				name:             "gemini-2.0-flash-001",
+				generativeModel:  "gemini-2.0-flash-001",
 				frequencyPenalty: grpchelper.ToPtr(0.5),
 				presencePenalty:  grpchelper.ToPtr(0.5),
-			},
-			{
-				name:             "chat-bison@002",
-				generativeModel:  "chat-bison@002",
-				frequencyPenalty: grpchelper.ToPtr(0.5),
-				presencePenalty:  grpchelper.ToPtr(0.5),
-			},
-			{
-				name:             "chat-bison-32k@002",
-				generativeModel:  "chat-bison-32k@002",
-				frequencyPenalty: grpchelper.ToPtr(0.5),
-				presencePenalty:  grpchelper.ToPtr(0.5),
-			},
-			{
-				name:            "chat-bison@001",
-				generativeModel: "chat-bison@001",
-			},
-			{
-				name:             "gemini-1.5-pro-preview-0514",
-				generativeModel:  "gemini-1.5-pro-preview-0514",
-				frequencyPenalty: grpchelper.ToPtr(0.5),
-				presencePenalty:  grpchelper.ToPtr(0.5),
-			},
-			{
-				name:             "gemini-1.5-pro-preview-0409",
-				generativeModel:  "gemini-1.5-pro-preview-0409",
-				frequencyPenalty: grpchelper.ToPtr(0.5),
-				presencePenalty:  grpchelper.ToPtr(0.5),
-			},
-			{
-				name:             "gemini-1.5-flash-preview-0514",
-				generativeModel:  "gemini-1.5-flash-preview-0514",
-				frequencyPenalty: grpchelper.ToPtr(0.5),
-				presencePenalty:  grpchelper.ToPtr(0.5),
-			},
-			{
-				name:            "gemini-1.0-pro-002",
-				generativeModel: "gemini-1.0-pro-002",
-			},
-			{
-				name:            "gemini-1.0-pro-001",
-				generativeModel: "gemini-1.0-pro-001",
-			},
-			{
-				name:            "gemini-1.0-pro",
-				generativeModel: "gemini-1.0-pro",
 			},
 			{
 				name:               "absent module config",
-				generativeModel:    "gemini-1.0-pro",
+				generativeModel:    "gemini-2.0-flash-lite-001",
 				absentModuleConfig: true,
+			},
+			{
+				name:            "gemini-2.0-flash-001",
+				generativeModel: "gemini-2.0-flash-001",
+				withImages:      true,
 			},
 		}
 		for _, tt := range tests {
@@ -133,7 +95,11 @@ func testGenerativeGoogle(rest, grpc, gcpProject, generativeGoogle string) func(
 				defer helper.DeleteClass(t, class.Class)
 				// create objects
 				t.Run("create objects", func(t *testing.T) {
-					planets.InsertObjects(t, class.Class)
+					if tt.withImages {
+						planets.InsertObjectsWithImages(t, class.Class, dataFolderPath)
+					} else {
+						planets.InsertObjects(t, class.Class)
+					}
 				})
 				t.Run("check objects existence", func(t *testing.T) {
 					for _, company := range data {
@@ -142,7 +108,8 @@ func testGenerativeGoogle(rest, grpc, gcpProject, generativeGoogle string) func(
 							require.NoError(t, err)
 							require.NotNil(t, obj)
 							require.Len(t, obj.Vectors, 1)
-							assert.True(t, len(obj.Vectors["description"]) > 0)
+							require.IsType(t, []float32{}, obj.Vectors["description"])
+							assert.True(t, len(obj.Vectors["description"].([]float32)) > 0)
 						})
 					}
 				})
@@ -160,12 +127,13 @@ func testGenerativeGoogle(rest, grpc, gcpProject, generativeGoogle string) func(
 				t.Run("create a tweet with params", func(t *testing.T) {
 					params := "google:{topP:0.1 topK:40}"
 					if tt.absentModuleConfig {
-						params = fmt.Sprintf("google:{topP:0.1 topK:40 projectId:\"%s\" model:\"%s\"}", gcpProject, tt.generativeModel)
+						params = fmt.Sprintf("google:{topP:0.1 topK:40 projectId:%q model:%q}", gcpProject, tt.generativeModel)
 					}
 					planets.CreateTweetTestWithParams(t, class.Class, params)
 				})
-				t.Run("create a tweet with params using grpc", func(t *testing.T) {
-					google := &pb.GenerativeGoogle{
+
+				params := func() *pb.GenerativeGoogle {
+					params := &pb.GenerativeGoogle{
 						MaxTokens:        grpchelper.ToPtr(int64(256)),
 						Model:            grpchelper.ToPtr(tt.generativeModel),
 						Temperature:      grpchelper.ToPtr(0.5),
@@ -175,13 +143,67 @@ func testGenerativeGoogle(rest, grpc, gcpProject, generativeGoogle string) func(
 						PresencePenalty:  tt.presencePenalty,
 					}
 					if tt.absentModuleConfig {
-						google.ProjectId = &gcpProject
+						params.ProjectId = &gcpProject
 					}
+					return params
+				}
+
+				t.Run("create a tweet with params using grpc", func(t *testing.T) {
 					planets.CreateTweetTestWithParamsGRPC(t, class.Class, &pb.GenerativeProvider{
 						ReturnMetadata: true,
-						Kind:           &pb.GenerativeProvider_Google{Google: google},
+						Kind:           &pb.GenerativeProvider_Google{Google: params()},
 					})
 				})
+				if tt.withImages {
+					t.Run("image prompt", func(t *testing.T) {
+						t.Run("graphql", func(t *testing.T) {
+							prompt := "Caption image"
+							params := "google:{imageProperties:\"image\"}"
+							planets.CreatePromptTestWithParams(t, class.Class, prompt, params)
+						})
+
+						singlePrompt := "Give a short answer: What's on the image?"
+						groupPrompt := "Give a short answer: What are on the following images?"
+
+						t.Run("grpc server stored images", func(t *testing.T) {
+							params := params()
+							params.ImageProperties = &pb.TextArray{Values: []string{"image"}}
+							planets.CreatePromptTestWithParamsGRPC(t, class.Class, singlePrompt, groupPrompt, &pb.GenerativeProvider{
+								ReturnMetadata: true,
+								Kind:           &pb.GenerativeProvider_Google{Google: params},
+							})
+						})
+
+						t.Run("grpc user provided images", func(t *testing.T) {
+							earth, err := planets.GetImageBlob(dataFolderPath, "earth")
+							require.NoError(t, err)
+							mars, err := planets.GetImageBlob(dataFolderPath, "mars")
+							require.NoError(t, err)
+
+							params := params()
+							params.Images = &pb.TextArray{Values: []string{earth, mars}}
+							planets.CreatePromptTestWithParamsGRPC(t, class.Class, singlePrompt, groupPrompt, &pb.GenerativeProvider{
+								ReturnMetadata: true,
+								Kind:           &pb.GenerativeProvider_Google{Google: params},
+							})
+						})
+
+						t.Run("grpc mixed images", func(t *testing.T) {
+							earth, err := planets.GetImageBlob(dataFolderPath, "earth")
+							require.NoError(t, err)
+							mars, err := planets.GetImageBlob(dataFolderPath, "mars")
+							require.NoError(t, err)
+
+							params := params()
+							params.Images = &pb.TextArray{Values: []string{earth, mars}}
+							params.ImageProperties = &pb.TextArray{Values: []string{"image"}}
+							planets.CreatePromptTestWithParamsGRPC(t, class.Class, singlePrompt, groupPrompt, &pb.GenerativeProvider{
+								ReturnMetadata: true,
+								Kind:           &pb.GenerativeProvider_Google{Google: params},
+							})
+						})
+					})
+				}
 			})
 		}
 	}

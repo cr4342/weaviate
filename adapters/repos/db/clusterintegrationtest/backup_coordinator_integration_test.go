@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -15,13 +15,15 @@ package clusterintegrationtest
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
 	"github.com/weaviate/weaviate/entities/models"
 	modstgfs "github.com/weaviate/weaviate/modules/backup-filesystem"
 	"github.com/weaviate/weaviate/usecases/backup"
@@ -41,9 +43,6 @@ func TestDistributedBackups(t *testing.T) {
 
 	t.Run("setup", func(t *testing.T) {
 		overallShardState := multiShardState(numNodes)
-		shardStateSerialized, err := json.Marshal(overallShardState)
-		require.Nil(t, err)
-
 		backend = &fakeBackupBackend{
 			backupsPath: dirName,
 			backupID:    backupID,
@@ -54,19 +53,20 @@ func TestDistributedBackups(t *testing.T) {
 			node := &node{
 				name: fmt.Sprintf("node-%d", i),
 			}
+			os.MkdirAll(filepath.Join(dirName, node.name), os.ModePerm)
 
-			node.init(dirName, shardStateSerialized, &nodes)
 			nodes = append(nodes, node)
+		}
+		for _, node := range nodes {
+			node.init(t, dirName, &nodes, overallShardState, false)
 		}
 	})
 
 	t.Run("apply schema", func(t *testing.T) {
 		for i := range nodes {
-			err := nodes[i].migrator.AddClass(context.Background(), class(),
-				nodes[i].schemaManager.shardState)
+			err := nodes[i].migrator.AddClass(context.Background(), class())
 			require.Nil(t, err)
-			err = nodes[i].migrator.AddClass(context.Background(), secondClassWithRef(),
-				nodes[i].schemaManager.shardState)
+			err = nodes[i].migrator.AddClass(context.Background(), secondClassWithRef())
 			require.Nil(t, err)
 			nodes[i].schemaManager.schema.Objects.Classes = append(nodes[i].schemaManager.schema.Objects.Classes,
 				class(), secondClassWithRef())
@@ -81,7 +81,7 @@ func TestDistributedBackups(t *testing.T) {
 			for _, obj := range data {
 				node := nodes[rnd.Intn(len(nodes))]
 
-				err := node.repo.PutObject(context.Background(), obj, obj.Vector, nil, nil, 0)
+				err := node.repo.PutObject(context.Background(), obj, obj.Vector, nil, nil, nil, 0)
 				require.Nil(t, err)
 			}
 		})
@@ -90,7 +90,7 @@ func TestDistributedBackups(t *testing.T) {
 			for _, obj := range refData {
 				node := nodes[rnd.Intn(len(nodes))]
 
-				err := node.repo.PutObject(context.Background(), obj, obj.Vector, nil, nil, 0)
+				err := node.repo.PutObject(context.Background(), obj, obj.Vector, nil, nil, nil, 0)
 				require.Nil(t, err)
 			}
 		})
@@ -113,7 +113,7 @@ func TestDistributedBackups(t *testing.T) {
 			Include: []string{distributedClass},
 		}
 
-		resp, err := nodes[0].scheduler.Restore(context.Background(), &models.Principal{}, req)
+		resp, err := nodes[0].scheduler.Restore(context.Background(), &models.Principal{}, req, false)
 		assert.Nil(t, resp)
 		assert.Contains(t, err.Error(), "local filesystem backend is not viable for backing up a node cluster")
 	})
@@ -166,7 +166,7 @@ func TestDistributedBackups(t *testing.T) {
 					Include: []string{distributedClass},
 				}
 
-				resp, err := node.scheduler.Restore(ctx, &models.Principal{}, req)
+				resp, err := node.scheduler.Restore(ctx, &models.Principal{}, req, false)
 				assert.Nil(t, err, "expected nil err, got: %s", err)
 				assert.Empty(t, resp.Error, "expected empty, got: %s", resp.Error)
 				assert.NotEmpty(t, resp.Path)

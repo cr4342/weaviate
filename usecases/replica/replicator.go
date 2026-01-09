@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -13,13 +13,18 @@ package replica
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync/atomic"
 	"time"
 
 	"github.com/go-openapi/strfmt"
 	"github.com/sirupsen/logrus"
+
+	"github.com/weaviate/weaviate/cluster/router/types"
 	"github.com/weaviate/weaviate/entities/storobj"
+	"github.com/weaviate/weaviate/usecases/cluster"
+	"github.com/weaviate/weaviate/usecases/monitoring"
 	"github.com/weaviate/weaviate/usecases/objects"
 )
 
@@ -37,16 +42,6 @@ const (
 )
 
 type (
-	shardingState interface {
-		NodeName() string
-		ResolveParentNodes(class, shardName string) (map[string]string, error)
-	}
-
-	nodeResolver interface {
-		AllHostnames() []string // All node names for live members, including self
-		NodeHostname(nodeName string) (string, bool)
-	}
-
 	// _Result represents a valid value or an error ( _ prevent make it public).
 	_Result[T any] struct {
 		Value T
@@ -56,9 +51,9 @@ type (
 
 type Replicator struct {
 	class          string
-	stateGetter    shardingState
+	nodeName       string
+	router         types.Router
 	client         Client
-	resolver       *resolver
 	log            logrus.FieldLogger
 	requestCounter atomic.Uint64
 	stream         replicatorStream
@@ -66,40 +61,45 @@ type Replicator struct {
 }
 
 func NewReplicator(className string,
-	stateGetter shardingState,
-	nodeResolver nodeResolver,
-	deletionStrategy string,
+	router types.Router,
+	nodeResolver cluster.NodeResolver,
+	nodeName string,
+	getDeletionStrategy func() string,
 	client Client,
+	promMetrics *monitoring.PrometheusMetrics,
 	l logrus.FieldLogger,
-) *Replicator {
-	resolver := &resolver{
-		Schema:       stateGetter,
-		nodeResolver: nodeResolver,
-		Class:        className,
-		NodeName:     stateGetter.NodeName(),
+) (*Replicator, error) {
+	metrics, err := NewMetrics(promMetrics)
+	if err != nil {
+		return nil, fmt.Errorf("create metrics: %w", err)
 	}
-	return &Replicator{
-		class:       className,
-		stateGetter: stateGetter,
-		client:      client,
-		resolver:    resolver,
-		log:         l,
-		Finder: NewFinder(className, resolver, client, l,
-			defaultPullBackOffInitialInterval, defaultPullBackOffMaxElapsedTime, deletionStrategy),
-	}
-}
 
-func (r *Replicator) AllHostnames() []string {
-	return r.resolver.AllHostnames()
+	return &Replicator{
+		class:    className,
+		nodeName: nodeName,
+		router:   router,
+		client:   client,
+		log:      l,
+		Finder: NewFinder(
+			className,
+			router,
+			nodeResolver,
+			nodeName,
+			client,
+			metrics,
+			l,
+			getDeletionStrategy,
+		),
+	}, nil
 }
 
 func (r *Replicator) PutObject(ctx context.Context,
 	shard string,
 	obj *storobj.Object,
-	l ConsistencyLevel,
+	l types.ConsistencyLevel,
 	schemaVersion uint64,
 ) error {
-	coord := newCoordinator[SimpleResponse](r, shard, r.requestID(opPutObject), r.log)
+	coord := newCoordinator[SimpleResponse](r.client, r.router, r.metrics, r.class, shard, r.requestID(opPutObject), r.log)
 	isReady := func(ctx context.Context, host, requestID string) error {
 		resp, err := r.client.PutObject(ctx, host, r.class, shard, requestID, obj, schemaVersion)
 		if err == nil {
@@ -114,7 +114,7 @@ func (r *Replicator) PutObject(ctx context.Context,
 	if err != nil {
 		r.log.WithField("op", "push.one").WithField("class", r.class).
 			WithField("shard", shard).Error(err)
-		return fmt.Errorf("%s %q: %w", msgCLevel, l, errReplicas)
+		return fmt.Errorf("%s %q: %w", MsgCLevel, l, ErrReplicas)
 
 	}
 	err = r.stream.readErrors(1, level, replyCh)[0]
@@ -128,10 +128,10 @@ func (r *Replicator) PutObject(ctx context.Context,
 func (r *Replicator) MergeObject(ctx context.Context,
 	shard string,
 	doc *objects.MergeDocument,
-	l ConsistencyLevel,
+	l types.ConsistencyLevel,
 	schemaVersion uint64,
 ) error {
-	coord := newCoordinator[SimpleResponse](r, shard, r.requestID(opMergeObject), r.log)
+	coord := newCoordinator[SimpleResponse](r.client, r.router, r.metrics, r.class, shard, r.requestID(opMergeObject), r.log)
 	op := func(ctx context.Context, host, requestID string) error {
 		resp, err := r.client.MergeObject(ctx, host, r.class, shard, requestID, doc, schemaVersion)
 		if err == nil {
@@ -146,14 +146,14 @@ func (r *Replicator) MergeObject(ctx context.Context,
 	if err != nil {
 		r.log.WithField("op", "push.merge").WithField("class", r.class).
 			WithField("shard", shard).Error(err)
-		return fmt.Errorf("%s %q: %w", msgCLevel, l, errReplicas)
+		return fmt.Errorf("%s %q: %w", MsgCLevel, l, ErrReplicas)
 	}
 	err = r.stream.readErrors(1, level, replyCh)[0]
 	if err != nil {
 		r.log.WithField("op", "merge").WithField("class", r.class).
 			WithField("shard", shard).WithField("uuid", doc.ID).Error(err)
-		replicaErr, ok := err.(*Error)
-		if ok && replicaErr != nil && replicaErr.Code == StatusObjectNotFound {
+		var replicaErr *Error
+		if errors.As(err, &replicaErr) && replicaErr != nil && replicaErr.Code == StatusObjectNotFound {
 			return objects.NewErrDirtyWriteOfDeletedObject(replicaErr)
 		}
 	}
@@ -164,10 +164,10 @@ func (r *Replicator) DeleteObject(ctx context.Context,
 	shard string,
 	id strfmt.UUID,
 	deletionTime time.Time,
-	l ConsistencyLevel,
+	l types.ConsistencyLevel,
 	schemaVersion uint64,
 ) error {
-	coord := newCoordinator[SimpleResponse](r, shard, r.requestID(opDeleteObject), r.log)
+	coord := newCoordinator[SimpleResponse](r.client, r.router, r.metrics, r.class, shard, r.requestID(opDeleteObject), r.log)
 	op := func(ctx context.Context, host, requestID string) error {
 		resp, err := r.client.DeleteObject(ctx, host, r.class, shard, requestID, id, deletionTime, schemaVersion)
 		if err == nil {
@@ -182,7 +182,7 @@ func (r *Replicator) DeleteObject(ctx context.Context,
 	if err != nil {
 		r.log.WithField("op", "push.delete").WithField("class", r.class).
 			WithField("shard", shard).Error(err)
-		return fmt.Errorf("%s %q: %w", msgCLevel, l, errReplicas)
+		return fmt.Errorf("%s %q: %w", MsgCLevel, l, ErrReplicas)
 	}
 	err = r.stream.readErrors(1, level, replyCh)[0]
 	if err != nil {
@@ -195,10 +195,10 @@ func (r *Replicator) DeleteObject(ctx context.Context,
 func (r *Replicator) PutObjects(ctx context.Context,
 	shard string,
 	objs []*storobj.Object,
-	l ConsistencyLevel,
+	l types.ConsistencyLevel,
 	schemaVersion uint64,
 ) []error {
-	coord := newCoordinator[SimpleResponse](r, shard, r.requestID(opPutObjects), r.log)
+	coord := newCoordinator[SimpleResponse](r.client, r.router, r.metrics, r.class, shard, r.requestID(opPutObjects), r.log)
 	op := func(ctx context.Context, host, requestID string) error {
 		resp, err := r.client.PutObjects(ctx, host, r.class, shard, requestID, objs, schemaVersion)
 		if err == nil {
@@ -214,7 +214,7 @@ func (r *Replicator) PutObjects(ctx context.Context,
 	if err != nil {
 		r.log.WithField("op", "push.many").WithField("class", r.class).
 			WithField("shard", shard).Error(err)
-		err = fmt.Errorf("%s %q: %w", msgCLevel, l, errReplicas)
+		err = fmt.Errorf("%s %q: %w", MsgCLevel, l, ErrReplicas)
 		errs := make([]error, len(objs))
 		for i := 0; i < len(objs); i++ {
 			errs[i] = err
@@ -234,10 +234,10 @@ func (r *Replicator) DeleteObjects(ctx context.Context,
 	uuids []strfmt.UUID,
 	deletionTime time.Time,
 	dryRun bool,
-	l ConsistencyLevel,
+	l types.ConsistencyLevel,
 	schemaVersion uint64,
 ) []objects.BatchSimpleObject {
-	coord := newCoordinator[DeleteBatchResponse](r, shard, r.requestID(opDeleteObjects), r.log)
+	coord := newCoordinator[DeleteBatchResponse](r.client, r.router, r.metrics, r.class, shard, r.requestID(opDeleteObjects), r.log)
 	op := func(ctx context.Context, host, requestID string) error {
 		resp, err := r.client.DeleteObjects(ctx, host, r.class, shard, requestID, uuids, deletionTime, dryRun, schemaVersion)
 		if err == nil {
@@ -264,7 +264,7 @@ func (r *Replicator) DeleteObjects(ctx context.Context,
 	if err != nil {
 		r.log.WithField("op", "push.deletes").WithField("class", r.class).
 			WithField("shard", shard).Error(err)
-		err = fmt.Errorf("%s %q: %w", msgCLevel, l, errReplicas)
+		err = fmt.Errorf("%s %q: %w", MsgCLevel, l, ErrReplicas)
 		errs := make([]objects.BatchSimpleObject, len(uuids))
 		for i := 0; i < len(uuids); i++ {
 			errs[i].Err = err
@@ -282,10 +282,10 @@ func (r *Replicator) DeleteObjects(ctx context.Context,
 func (r *Replicator) AddReferences(ctx context.Context,
 	shard string,
 	refs []objects.BatchReference,
-	l ConsistencyLevel,
+	l types.ConsistencyLevel,
 	schemaVersion uint64,
 ) []error {
-	coord := newCoordinator[SimpleResponse](r, shard, r.requestID(opAddReferences), r.log)
+	coord := newCoordinator[SimpleResponse](r.client, r.router, r.metrics, r.class, shard, r.requestID(opAddReferences), r.log)
 	op := func(ctx context.Context, host, requestID string) error {
 		resp, err := r.client.AddReferences(ctx, host, r.class, shard, requestID, refs, schemaVersion)
 		if err == nil {
@@ -300,7 +300,7 @@ func (r *Replicator) AddReferences(ctx context.Context,
 	if err != nil {
 		r.log.WithField("op", "push.refs").WithField("class", r.class).
 			WithField("shard", shard).Error(err)
-		err = fmt.Errorf("%s %q: %w", msgCLevel, l, errReplicas)
+		err = fmt.Errorf("%s %q: %w", MsgCLevel, l, ErrReplicas)
 		errs := make([]error, len(refs))
 		for i := 0; i < len(refs); i++ {
 			errs[i] = err
@@ -336,7 +336,7 @@ func (r *Replicator) simpleCommit(shard string) commitOp[SimpleResponse] {
 // and the kind of replication request.
 func (r *Replicator) requestID(op opID) string {
 	return fmt.Sprintf("%s-%.2x-%x-%x",
-		r.stateGetter.NodeName(),
+		r.nodeName,
 		op,
 		time.Now().UnixMilli(),
 		r.requestCounter.Add(1))

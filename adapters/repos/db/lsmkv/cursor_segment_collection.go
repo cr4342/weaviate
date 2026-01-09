@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -20,21 +20,22 @@ type segmentCursorCollection struct {
 	nextOffset uint64
 }
 
-func (s *segment) newCollectionCursor() *segmentCursorCollection {
+func (s *segment) newCollectionCursor() innerCursorCollection {
 	return &segmentCursorCollection{
 		segment: s,
 	}
 }
 
 func (sg *SegmentGroup) newCollectionCursors() ([]innerCursorCollection, func()) {
-	sg.maintenanceLock.RLock()
-	out := make([]innerCursorCollection, len(sg.segments))
+	segments, release := sg.getConsistentViewOfSegments()
 
-	for i, segment := range sg.segments {
+	out := make([]innerCursorCollection, len(segments))
+
+	for i, segment := range segments {
 		out[i] = segment.newCollectionCursor()
 	}
 
-	return out, sg.maintenanceLock.RUnlock
+	return out, release
 }
 
 func (s *segmentCursorCollection) seek(key []byte) ([]byte, []value, error) {
@@ -74,7 +75,6 @@ func (s *segmentCursorCollection) next() ([]byte, []value, error) {
 
 func (s *segmentCursorCollection) first() ([]byte, []value, error) {
 	s.nextOffset = s.segment.dataStartPos
-
 	parsed, err := s.parseCollectionNode(nodeOffset{start: s.nextOffset})
 	// make sure to set the next offset before checking the error. The error
 	// could be 'entities.Deleted' which would require that the offset is still advanced
@@ -88,10 +88,11 @@ func (s *segmentCursorCollection) first() ([]byte, []value, error) {
 }
 
 func (s *segmentCursorCollection) parseCollectionNode(offset nodeOffset) (segmentCollectionNode, error) {
-	r, err := s.segment.newNodeReader(offset)
+	r, err := s.segment.newNodeReader(offset, "segmentCursorCollection")
 	if err != nil {
 		return segmentCollectionNode{}, err
 	}
+	defer r.Release()
 
 	return ParseCollectionNode(r)
 }

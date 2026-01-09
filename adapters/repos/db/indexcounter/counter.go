@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -26,12 +26,21 @@ type Counter struct {
 	f *os.File
 }
 
-func New(shardPath string) (*Counter, error) {
+func New(shardPath string) (cr *Counter, rerr error) {
 	fileName := fmt.Sprintf("%s/indexcount", shardPath)
 	f, err := os.OpenFile(fileName, os.O_RDWR|os.O_CREATE, 0o666)
 	if err != nil {
 		return nil, err
 	}
+
+	// The lifetime of the `f` exceeds this constructor as we store the open file for later use in Counter.
+	// invariant: We close `f`  **only** if any error happened after successfully opening the file. To avoid leaking open file descriptor.
+	// NOTE: This `defer` works even with `err` being shadowed in the whole function because defer checks for named `rerr` return value.
+	defer func() {
+		if rerr != nil {
+			f.Close()
+		}
+	}()
 
 	stat, err := f.Stat()
 	if err != nil {
@@ -83,7 +92,7 @@ func (c *Counter) PreviewNext() uint64 {
 	return c.count
 }
 
-func (c *Counter) Drop() error {
+func (c *Counter) Drop(keepFiles bool) error {
 	c.Lock()
 	defer c.Unlock()
 	if c.f == nil {
@@ -91,9 +100,11 @@ func (c *Counter) Drop() error {
 	}
 	filename := c.FileName()
 	c.f.Close()
-	err := os.Remove(filename)
-	if err != nil {
-		return errors.Wrap(err, "drop counter file")
+	if !keepFiles {
+		err := os.Remove(filename)
+		if err != nil {
+			return errors.Wrap(err, "drop counter file")
+		}
 	}
 	return nil
 }

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -33,13 +33,8 @@ func Test_Validation(t *testing.T) {
 		},
 		{
 			name:    "Only rbac",
-			config:  Authorization{Rbac: rbacconf.Config{Enabled: true, Admins: []string{"1"}}},
+			config:  Authorization{Rbac: rbacconf.Config{Enabled: true, RootUsers: []string{"1"}}},
 			wantErr: false,
-		},
-		{
-			name:    "Only rbac - wrong config",
-			config:  Authorization{Rbac: rbacconf.Config{Enabled: true}},
-			wantErr: true,
 		},
 		{
 			name:    "Only adminlist - wrong config",
@@ -50,7 +45,7 @@ func Test_Validation(t *testing.T) {
 			name: "both adminlist and rbac",
 			config: Authorization{
 				AdminList: adminlist.Config{Enabled: true},
-				Rbac:      rbacconf.Config{Enabled: true, Admins: []string{"1"}},
+				Rbac:      rbacconf.Config{Enabled: true, RootUsers: []string{"1"}},
 			},
 			wantErr: true,
 		},

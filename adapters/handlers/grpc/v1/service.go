@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,12 +14,17 @@ package v1
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/usecases/auth/authorization"
 
 	"github.com/sirupsen/logrus"
+	"github.com/weaviate/weaviate/adapters/handlers/grpc/v1/auth"
+	"github.com/weaviate/weaviate/adapters/handlers/grpc/v1/batch"
+	restCtx "github.com/weaviate/weaviate/adapters/handlers/rest/context"
 	enterrors "github.com/weaviate/weaviate/entities/errors"
 
 	"github.com/weaviate/weaviate/usecases/config"
@@ -35,6 +40,8 @@ import (
 	"github.com/weaviate/weaviate/usecases/traverser"
 )
 
+var NUMCPU = runtime.GOMAXPROCS(0)
+
 type Service struct {
 	pb.UnimplementedWeaviateServer
 	traverser            *traverser.Traverser
@@ -45,13 +52,20 @@ type Service struct {
 	config               *config.Config
 	authorizer           authorization.Authorizer
 	logger               logrus.FieldLogger
+
+	authenticator      *auth.Handler
+	batchHandler       *batch.Handler
+	batchStreamHandler *batch.StreamHandler
 }
 
 func NewService(traverser *traverser.Traverser, authComposer composer.TokenFunc,
 	allowAnonymousAccess bool, schemaManager *schemaManager.Manager,
 	batchManager *objects.BatchManager, config *config.Config, authorization authorization.Authorizer,
 	logger logrus.FieldLogger,
-) *Service {
+) (*Service, batch.Drain) {
+	authenticator := auth.NewHandler(allowAnonymousAccess, authComposer)
+	batchHandler := batch.NewHandler(authorization, batchManager, logger, authenticator, schemaManager)
+	batchStreamHandler, batchDrain := batch.Start(authenticator, authorization, batchHandler, prometheus.DefaultRegisterer, 2*NUMCPU, logger)
 	return &Service{
 		traverser:            traverser,
 		authComposer:         authComposer,
@@ -61,16 +75,77 @@ func NewService(traverser *traverser.Traverser, authComposer composer.TokenFunc,
 		config:               config,
 		logger:               logger,
 		authorizer:           authorization,
+		authenticator:        authenticator,
+		batchHandler:         batchHandler,
+		batchStreamHandler:   batchStreamHandler,
+	}, batchDrain
+}
+
+func (s *Service) Aggregate(ctx context.Context, req *pb.AggregateRequest) (*pb.AggregateReply, error) {
+	var result *pb.AggregateReply
+	var errInner error
+
+	if class := s.schemaManager.ResolveAlias(req.Collection); class != "" {
+		req.Collection = class
 	}
+
+	if err := enterrors.GoWrapperWithBlock(func() {
+		result, errInner = s.aggregate(ctx, req)
+	}, s.logger); err != nil {
+		return nil, err
+	}
+
+	return result, errInner
+}
+
+func (s *Service) aggregate(ctx context.Context, req *pb.AggregateRequest) (*pb.AggregateReply, error) {
+	before := time.Now()
+
+	principal, err := s.authenticator.PrincipalFromContext(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("extract auth: %w", err)
+	}
+	ctx = restCtx.AddPrincipalToContext(ctx, principal)
+
+	parser := NewAggregateParser(
+		s.classGetterWithAuthzFunc(ctx, principal, req.Tenant),
+	)
+
+	params, err := parser.Aggregate(req)
+	if err != nil {
+		return nil, fmt.Errorf("parse params: %w", err)
+	}
+
+	res, err := s.traverser.Aggregate(restCtx.AddPrincipalToContext(ctx, principal), principal, params)
+	if err != nil {
+		return nil, fmt.Errorf("aggregate: %w", err)
+	}
+
+	replier := NewAggregateReplier(
+		s.classGetterWithAuthzFunc(ctx, principal, req.Tenant),
+		params,
+	)
+	reply, err := replier.Aggregate(res, params.GroupBy != nil)
+	if err != nil {
+		return nil, fmt.Errorf("prepare reply: %w", err)
+	}
+
+	reply.Took = float32(time.Since(before).Seconds())
+	return reply, nil
 }
 
 func (s *Service) TenantsGet(ctx context.Context, req *pb.TenantsGetRequest) (*pb.TenantsGetReply, error) {
 	before := time.Now()
 
-	principal, err := s.principalFromContext(ctx)
+	if class := s.schemaManager.ResolveAlias(req.Collection); class != "" {
+		req.Collection = class
+	}
+
+	principal, err := s.authenticator.PrincipalFromContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("extract auth: %w", err)
 	}
+	ctx = restCtx.AddPrincipalToContext(ctx, principal)
 
 	retTenants, err := s.tenantsGet(ctx, principal, req)
 	if err != nil {
@@ -99,10 +174,12 @@ func (s *Service) BatchDelete(ctx context.Context, req *pb.BatchDeleteRequest) (
 
 func (s *Service) batchDelete(ctx context.Context, req *pb.BatchDeleteRequest) (*pb.BatchDeleteReply, error) {
 	before := time.Now()
-	principal, err := s.principalFromContext(ctx)
+	principal, err := s.authenticator.PrincipalFromContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("extract auth: %w", err)
 	}
+	ctx = restCtx.AddPrincipalToContext(ctx, principal)
+
 	replicationProperties := extractReplicationProperties(req.ConsistencyLevel)
 
 	tenant := ""
@@ -110,11 +187,15 @@ func (s *Service) batchDelete(ctx context.Context, req *pb.BatchDeleteRequest) (
 		tenant = *req.Tenant
 	}
 
-	if err := s.authorizer.Authorize(principal, authorization.DELETE, authorization.ShardsData(req.Collection, tenant)...); err != nil {
+	if class := s.schemaManager.ResolveAlias(req.Collection); class != "" {
+		req.Collection = class
+	}
+
+	if err := s.authorizer.Authorize(ctx, principal, authorization.DELETE, authorization.ShardsData(req.Collection, tenant)...); err != nil {
 		return nil, err
 	}
 
-	params, err := batchDeleteParamsFromProto(req, s.classGetterWithAuthzFunc(principal))
+	params, err := batchDeleteParamsFromProto(req, s.classGetterWithAuthzFunc(ctx, principal, tenant))
 	if err != nil {
 		return nil, fmt.Errorf("batch delete params: %w", err)
 	}
@@ -133,12 +214,16 @@ func (s *Service) batchDelete(ctx context.Context, req *pb.BatchDeleteRequest) (
 	return result, nil
 }
 
+// BatchObjects handles end-to-end batch object creation. It accepts N objects in the request and forwards them to the internal
+// batch objects logic. It blocks until a response is retrieved from the internal APIs whereupon it returns the response to the client.
+//
+// It is intended to be used in isolation and therefore is not dependent on BatchSend/BatchStream.
 func (s *Service) BatchObjects(ctx context.Context, req *pb.BatchObjectsRequest) (*pb.BatchObjectsReply, error) {
 	var result *pb.BatchObjectsReply
 	var errInner error
 
 	if err := enterrors.GoWrapperWithBlock(func() {
-		result, errInner = s.batchObjects(ctx, req)
+		result, errInner = s.batchHandler.BatchObjects(ctx, req)
 	}, s.logger); err != nil {
 		return nil, err
 	}
@@ -146,79 +231,50 @@ func (s *Service) BatchObjects(ctx context.Context, req *pb.BatchObjectsRequest)
 	return result, errInner
 }
 
-func (s *Service) batchObjects(ctx context.Context, req *pb.BatchObjectsRequest) (*pb.BatchObjectsReply, error) {
-	before := time.Now()
-	principal, err := s.principalFromContext(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("extract auth: %w", err)
-	}
+// BatchObjects handles end-to-end batch reference creation. It accepts N references in the request and forwards them to the internal
+// batch references logic. It blocks until a response is retrieved from the internal APIs whereupon it returns the response to the client.
+//
+// It is intended to be used in isolation and therefore is not dependent on BatchSend/BatchStream.
+func (s *Service) BatchReferences(ctx context.Context, req *pb.BatchReferencesRequest) (*pb.BatchReferencesReply, error) {
+	var result *pb.BatchReferencesReply
+	var errInner error
 
-	knownClasses := map[string]*models.Class{}
-	classGetter := func(classname, shard string) (*models.Class, error) {
-		// use a letter that cannot be in class/shard name to not allow different combinations leading to the same combined name
-		name := classname + "#" + shard
-		class, ok := knownClasses[name]
-		if ok {
-			return class, nil
-		}
-
-		if err := s.authorizer.Authorize(principal, authorization.READ, authorization.ShardsMetadata(classname, shard)...); err != nil {
-			return nil, err
-		}
-
-		// batch is upsert
-		if err := s.authorizer.Authorize(principal, authorization.UPDATE, authorization.ShardsData(classname, shard)...); err != nil {
-			return nil, err
-		}
-
-		if err := s.authorizer.Authorize(principal, authorization.CREATE, authorization.ShardsData(classname, shard)...); err != nil {
-			return nil, err
-		}
-		class = s.schemaManager.ReadOnlyClass(classname)
-
-		knownClasses[name] = class
-		return class, nil
-	}
-	objs, objOriginalIndex, objectParsingErrors := BatchFromProto(req, classGetter)
-
-	var objErrors []*pb.BatchObjectsReply_BatchError
-	for i, err := range objectParsingErrors {
-		objErrors = append(objErrors, &pb.BatchObjectsReply_BatchError{Index: int32(i), Error: err.Error()})
-	}
-
-	// If every object failed to parse, return early with the errors
-	if len(objs) == 0 {
-		result := &pb.BatchObjectsReply{
-			Took:   float32(time.Since(before).Seconds()),
-			Errors: objErrors,
-		}
-		return result, nil
-	}
-
-	replicationProperties := extractReplicationProperties(req.ConsistencyLevel)
-
-	all := "ALL"
-	response, err := s.batchManager.AddObjects(ctx, principal, objs, []*string{&all}, replicationProperties)
-	if err != nil {
+	if err := enterrors.GoWrapperWithBlock(func() {
+		result, errInner = s.batchHandler.BatchReferences(ctx, req)
+	}, s.logger); err != nil {
 		return nil, err
 	}
 
-	for i, obj := range response {
-		if obj.Err != nil {
-			objErrors = append(objErrors, &pb.BatchObjectsReply_BatchError{Index: int32(objOriginalIndex[i]), Error: obj.Err.Error()})
-		}
-	}
+	return result, errInner
+}
 
-	result := &pb.BatchObjectsReply{
-		Took:   float32(time.Since(before).Seconds()),
-		Errors: objErrors,
-	}
-	return result, nil
+// BatchStream defines a StreamStream gRPC method whereby the server streams messages back to the client in order to
+// asynchronously report on any errors that have occurred during the automatic batching process.
+//
+// The initial request contains the consistency level that is desired when batch inserting in this processing context.
+//
+// The first message send to the client contains the stream ID for the overall stream. All subsequent messages, besides the final one,
+// correspond to errors emitted by the internal batching APIs, e.g. validation errors of the objects/references. The final
+// message sent to the client is a confirmation that the batch processing has completed successfully and that the client can hangup.
+//
+// In addition, there is also the shutdown logic that is sent via the stream from the server to the client. In the event that
+// the node handling the batch processing must be shutdown, e.g. there's a rolling restart occurring on the cluster, then the
+// stream will notify the client that it is shutting down allowing for all the internal queues to be drained and waited on. Once the final
+// shutdown message is sent and received by the client, the client can then safely hangup and reconnect to the cluster in an effort to
+// reconnect to a different available node. At that point, the batching process resumes on the other node as if nothing happened.
+//
+// It should be used as part of the automatic batching process provided in clients.
+func (s *Service) BatchStream(stream pb.Weaviate_BatchStreamServer) error {
+	return s.batchStreamHandler.Handle(stream)
 }
 
 func (s *Service) Search(ctx context.Context, req *pb.SearchRequest) (*pb.SearchReply, error) {
 	var result *pb.SearchReply
 	var errInner error
+
+	if class := s.schemaManager.ResolveAlias(req.Collection); class != "" {
+		req.Collection = class
+	}
 
 	if err := enterrors.GoWrapperWithBlock(func() {
 		result, errInner = s.search(ctx, req)
@@ -232,18 +288,18 @@ func (s *Service) Search(ctx context.Context, req *pb.SearchRequest) (*pb.Search
 func (s *Service) search(ctx context.Context, req *pb.SearchRequest) (*pb.SearchReply, error) {
 	before := time.Now()
 
-	principal, err := s.principalFromContext(ctx)
+	principal, err := s.authenticator.PrincipalFromContext(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("extract auth: %w", err)
 	}
+	ctx = restCtx.AddPrincipalToContext(ctx, principal)
 
 	parser := NewParser(
 		req.Uses_127Api,
-		s.classGetterWithAuthzFunc(principal),
+		s.classGetterWithAuthzFunc(ctx, principal, req.Tenant),
+		s.aliasGetter(),
 	)
 	replier := NewReplier(
-		req.Uses_123Api || req.Uses_125Api || req.Uses_127Api,
-		req.Uses_125Api || req.Uses_127Api,
 		req.Uses_127Api,
 		parser.generative,
 		s.logger,
@@ -258,7 +314,7 @@ func (s *Service) search(ctx context.Context, req *pb.SearchRequest) (*pb.Search
 		return nil, err
 	}
 
-	res, err := s.traverser.GetClass(ctx, principal, searchParams)
+	res, err := s.traverser.GetClass(restCtx.AddPrincipalToContext(ctx, principal), principal, searchParams)
 	if err != nil {
 		return nil, err
 	}
@@ -283,16 +339,41 @@ func (s *Service) validateClassAndProperty(searchParams dto.GetParams) error {
 	return nil
 }
 
-func (s *Service) classGetterWithAuthzFunc(principal *models.Principal) func(string) (*models.Class, error) {
+type classGetterWithAuthzFunc func(string) (*models.Class, error)
+
+func (s *Service) classGetterWithAuthzFunc(ctx context.Context, principal *models.Principal, tenant string) classGetterWithAuthzFunc {
+	authorizedCollections := map[string]*models.Class{}
+
 	return func(name string) (*models.Class, error) {
-		if err := s.authorizer.Authorize(principal, authorization.READ, authorization.Collections(name)...); err != nil {
-			return nil, err
+		classTenantName := name + "#" + tenant
+		class, ok := authorizedCollections[classTenantName]
+		if !ok {
+			resources := authorization.CollectionsData(name)
+			if tenant != "" {
+				resources = authorization.ShardsData(name, tenant)
+			}
+			// having data access is enough for querying as we dont leak any info from the collection config that you cannot get via data access anyways
+			if err := s.authorizer.Authorize(ctx, principal, authorization.READ, resources...); err != nil {
+				return nil, err
+			}
+			class = s.schemaManager.ReadOnlyClass(name)
+			authorizedCollections[name] = class
 		}
-		class := s.schemaManager.ReadOnlyClass(name)
 		if class == nil {
 			return nil, fmt.Errorf("could not find class %s in schema", name)
 		}
 		return class, nil
+	}
+}
+
+type aliasGetter func(string) string
+
+func (s *Service) aliasGetter() aliasGetter {
+	return func(name string) string {
+		if cls := s.schemaManager.ResolveAlias(name); cls != "" {
+			return name // name is an alias
+		}
+		return ""
 	}
 }
 

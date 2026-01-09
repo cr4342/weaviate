@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -36,7 +36,7 @@ func TestTelemetry_BuildPayload(t *testing.T) {
 	t.Run("happy path", func(t *testing.T) {
 		t.Run("on init", func(t *testing.T) {
 			tel, sg, sm := newTestTelemeter()
-			sg.On("LocalNodeStatus", context.Background(), "", verbosity.OutputVerbose).Return(
+			sg.On("LocalNodeStatus", context.Background(), "", "", verbosity.OutputVerbose).Return(
 				&models.NodeStatus{
 					Stats: &models.NodeStats{
 						ObjectCount: 100,
@@ -52,7 +52,7 @@ func TestTelemetry_BuildPayload(t *testing.T) {
 							},
 						},
 						{
-							Class: "LegacyConfigration",
+							Class: "LegacyConfiguration",
 							ModuleConfig: map[string]interface{}{
 								"text2vec-google": map[string]interface{}{
 									"modelId":     "text-embedding-004",
@@ -125,7 +125,8 @@ func TestTelemetry_BuildPayload(t *testing.T) {
 			assert.Equal(t, tel.machineID, payload.MachineID)
 			assert.Equal(t, PayloadType.Init, payload.Type)
 			assert.Equal(t, config.ServerVersion, payload.Version)
-			assert.Equal(t, int64(0), payload.NumObjects)
+			assert.Equal(t, int64(0), payload.ObjectsCount)
+			assert.Equal(t, 5, payload.CollectionsCount)
 			assert.Equal(t, runtime.GOOS, payload.OS)
 			assert.Equal(t, runtime.GOARCH, payload.Arch)
 			assert.NotEmpty(t, payload.UsedModules)
@@ -140,7 +141,7 @@ func TestTelemetry_BuildPayload(t *testing.T) {
 
 		t.Run("on update", func(t *testing.T) {
 			tel, sg, sm := newTestTelemeter()
-			sg.On("LocalNodeStatus", context.Background(), "", verbosity.OutputVerbose).Return(
+			sg.On("LocalNodeStatus", context.Background(), "", "", verbosity.OutputVerbose).Return(
 				&models.NodeStatus{
 					Stats: &models.NodeStats{
 						ObjectCount: 1000,
@@ -182,7 +183,7 @@ func TestTelemetry_BuildPayload(t *testing.T) {
 			assert.Equal(t, tel.machineID, payload.MachineID)
 			assert.Equal(t, PayloadType.Update, payload.Type)
 			assert.Equal(t, config.ServerVersion, payload.Version)
-			assert.Equal(t, int64(1000), payload.NumObjects)
+			assert.Equal(t, int64(1000), payload.ObjectsCount)
 			assert.Equal(t, runtime.GOOS, payload.OS)
 			assert.Equal(t, runtime.GOARCH, payload.Arch)
 			assert.NotEmpty(t, payload.UsedModules)
@@ -194,7 +195,7 @@ func TestTelemetry_BuildPayload(t *testing.T) {
 
 		t.Run("on terminate", func(t *testing.T) {
 			tel, sg, _ := newTestTelemeter()
-			sg.On("LocalNodeStatus", context.Background(), "", verbosity.OutputVerbose).Return(
+			sg.On("LocalNodeStatus", context.Background(), "", "", verbosity.OutputVerbose).Return(
 				&models.NodeStatus{
 					Stats: &models.NodeStats{
 						ObjectCount: 300_000_000_000,
@@ -205,7 +206,7 @@ func TestTelemetry_BuildPayload(t *testing.T) {
 			assert.Equal(t, tel.machineID, payload.MachineID)
 			assert.Equal(t, PayloadType.Terminate, payload.Type)
 			assert.Equal(t, config.ServerVersion, payload.Version)
-			assert.Equal(t, int64(300_000_000_000), payload.NumObjects)
+			assert.Equal(t, int64(300_000_000_000), payload.ObjectsCount)
 			assert.Equal(t, runtime.GOOS, payload.OS)
 			assert.Equal(t, runtime.GOARCH, payload.Arch)
 			assert.Empty(t, payload.UsedModules)
@@ -215,7 +216,7 @@ func TestTelemetry_BuildPayload(t *testing.T) {
 	t.Run("failure path", func(t *testing.T) {
 		t.Run("fail to get node status", func(t *testing.T) {
 			tel, sg, _ := newTestTelemeter()
-			sg.On("LocalNodeStatus", context.Background(), "", verbosity.OutputVerbose).Return(nil)
+			sg.On("LocalNodeStatus", context.Background(), "", "", verbosity.OutputVerbose).Return(nil)
 			payload, err := tel.buildPayload(context.Background(), PayloadType.Terminate)
 			assert.Nil(t, payload)
 			assert.NotNil(t, err)
@@ -224,7 +225,7 @@ func TestTelemetry_BuildPayload(t *testing.T) {
 
 		t.Run("fail to get node status stats", func(t *testing.T) {
 			tel, sg, _ := newTestTelemeter()
-			sg.On("LocalNodeStatus", context.Background(), "", verbosity.OutputVerbose).Return(&models.NodeStatus{})
+			sg.On("LocalNodeStatus", context.Background(), "", "", verbosity.OutputVerbose).Return(&models.NodeStatus{})
 			payload, err := tel.buildPayload(context.Background(), PayloadType.Terminate)
 			assert.Nil(t, payload)
 			assert.NotNil(t, err)
@@ -245,7 +246,7 @@ func TestTelemetry_WithConsumer(t *testing.T) {
 	}
 	tel, sg, sm := newTestTelemeter(opts...)
 
-	sg.On("LocalNodeStatus", context.Background(), "", verbosity.OutputVerbose).Return(
+	sg.On("LocalNodeStatus", context.Background(), "", "", verbosity.OutputVerbose).Return(
 		&models.NodeStatus{
 			Stats: &models.NodeStats{
 				ObjectCount: 100,
@@ -354,12 +355,13 @@ func (h *testConsumer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}, payload.Type)
 	assert.Equal(h.t, config.ServerVersion, payload.Version)
 	if payload.Type == PayloadType.Init {
-		assert.Zero(h.t, payload.NumObjects)
+		assert.Zero(h.t, payload.ObjectsCount)
 	} else {
-		assert.NotZero(h.t, payload.NumObjects)
+		assert.NotZero(h.t, payload.ObjectsCount)
 	}
 	assert.Equal(h.t, runtime.GOOS, payload.OS)
 	assert.Equal(h.t, runtime.GOARCH, payload.Arch)
+	assert.NotEmpty(h.t, payload.CollectionsCount)
 	assert.NotEmpty(h.t, payload.UsedModules)
 	assert.Len(h.t, payload.UsedModules, 3)
 	assert.Contains(h.t, payload.UsedModules, "text2vec-google-ai-studio")

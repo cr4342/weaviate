@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -13,11 +13,14 @@ package lsmkv
 
 import (
 	"context"
-	"io/fs"
+	"fmt"
+	"os"
 	"path"
 	"path/filepath"
+	"strings"
 
 	"github.com/pkg/errors"
+	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
 	"github.com/weaviate/weaviate/entities/storagestate"
 )
 
@@ -33,62 +36,68 @@ func (b *Bucket) FlushMemtable() error {
 		return errors.Wrap(storagestate.ErrStatusReadOnly, "flush memtable")
 	}
 
-	// this lock does not currently _need_ to be
-	// obtained, as the only other place that
-	// grabs this lock is the flush cycle, which
-	// has just been stopped above.
-	//
-	// that being said, we will lock here anyway
-	// as flushLock may be added elsewhere in the
-	// future
-	b.flushLock.Lock()
-	if b.active == nil && b.flushing == nil {
-		b.flushLock.Unlock()
-		return nil
-	}
-	b.flushLock.Unlock()
-
-	stat, err := b.active.commitlog.file.Stat()
-	if err != nil {
-		b.logger.WithField("action", "lsm_wal_stat").
-			WithField("path", b.dir).
-			WithError(err).
-			Fatal("bucket backup memtable flush failed")
-	}
-
-	// attempting a flush&switch on when the active memtable
-	// or WAL is empty results in a corrupted backup attempt
-	if b.active.Size() > 0 || stat.Size() > 0 {
-		if err := b.FlushAndSwitch(); err != nil {
-			return err
-		}
-	}
-	return nil
+	return b.FlushAndSwitch()
 }
 
 // ListFiles lists all files that currently exist in the Bucket. The files are only
 // in a stable state if the memtable is empty, and if compactions are paused. If one
 // of those conditions is not given, it errors
 func (b *Bucket) ListFiles(ctx context.Context, basePath string) ([]string, error) {
-	var (
-		bucketRoot = b.disk.dir
-		files      []string
-	)
+	bucketRoot := b.disk.dir
 
-	err := filepath.WalkDir(bucketRoot, func(currPath string, d fs.DirEntry, err error) error {
-		if d.IsDir() {
-			return nil
+	files, err := b.listFiles(bucketRoot, basePath)
+	if err != nil {
+		return nil, err
+	}
+
+	// This is temporary check for the vectors_compressed folder, should be removed in v1.36
+	// We need to be able to downgrade to a version that doesn't contain the named vectors with quantization fix
+	// in order to be able to do that we need to also look for vectors_compressed folder and include it during backup
+	if strings.Contains(basePath, fmt.Sprintf("%s_", helpers.VectorsCompressedBucketLSM)) {
+		vectorCompressedFiles, err := b.tryTolistLegacyVectorCompressed(basePath)
+		if err != nil {
+			return nil, errors.Errorf("failed to list files in legacy vectors_compressed folder for bucket: %s", err)
 		}
-		// ignore .wal files because they are not immutable
-		if filepath.Ext(currPath) == ".wal" {
-			return nil
-		}
-		files = append(files, path.Join(basePath, path.Base(currPath)))
-		return nil
-	})
+		files = append(files, vectorCompressedFiles...)
+	}
+
+	return files, nil
+}
+
+func (b *Bucket) listFiles(bucketRoot, basePath string) ([]string, error) {
+	entries, err := os.ReadDir(bucketRoot)
 	if err != nil {
 		return nil, errors.Errorf("failed to list files for bucket: %s", err)
 	}
 
+	var files []string
+	for _, entry := range entries {
+		// Skip directories as they are used as scratch spaces (e.g. for compaction or flushing).
+		// All stable files are in the root of the bucket.
+		if entry.IsDir() {
+			continue
+		}
+
+		ext := filepath.Ext(entry.Name())
+
+		// ignore .wal files because they are not immutable,
+		// ignore .tmp files because they are temporary files created during compaction or flushing
+		// and are not part of the stable state of the bucket
+		if ext == ".wal" || ext == ".tmp" {
+			continue
+		}
+
+		files = append(files, path.Join(basePath, entry.Name()))
+	}
+
 	return files, nil
+}
+
+func (b *Bucket) tryTolistLegacyVectorCompressed(basePath string) ([]string, error) {
+	vectorsCompressedBucketRoot := filepath.Join(b.GetRootDir(), "lsm", helpers.VectorsCompressedBucketLSM)
+	vectorsCompressedBasePath := filepath.Join(basePath[:strings.LastIndex(basePath, "/")], helpers.VectorsCompressedBucketLSM)
+	if _, err := os.Stat(vectorsCompressedBucketRoot); !os.IsNotExist(err) {
+		return b.listFiles(vectorsCompressedBucketRoot, vectorsCompressedBasePath)
+	}
+	return nil, nil
 }

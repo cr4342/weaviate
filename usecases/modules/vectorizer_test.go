@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -20,16 +20,18 @@ import (
 	"github.com/google/uuid"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/modulecapabilities"
 	"github.com/weaviate/weaviate/entities/schema"
 	"github.com/weaviate/weaviate/entities/vectorindex/hnsw"
+	"github.com/weaviate/weaviate/usecases/config"
 )
 
 func TestProvider_ValidateVectorizer(t *testing.T) {
 	logger, _ := test.NewNullLogger()
 	t.Run("with vectorizer module", func(t *testing.T) {
-		p := NewProvider(logger)
+		p := NewProvider(logger, config.Config{})
 		vec := newDummyModule("some-module", modulecapabilities.Text2Vec)
 		p.Register(vec)
 
@@ -38,7 +40,7 @@ func TestProvider_ValidateVectorizer(t *testing.T) {
 	})
 
 	t.Run("with reference vectorizer module", func(t *testing.T) {
-		p := NewProvider(logger)
+		p := NewProvider(logger, config.Config{})
 		refVec := newDummyModule("some-module", modulecapabilities.Ref2Vec)
 		p.Register(refVec)
 
@@ -48,7 +50,7 @@ func TestProvider_ValidateVectorizer(t *testing.T) {
 
 	t.Run("with non-vectorizer module", func(t *testing.T) {
 		modName := "some-module"
-		p := NewProvider(logger)
+		p := NewProvider(logger, config.Config{})
 		nonVec := newDummyModule(modName, "")
 		p.Register(nonVec)
 
@@ -61,7 +63,7 @@ func TestProvider_ValidateVectorizer(t *testing.T) {
 
 	t.Run("with unregistered module", func(t *testing.T) {
 		modName := "does-not-exist"
-		p := NewProvider(logger)
+		p := NewProvider(logger, config.Config{})
 		expectedErr := fmt.Sprintf(
 			"no module with name %q present",
 			modName)
@@ -84,7 +86,7 @@ func TestProvider_UsingRef2Vec(t *testing.T) {
 				},
 			}},
 		}}
-		p := NewProvider(logger)
+		p := NewProvider(logger, config.Config{})
 		p.SetSchemaGetter(&fakeSchemaGetter{sch})
 		p.Register(mod)
 		assert.True(t, p.UsingRef2Vec(className))
@@ -102,7 +104,7 @@ func TestProvider_UsingRef2Vec(t *testing.T) {
 				},
 			}},
 		}}
-		p := NewProvider(logger)
+		p := NewProvider(logger, config.Config{})
 		p.SetSchemaGetter(&fakeSchemaGetter{sch})
 		p.Register(mod)
 		assert.False(t, p.UsingRef2Vec(className))
@@ -112,7 +114,7 @@ func TestProvider_UsingRef2Vec(t *testing.T) {
 		className := "SomeClass"
 		mod := newDummyModule("", "")
 
-		p := NewProvider(logger)
+		p := NewProvider(logger, config.Config{})
 		p.SetSchemaGetter(&fakeSchemaGetter{schema.Schema{}})
 		p.Register(mod)
 		assert.False(t, p.UsingRef2Vec(className))
@@ -127,7 +129,7 @@ func TestProvider_UsingRef2Vec(t *testing.T) {
 				Class: className,
 			}},
 		}}
-		p := NewProvider(logger)
+		p := NewProvider(logger, config.Config{})
 		p.SetSchemaGetter(&fakeSchemaGetter{sch})
 		p.Register(mod)
 		assert.False(t, p.UsingRef2Vec(className))
@@ -144,7 +146,7 @@ func TestProvider_UsingRef2Vec(t *testing.T) {
 				},
 			}},
 		}}
-		p := NewProvider(logger)
+		p := NewProvider(logger, config.Config{})
 		p.SetSchemaGetter(&fakeSchemaGetter{sch})
 		assert.False(t, p.UsingRef2Vec(className))
 	})
@@ -161,6 +163,7 @@ func TestProvider_UpdateVector(t *testing.T) {
 			ModuleConfig: map[string]interface{}{
 				modName: map[string]interface{}{},
 			},
+			Vectorizer:        "text2vec-contextionary",
 			VectorIndexConfig: hnsw.UserConfig{},
 		}
 		sch := schema.Schema{
@@ -171,13 +174,48 @@ func TestProvider_UpdateVector(t *testing.T) {
 		repo := &fakeObjectsRepo{}
 		logger, _ := test.NewNullLogger()
 
-		p := NewProvider(logger)
+		p := NewProvider(logger, config.Config{})
 		p.Register(mod)
 		p.SetSchemaGetter(&fakeSchemaGetter{sch})
 
 		obj := &models.Object{Class: className, ID: newUUID()}
 		err := p.UpdateVector(ctx, obj, &class, repo.Object, logger)
 		assert.Nil(t, err)
+	})
+
+	t.Run("with missing vectorizer modconfig", func(t *testing.T) {
+		ctx := context.Background()
+		class := &models.Class{
+			Class:             "SomeClass",
+			VectorIndexConfig: hnsw.UserConfig{},
+			Vectorizer:        "text2vec-contextionary",
+		}
+		mod := newDummyModule("", "")
+		logger, _ := test.NewNullLogger()
+
+		p := NewProvider(logger, config.Config{})
+		p.Register(mod)
+		p.SetSchemaGetter(&fakeSchemaGetter{schema.Schema{}})
+
+		obj := &models.Object{Class: class.Class, ID: newUUID()}
+		err := p.UpdateVector(ctx, obj, class, (&fakeObjectsRepo{}).Object, logger)
+		expectedErr := fmt.Sprintf("no moduleconfig for class %v present", class.Class)
+		assert.EqualError(t, err, expectedErr)
+	})
+
+	t.Run("with no vectors configuration", func(t *testing.T) {
+		ctx := context.Background()
+		class := &models.Class{
+			Class:      "SomeClass",
+			Vectorizer: "none",
+		}
+
+		logger, _ := test.NewNullLogger()
+		p := NewProvider(logger, config.Config{})
+
+		obj := &models.Object{Class: class.Class, ID: newUUID()}
+		err := p.UpdateVector(ctx, obj, class, (&fakeObjectsRepo{}).Object, logger)
+		require.NoError(t, err)
 	})
 
 	t.Run("with ReferenceVectorizer", func(t *testing.T) {
@@ -190,6 +228,7 @@ func TestProvider_UpdateVector(t *testing.T) {
 			ModuleConfig: map[string]interface{}{
 				modName: struct{}{},
 			},
+			Vectorizer:        "text2vec-contextionary",
 			VectorIndexConfig: hnsw.UserConfig{},
 		}
 
@@ -199,33 +238,13 @@ func TestProvider_UpdateVector(t *testing.T) {
 		repo := &fakeObjectsRepo{}
 		logger, _ := test.NewNullLogger()
 
-		p := NewProvider(logger)
+		p := NewProvider(logger, config.Config{})
 		p.Register(mod)
 		p.SetSchemaGetter(&fakeSchemaGetter{sch})
 
 		obj := &models.Object{Class: className, ID: newUUID()}
 		err := p.UpdateVector(ctx, obj, class, repo.Object, logger)
 		assert.Nil(t, err)
-	})
-
-	t.Run("with nonexistent class", func(t *testing.T) {
-		ctx := context.Background()
-		class := &models.Class{
-			Class:             "SomeClass",
-			VectorIndexConfig: hnsw.UserConfig{},
-		}
-		mod := newDummyModule("", "")
-		repo := &fakeObjectsRepo{}
-		logger, _ := test.NewNullLogger()
-
-		p := NewProvider(logger)
-		p.Register(mod)
-		p.SetSchemaGetter(&fakeSchemaGetter{schema.Schema{}})
-
-		obj := &models.Object{Class: "Other Class", ID: newUUID()}
-		err := p.UpdateVector(ctx, obj, class, repo.Object, logger)
-		expectedErr := fmt.Sprintf("no moduleconfig for class %v present", class.Class)
-		assert.EqualError(t, err, expectedErr)
 	})
 
 	t.Run("with nonexistent vector index config type", func(t *testing.T) {
@@ -238,6 +257,7 @@ func TestProvider_UpdateVector(t *testing.T) {
 			ModuleConfig: map[string]interface{}{
 				modName: struct{}{},
 			},
+			Vectorizer:        "text2vec-contextionary",
 			VectorIndexConfig: struct{}{},
 		}
 		sch := schema.Schema{Objects: &models.Schema{
@@ -246,7 +266,7 @@ func TestProvider_UpdateVector(t *testing.T) {
 		repo := &fakeObjectsRepo{}
 		logger, _ := test.NewNullLogger()
 
-		p := NewProvider(logger)
+		p := NewProvider(logger, config.Config{})
 		p.Register(mod)
 		p.SetSchemaGetter(&fakeSchemaGetter{sch})
 
@@ -255,7 +275,41 @@ func TestProvider_UpdateVector(t *testing.T) {
 		err := p.UpdateVector(ctx, obj, class, repo.Object, logger)
 		expectedErr := "vector index config (struct {}) is not of type HNSW, " +
 			"but objects manager is restricted to HNSW"
-		assert.EqualError(t, err, expectedErr)
+		require.ErrorContains(t, err, expectedErr)
+	})
+
+	t.Run("with ColBERT Vectorizer", func(t *testing.T) {
+		ctx := context.Background()
+		modName := "colbert"
+		className := "SomeClass"
+		mod := newDummyModule(modName, modulecapabilities.Text2Multivec)
+		class := models.Class{
+			Class: className,
+			VectorConfig: map[string]models.VectorConfig{
+				"colbert": {
+					Vectorizer:        map[string]interface{}{modName: map[string]interface{}{}},
+					VectorIndexConfig: hnsw.UserConfig{Multivector: hnsw.MultivectorConfig{Enabled: true}},
+					VectorIndexType:   "hnsw",
+				},
+			},
+		}
+		sch := schema.Schema{
+			Objects: &models.Schema{
+				Classes: []*models.Class{&class},
+			},
+		}
+		repo := &fakeObjectsRepo{}
+		logger, _ := test.NewNullLogger()
+
+		p := NewProvider(logger, config.Config{})
+		p.Register(mod)
+		p.SetSchemaGetter(&fakeSchemaGetter{sch})
+
+		obj := &models.Object{Class: className, ID: newUUID()}
+		err := p.UpdateVector(ctx, obj, &class, repo.Object, logger)
+		assert.NoError(t, err)
+		assert.NotEmpty(t, obj.Vectors)
+		assert.Equal(t, [][]float32{{0.11, 0.22, 0.33}, {0.11, 0.22, 0.33}}, obj.Vectors["colbert"])
 	})
 }
 

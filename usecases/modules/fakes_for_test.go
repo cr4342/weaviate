@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -13,10 +13,10 @@ package modules
 
 import (
 	"context"
-	"net/http"
 
 	"github.com/go-openapi/strfmt"
 	"github.com/stretchr/testify/mock"
+
 	"github.com/weaviate/weaviate/entities/additional"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/modulecapabilities"
@@ -29,6 +29,8 @@ func newDummyModule(name string, t modulecapabilities.ModuleType) modulecapabili
 	switch t {
 	case modulecapabilities.Text2Vec:
 		return newDummyText2VecModule(name, nil)
+	case modulecapabilities.Text2Multivec:
+		return newDummyText2ColBERTModule(name, nil)
 	case modulecapabilities.Ref2Vec:
 		return newDummyRef2VecModule(name)
 	default:
@@ -55,11 +57,6 @@ func (m dummyText2VecModuleNoCapabilities) Init(ctx context.Context,
 	return nil
 }
 
-// TODO remove as this is a capability
-func (m dummyText2VecModuleNoCapabilities) RootHandler() http.Handler {
-	return nil
-}
-
 func (m dummyText2VecModuleNoCapabilities) Type() modulecapabilities.ModuleType {
 	return modulecapabilities.Text2Vec
 }
@@ -83,6 +80,48 @@ func (m dummyText2VecModuleNoCapabilities) VectorizeBatch(ctx context.Context, o
 	return vecs, nil, errs
 }
 
+func newDummyText2ColBERTModule(name string, mediaProperties []string) dummyText2ColBERTModuleNoCapabilities {
+	return dummyText2ColBERTModuleNoCapabilities{name: name, mediaProperties: mediaProperties}
+}
+
+type dummyText2ColBERTModuleNoCapabilities struct {
+	name            string
+	mediaProperties []string
+}
+
+func (m dummyText2ColBERTModuleNoCapabilities) Name() string {
+	return m.name
+}
+
+func (m dummyText2ColBERTModuleNoCapabilities) Init(ctx context.Context,
+	params moduletools.ModuleInitParams,
+) error {
+	return nil
+}
+
+func (m dummyText2ColBERTModuleNoCapabilities) Type() modulecapabilities.ModuleType {
+	return modulecapabilities.Text2Multivec
+}
+
+func (m dummyText2ColBERTModuleNoCapabilities) VectorizeObject(ctx context.Context,
+	in *models.Object, cfg moduletools.ClassConfig,
+) ([][]float32, models.AdditionalProperties, error) {
+	return [][]float32{{0.11, 0.22, 0.33}, {0.11, 0.22, 0.33}}, nil, nil
+}
+
+func (m dummyText2ColBERTModuleNoCapabilities) VectorizableProperties(cfg moduletools.ClassConfig) (bool, []string, error) {
+	return true, m.mediaProperties, nil
+}
+
+func (m dummyText2ColBERTModuleNoCapabilities) VectorizeBatch(ctx context.Context, objs []*models.Object, skipObject []bool, cfg moduletools.ClassConfig) ([][][]float32, []models.AdditionalProperties, map[int]error) {
+	errs := make(map[int]error, 0)
+	vecs := make([][][]float32, len(objs))
+	for i := range vecs {
+		vecs[i] = [][]float32{{0.1, 0.2, 0.3}, {0.1, 0.2, 0.3}}
+	}
+	return vecs, nil, errs
+}
+
 func newDummyRef2VecModule(name string) dummyRef2VecModuleNoCapabilities {
 	return dummyRef2VecModuleNoCapabilities{name: name}
 }
@@ -98,11 +137,6 @@ func (m dummyRef2VecModuleNoCapabilities) Name() string {
 func (m dummyRef2VecModuleNoCapabilities) Init(ctx context.Context,
 	params moduletools.ModuleInitParams,
 ) error {
-	return nil
-}
-
-// TODO remove as this is a capability
-func (m dummyRef2VecModuleNoCapabilities) RootHandler() http.Handler {
 	return nil
 }
 
@@ -132,11 +166,6 @@ func (m dummyNonVectorizerModule) Name() string {
 func (m dummyNonVectorizerModule) Init(ctx context.Context,
 	params moduletools.ModuleInitParams,
 ) error {
-	return nil
-}
-
-// TODO remove as this is a capability
-func (m dummyNonVectorizerModule) RootHandler() http.Handler {
 	return nil
 }
 

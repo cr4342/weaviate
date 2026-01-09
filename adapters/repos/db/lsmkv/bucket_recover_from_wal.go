@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,22 +14,22 @@ package lsmkv
 import (
 	"bufio"
 	"context"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/pkg/errors"
+
 	"github.com/weaviate/weaviate/entities/diskio"
 )
 
 var logOnceWhenRecoveringFromWAL sync.Once
 
-func (b *Bucket) mayRecoverFromCommitLogs(ctx context.Context) error {
-	beforeAll := time.Now()
-	defer b.metrics.TrackStartupBucketRecovery(beforeAll)
-
+func (b *Bucket) mayRecoverFromCommitLogs(ctx context.Context, sg *SegmentGroup, files map[string]int64) (err error) {
 	// the context is only ever checked once at the beginning, as there is no
 	// point in aborting an ongoing recovery. It makes more sense to let it
 	// complete and have the next recovery (this is called once per bucket) run
@@ -40,94 +40,142 @@ func (b *Bucket) mayRecoverFromCommitLogs(ctx context.Context) error {
 		return errors.Wrap(err, "recover commit log")
 	}
 
-	list, err := os.ReadDir(b.dir)
-	if err != nil {
-		return err
-	}
-
 	var walFileNames []string
-	for _, fileInfo := range list {
-		if filepath.Ext(fileInfo.Name()) != ".wal" {
+	for file, size := range files {
+		if filepath.Ext(file) != ".wal" {
 			// skip, this could be disk segments, etc.
 			continue
 		}
 
-		walFileNames = append(walFileNames, fileInfo.Name())
+		path := filepath.Join(b.dir, file)
+
+		if size == 0 {
+			err := os.Remove(path)
+			if err != nil {
+				return errors.Wrap(err, "remove empty wal file")
+			}
+			continue
+		}
+
+		walFileNames = append(walFileNames, file)
 	}
 
-	// recover from each log
-	for _, fname := range walFileNames {
-		path := filepath.Join(b.dir, strings.TrimSuffix(fname, ".wal"))
+	if len(walFileNames) == 0 {
+		// nothing to do
+		return nil
+	}
 
-		cl, err := newCommitLogger(path)
-		if err != nil {
-			return errors.Wrap(err, "init commit logger")
-		}
-		defer cl.close()
-
-		cl.pause()
-		defer cl.unpause()
-
-		stat, err := cl.file.Stat()
-		if err != nil {
-			return errors.Wrap(err, "stat commit log")
-		}
-
-		if stat.Size() == 0 {
-			b.logger.WithField("action", "lsm_recover_from_active_wal").
-				WithField("path", path).
-				Warning("empty write-ahead-log found. Did weaviate crash prior to this or the tenant on/loaded from the cloud? Nothing to recover from this file.")
-			continue
-		}
-
-		mt, err := newMemtable(path, b.strategy, b.secondaryIndices, cl, b.metrics, b.logger)
-		if err != nil {
-			return err
-		}
-
-		logOnceWhenRecoveringFromWAL.Do(func() {
-			b.logger.WithField("action", "lsm_recover_from_active_wal").
-				Warning("active write-ahead-log found. Did weaviate crash prior to this?")
-		})
-
+	logOnceWhenRecoveringFromWAL.Do(func() {
 		b.logger.WithField("action", "lsm_recover_from_active_wal").
-			WithField("path", path).
-			Debug("active write-ahead-log found. Did weaviate crash prior to this or the tenant on/loaded from the cloud? Trying to recover...")
+			WithField("path", b.dir).
+			Debug("active write-ahead-log found")
+	})
 
-		meteredReader := diskio.NewMeteredReader(bufio.NewReader(cl.file), b.metrics.TrackStartupReadWALDiskIO)
+	start := time.Now()
 
-		err = newCommitLoggerParser(b.strategy, meteredReader, mt).Do()
+	b.metrics.IncWalRecoveryCount(b.strategy)
+	b.metrics.IncWalRecoveryInProgress(b.strategy)
+
+	defer func() {
+		b.metrics.DecWalRecoveryInProgress(b.strategy)
+
 		if err != nil {
-			b.logger.WithField("action", "lsm_recover_from_active_wal_corruption").
+			b.metrics.IncWalRecoveryFailureCount(b.strategy)
+			return
+		}
+
+		b.metrics.ObserveWalRecoveryDuration(b.strategy, time.Since(start))
+	}()
+
+	recovered := false
+
+	// recover from each log
+	for i, fname := range walFileNames {
+		if err := func() error {
+			walForActiveMemtable := i == len(walFileNames)-1
+
+			path := filepath.Join(b.dir, strings.TrimSuffix(fname, ".wal"))
+
+			cl, err := newCommitLogger(path, b.strategy, files[fname])
+			if err != nil {
+				return errors.Wrap(err, "init commit logger")
+			}
+			if !walForActiveMemtable {
+				defer cl.close()
+			}
+
+			cl.pause()
+			defer cl.unpause()
+
+			mt, err := newMemtable(path, b.strategy, b.secondaryIndices,
+				cl, b.metrics, b.logger, b.enableChecksumValidation, b.bm25Config, b.writeSegmentInfoIntoFileName, b.allocChecker, b.shouldSkipKey)
+			if err != nil {
+				return err
+			}
+
+			_, err = cl.file.Seek(0, io.SeekStart)
+			if err != nil {
+				return err
+			}
+
+			meteredReader := diskio.NewMeteredReader(cl.file, b.metrics.TrackStartupReadWALDiskIO)
+			errRecovery := newCommitLoggerParser(b.strategy, bufio.NewReaderSize(meteredReader, 32*1024), mt).Do()
+			if errRecovery != nil {
+				b.logger.WithField("action", "lsm_recover_from_active_wal_corruption").
+					WithField("path", filepath.Join(b.dir, fname)).
+					Error(errors.Wrap(err, "write-ahead-log ended abruptly, some elements may not have been recovered"))
+			}
+
+			if mt.strategy == StrategyInverted {
+				mt.averagePropLength, _ = sg.GetAveragePropertyLength()
+			}
+
+			// immediately flush the .wal file if there have been any damages during recovery. This means that the file is
+			// damaged and cannot be used for new writes.
+			if walForActiveMemtable && errRecovery == nil {
+				_, err = cl.file.Seek(0, io.SeekEnd)
+				if err != nil {
+					return err
+				}
+				b.active = mt
+			} else {
+				segmentPath, err := mt.flush()
+				if err != nil {
+					return errors.Wrap(err, "flush memtable after WAL recovery")
+				}
+
+				if mt.Size() == 0 {
+					return nil
+				}
+
+				if err := sg.add(segmentPath); err != nil {
+					return err
+				}
+			}
+
+			if b.strategy == StrategyReplace && b.monitorCount {
+				// having just flushed the memtable we now have the most up2date count which
+				// is a good place to update the metric
+				b.metrics.ObjectCount(sg.count())
+			}
+
+			b.logger.WithField("action", "lsm_recover_from_active_wal_success").
 				WithField("path", filepath.Join(b.dir, fname)).
-				Error(errors.Wrap(err, "write-ahead-log ended abruptly, some elements may not have been recovered"))
-		}
+				Debug("successfully recovered from write-ahead-log")
 
-		if strings.Contains(mt.path, "_searchable") && os.Getenv("USE_INVERTED_SEARCHABLE") == "true" {
-			b.desiredStrategy = StrategyInverted
-			mt.flushStrategy = StrategyInverted
-		}
-		if err := mt.flush(); err != nil {
-			return errors.Wrap(err, "flush memtable after WAL recovery")
-		}
-
-		if mt.Size() == 0 {
-			continue
-		}
-
-		if err := b.disk.add(path + ".db"); err != nil {
+			return nil
+		}(); err != nil {
 			return err
 		}
 
-		if b.strategy == StrategyReplace && b.monitorCount {
-			// having just flushed the memtable we now have the most up2date count which
-			// is a good place to update the metric
-			b.metrics.ObjectCount(b.disk.count())
-		}
+		recovered = true
+	}
 
-		b.logger.WithField("action", "lsm_recover_from_active_wal_success").
-			WithField("path", filepath.Join(b.dir, fname)).
-			Info("successfully recovered from write-ahead-log")
+	// force re-sort if any segment was added
+	if recovered {
+		sort.Slice(sg.segments, func(i, j int) bool {
+			return sg.segments[i].getPath() < sg.segments[j].getPath()
+		})
 	}
 
 	return nil

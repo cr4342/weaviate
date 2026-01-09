@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema"
 )
@@ -215,9 +216,9 @@ func TestUpdateTenants(t *testing.T) {
 			expectedTenants: tenants,
 			mockCalls: func(fakeMetaHandler *fakeSchemaManager) {
 				fakeMetaHandler.On("UpdateTenants", mock.Anything, mock.Anything).Return(nil)
-				fakeMetaHandler.On("QueryTenants", mock.Anything, mock.Anything).Return([]*models.TenantResponse{
-					{Tenant: models.Tenant{Name: tenants[0].Name, ActivityStatus: models.TenantActivityStatusCOLD}},
-					{Tenant: models.Tenant{Name: tenants[1].Name, ActivityStatus: models.TenantActivityStatusHOT}},
+				fakeMetaHandler.On("QueryTenants", mock.Anything, mock.Anything).Return([]*models.Tenant{
+					{Name: tenants[0].Name, ActivityStatus: models.TenantActivityStatusCOLD},
+					{Name: tenants[1].Name, ActivityStatus: models.TenantActivityStatusHOT},
 				}, 0, nil)
 			},
 		},
@@ -229,9 +230,9 @@ func TestUpdateTenants(t *testing.T) {
 			expectedTenants: tenants,
 			mockCalls: func(fakeMetaHandler *fakeSchemaManager) {
 				fakeMetaHandler.On("UpdateTenants", mock.Anything, mock.Anything).Return(nil)
-				fakeMetaHandler.On("QueryTenants", mock.Anything, mock.Anything).Return([]*models.TenantResponse{
-					{Tenant: models.Tenant{Name: tenants[0].Name, ActivityStatus: models.TenantActivityStatusCOLD}},
-					{Tenant: models.Tenant{Name: tenants[1].Name, ActivityStatus: models.TenantActivityStatusHOT}},
+				fakeMetaHandler.On("QueryTenants", mock.Anything, mock.Anything).Return([]*models.Tenant{
+					{Name: tenants[0].Name, ActivityStatus: models.TenantActivityStatusCOLD},
+					{Name: tenants[1].Name, ActivityStatus: models.TenantActivityStatusHOT},
 				}, 0, nil)
 			},
 		},
@@ -243,9 +244,9 @@ func TestUpdateTenants(t *testing.T) {
 			expectedTenants: tenants,
 			mockCalls: func(fakeMetaHandler *fakeSchemaManager) {
 				fakeMetaHandler.On("UpdateTenants", mock.Anything, mock.Anything).Return(nil)
-				fakeMetaHandler.On("QueryTenants", mock.Anything, mock.Anything).Return([]*models.TenantResponse{
-					{Tenant: models.Tenant{Name: tenants[0].Name, ActivityStatus: models.TenantActivityStatusCOLD}},
-					{Tenant: models.Tenant{Name: tenants[1].Name, ActivityStatus: models.TenantActivityStatusHOT}},
+				fakeMetaHandler.On("QueryTenants", mock.Anything, mock.Anything).Return([]*models.Tenant{
+					{Name: tenants[0].Name, ActivityStatus: models.TenantActivityStatusCOLD},
+					{Name: tenants[1].Name, ActivityStatus: models.TenantActivityStatusHOT},
 				}, 0, nil)
 			},
 		},
@@ -299,9 +300,9 @@ func TestUpdateTenants(t *testing.T) {
 			},
 			mockCalls: func(fakeMetaHandler *fakeSchemaManager) {
 				fakeMetaHandler.On("UpdateTenants", mock.Anything, mock.Anything).Return(nil)
-				fakeMetaHandler.On("QueryTenants", mock.Anything, mock.Anything).Return([]*models.TenantResponse{
-					{Tenant: models.Tenant{Name: tenants[0].Name, ActivityStatus: models.TenantActivityStatusCOLD}},
-					{Tenant: models.Tenant{Name: tenants[1].Name, ActivityStatus: models.TenantActivityStatusHOT}},
+				fakeMetaHandler.On("QueryTenants", mock.Anything, mock.Anything).Return([]*models.Tenant{
+					{Name: tenants[0].Name, ActivityStatus: models.TenantActivityStatusCOLD},
+					{Name: tenants[1].Name, ActivityStatus: models.TenantActivityStatusHOT},
 				}, 0, nil)
 			},
 		},
@@ -452,4 +453,84 @@ func TestDeleteTenants(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGetConsistentTenants_WithAlias(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("get tenants via alias - alias resolves to existing class", func(t *testing.T) {
+		handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
+
+		className := "RealClass"
+		aliasName := "TestAlias"
+		expectedTenants := []*models.Tenant{
+			{Name: "tenant1"},
+			{Name: "tenant2"},
+		}
+
+		// Mock the tenant retrieval with the resolved class name
+		fakeSchemaManager.On("QueryTenants", className, mock.Anything).Return(expectedTenants, uint64(0), nil)
+
+		// Create a custom fakeSchemaManager with alias support
+		fakeSchemaManagerWithAlias := &fakeSchemaManagerWithAlias{
+			fakeSchemaManager: fakeSchemaManager,
+			aliasMap:          map[string]string{aliasName: className},
+		}
+		handler.schemaReader = fakeSchemaManagerWithAlias
+
+		tenants, err := handler.GetConsistentTenants(ctx, nil, aliasName, true, nil)
+		require.NoError(t, err)
+		assert.Equal(t, expectedTenants, tenants)
+		fakeSchemaManager.AssertExpectations(t)
+	})
+
+	t.Run("get tenants via alias - alias resolves to empty (fallback to direct name)", func(t *testing.T) {
+		handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
+
+		aliasName := "NonExistentAlias"
+		expectedTenants := []*models.Tenant{
+			{Name: "tenant1"},
+		}
+
+		// Mock the tenant retrieval with the alias name (will be called since alias doesn't resolve)
+		fakeSchemaManager.On("QueryTenants", aliasName, mock.Anything).Return(expectedTenants, uint64(0), nil)
+
+		// Create a custom fakeSchemaManager with empty alias resolution
+		fakeSchemaManagerWithAlias := &fakeSchemaManagerWithAlias{
+			fakeSchemaManager: fakeSchemaManager,
+			aliasMap:          map[string]string{}, // empty map
+		}
+		handler.schemaReader = fakeSchemaManagerWithAlias
+
+		tenants, err := handler.GetConsistentTenants(ctx, nil, aliasName, true, nil)
+		require.NoError(t, err)
+		assert.Equal(t, expectedTenants, tenants)
+		fakeSchemaManager.AssertExpectations(t)
+	})
+
+	t.Run("get tenants via direct class name - no alias resolution needed", func(t *testing.T) {
+		handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
+
+		className := "RealClass"
+		expectedTenants := []*models.Tenant{
+			{Name: "tenant1"},
+			{Name: "tenant2"},
+		}
+
+		// Mock the direct tenant retrieval
+		fakeSchemaManager.On("QueryTenants", className, mock.Anything).Return(expectedTenants, uint64(0), nil)
+
+		// Create a custom fakeSchemaManager (alias resolution returns empty for direct class names)
+		fakeSchemaManagerWithAlias := &fakeSchemaManagerWithAlias{
+			fakeSchemaManager: fakeSchemaManager,
+			aliasMap:          map[string]string{}, // empty map
+		}
+		handler.schemaReader = fakeSchemaManagerWithAlias
+
+		tenants, err := handler.GetConsistentTenants(ctx, nil, className, true, nil)
+		require.NoError(t, err)
+		assert.Equal(t, expectedTenants, tenants)
+		fakeSchemaManager.AssertExpectations(t)
+	})
 }

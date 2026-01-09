@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -15,12 +15,13 @@ import (
 	"context"
 
 	"github.com/pkg/errors"
+	"github.com/weaviate/weaviate/entities/dto"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/modulecapabilities"
-	"github.com/weaviate/weaviate/entities/types"
+	"github.com/weaviate/weaviate/usecases/config"
 )
 
-func vectorFromSearchParam[T types.Embedding](
+func vectorFromSearchParam[T dto.Embedding](
 	ctx context.Context,
 	class *models.Class,
 	mod modulecapabilities.Module,
@@ -28,6 +29,7 @@ func vectorFromSearchParam[T types.Embedding](
 	params interface{},
 	findVectorFn modulecapabilities.FindVectorFn[T],
 	isModuleNameEqualFn func(module modulecapabilities.Module, targetModule string) bool,
+	dbConfig *config.Config,
 ) (bool, T, error) {
 	var moduleName string
 	var vectorSearches map[string]modulecapabilities.VectorForParams[T]
@@ -45,8 +47,8 @@ func vectorFromSearchParam[T types.Embedding](
 	}
 	if vectorSearches != nil {
 		if searchVectorFn := vectorSearches[param]; searchVectorFn != nil {
-			cfg := NewClassBasedModuleConfig(class, moduleName, tenant, targetVector)
-			vector, err := searchVectorFn.VectorForParams(ctx, params, class.Class, findVectorFn, cfg)
+			cfg := NewClassBasedModuleConfig(class, moduleName, tenant, targetVector, dbConfig)
+			vector, err := searchVectorFn(ctx, params, class.Class, findVectorFn, cfg)
 			if err != nil {
 				return true, nil, errors.Errorf("vectorize params: %v", err)
 			}
@@ -57,19 +59,20 @@ func vectorFromSearchParam[T types.Embedding](
 	return false, nil, nil
 }
 
-func crossClassVectorFromSearchParam[T types.Embedding](
+func crossClassVectorFromSearchParam[T dto.Embedding](
 	ctx context.Context,
 	mod modulecapabilities.Module,
 	param string,
 	params interface{},
 	findVectorFn modulecapabilities.FindVectorFn[T],
 	getTargetVectorFn func(class *models.Class, params interface{}) ([]string, error),
+	dbConfig *config.Config,
 ) (bool, T, string, error) {
 	if searcher, ok := mod.(modulecapabilities.Searcher[T]); ok {
 		if vectorSearches := searcher.VectorSearches(); vectorSearches != nil {
 			if searchVectorFn := vectorSearches[param]; searchVectorFn != nil {
-				cfg := NewCrossClassModuleConfig()
-				vector, err := searchVectorFn.VectorForParams(ctx, params, "", findVectorFn, cfg)
+				cfg := NewCrossClassModuleConfig(dbConfig)
+				vector, err := searchVectorFn(ctx, params, "", findVectorFn, cfg)
 				if err != nil {
 					return true, nil, "", errors.Errorf("vectorize params: %v", err)
 				}
@@ -88,15 +91,16 @@ func crossClassVectorFromSearchParam[T types.Embedding](
 	return false, nil, "", nil
 }
 
-func vectorFromInput[T types.Embedding](
+func vectorFromInput[T dto.Embedding](
 	ctx context.Context,
 	mod modulecapabilities.Module,
 	class *models.Class,
 	input, targetVector string,
+	dbConfig *config.Config,
 ) (bool, T, error) {
 	if vectorizer, ok := mod.(modulecapabilities.InputVectorizer[T]); ok {
 		// does not access any objects, therefore tenant is irrelevant
-		cfg := NewClassBasedModuleConfig(class, mod.Name(), "", targetVector)
+		cfg := NewClassBasedModuleConfig(class, mod.Name(), "", targetVector, dbConfig)
 		vector, err := vectorizer.VectorizeInput(ctx, input, cfg)
 		return true, vector, err
 	}

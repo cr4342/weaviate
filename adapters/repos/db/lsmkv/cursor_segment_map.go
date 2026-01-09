@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -24,25 +24,26 @@ type segmentCursorMap struct {
 	nextOffset uint64
 }
 
-func (s *segment) newMapCursor() *segmentCursorMap {
+func (s *segment) newMapCursor() innerCursorMap {
 	return &segmentCursorMap{
 		segment: s,
 	}
 }
 
 func (sg *SegmentGroup) newMapCursors() ([]innerCursorMap, func()) {
-	sg.maintenanceLock.RLock()
-	out := make([]innerCursorMap, len(sg.segments))
+	segments, release := sg.getConsistentViewOfSegments()
 
-	for i, segment := range sg.segments {
-		if segment.strategy == segmentindex.StrategyInverted {
+	out := make([]innerCursorMap, len(segments))
+
+	for i, segment := range segments {
+		if segment.getStrategy() == segmentindex.StrategyInverted {
 			out[i] = segment.newInvertedCursorReusable()
 		} else {
 			out[i] = segment.newMapCursor()
 		}
 	}
 
-	return out, sg.maintenanceLock.RUnlock
+	return out, release
 }
 
 func (s *segmentCursorMap) decode(parsed segmentCollectionNode) ([]MapPair, error) {
@@ -113,6 +114,10 @@ func (s *segmentCursorMap) next() ([]byte, []MapPair, error) {
 }
 
 func (s *segmentCursorMap) first() ([]byte, []MapPair, error) {
+	if s.segment.dataStartPos == s.segment.dataEndPos {
+		return nil, nil, lsmkv.NotFound
+	}
+
 	s.nextOffset = s.segment.dataStartPos
 
 	var parsed segmentCollectionNode
@@ -141,17 +146,21 @@ func (s *segmentCursorMap) first() ([]byte, []MapPair, error) {
 }
 
 func (s *segmentCursorMap) parseCollectionNode(offset nodeOffset) (segmentCollectionNode, error) {
-	r, err := s.segment.newNodeReader(offset)
+	r, err := s.segment.newNodeReader(offset, "segmentCursorMap")
 	if err != nil {
 		return segmentCollectionNode{}, err
 	}
+	defer r.Release()
+
 	return ParseCollectionNode(r)
 }
 
 func (s *segmentCursorMap) parseInvertedNode(offset nodeOffset) (segmentCollectionNode, error) {
-	r, err := s.segment.newNodeReader(offset)
+	r, err := s.segment.newNodeReader(offset, "segmentCursorMap")
 	if err != nil {
 		return segmentCollectionNode{}, err
 	}
+	defer r.Release()
+
 	return ParseInvertedNode(r)
 }

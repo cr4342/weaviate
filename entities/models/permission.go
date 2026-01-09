@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -26,15 +26,18 @@ import (
 	"github.com/go-openapi/validate"
 )
 
-// Permission permissions attached to a role.
+// Permission Permissions attached to a role.
 //
 // swagger:model Permission
 type Permission struct {
 
-	// allowed actions in weaviate.
+	// Allowed actions in weaviate.
 	// Required: true
-	// Enum: [manage_backups read_cluster manage_data create_data read_data update_data delete_data read_nodes manage_roles read_roles manage_collections create_collections read_collections update_collections delete_collections]
+	// Enum: [manage_backups read_cluster create_data read_data update_data delete_data read_nodes create_roles read_roles update_roles delete_roles create_collections read_collections update_collections delete_collections assign_and_revoke_users create_users read_users update_users delete_users create_tenants read_tenants update_tenants delete_tenants create_replicate read_replicate update_replicate delete_replicate create_aliases read_aliases update_aliases delete_aliases assign_and_revoke_groups read_groups]
 	Action *string `json:"action"`
+
+	// aliases
+	Aliases *PermissionAliases `json:"aliases,omitempty"`
 
 	// backups
 	Backups *PermissionBackups `json:"backups,omitempty"`
@@ -45,11 +48,23 @@ type Permission struct {
 	// data
 	Data *PermissionData `json:"data,omitempty"`
 
+	// groups
+	Groups *PermissionGroups `json:"groups,omitempty"`
+
 	// nodes
 	Nodes *PermissionNodes `json:"nodes,omitempty"`
 
+	// replicate
+	Replicate *PermissionReplicate `json:"replicate,omitempty"`
+
 	// roles
 	Roles *PermissionRoles `json:"roles,omitempty"`
+
+	// tenants
+	Tenants *PermissionTenants `json:"tenants,omitempty"`
+
+	// users
+	Users *PermissionUsers `json:"users,omitempty"`
 }
 
 // Validate validates this permission
@@ -57,6 +72,10 @@ func (m *Permission) Validate(formats strfmt.Registry) error {
 	var res []error
 
 	if err := m.validateAction(formats); err != nil {
+		res = append(res, err)
+	}
+
+	if err := m.validateAliases(formats); err != nil {
 		res = append(res, err)
 	}
 
@@ -72,11 +91,27 @@ func (m *Permission) Validate(formats strfmt.Registry) error {
 		res = append(res, err)
 	}
 
+	if err := m.validateGroups(formats); err != nil {
+		res = append(res, err)
+	}
+
 	if err := m.validateNodes(formats); err != nil {
 		res = append(res, err)
 	}
 
+	if err := m.validateReplicate(formats); err != nil {
+		res = append(res, err)
+	}
+
 	if err := m.validateRoles(formats); err != nil {
+		res = append(res, err)
+	}
+
+	if err := m.validateTenants(formats); err != nil {
+		res = append(res, err)
+	}
+
+	if err := m.validateUsers(formats); err != nil {
 		res = append(res, err)
 	}
 
@@ -90,7 +125,7 @@ var permissionTypeActionPropEnum []interface{}
 
 func init() {
 	var res []string
-	if err := json.Unmarshal([]byte(`["manage_backups","read_cluster","manage_data","create_data","read_data","update_data","delete_data","read_nodes","manage_roles","read_roles","manage_collections","create_collections","read_collections","update_collections","delete_collections"]`), &res); err != nil {
+	if err := json.Unmarshal([]byte(`["manage_backups","read_cluster","create_data","read_data","update_data","delete_data","read_nodes","create_roles","read_roles","update_roles","delete_roles","create_collections","read_collections","update_collections","delete_collections","assign_and_revoke_users","create_users","read_users","update_users","delete_users","create_tenants","read_tenants","update_tenants","delete_tenants","create_replicate","read_replicate","update_replicate","delete_replicate","create_aliases","read_aliases","update_aliases","delete_aliases","assign_and_revoke_groups","read_groups"]`), &res); err != nil {
 		panic(err)
 	}
 	for _, v := range res {
@@ -105,9 +140,6 @@ const (
 
 	// PermissionActionReadCluster captures enum value "read_cluster"
 	PermissionActionReadCluster string = "read_cluster"
-
-	// PermissionActionManageData captures enum value "manage_data"
-	PermissionActionManageData string = "manage_data"
 
 	// PermissionActionCreateData captures enum value "create_data"
 	PermissionActionCreateData string = "create_data"
@@ -124,14 +156,17 @@ const (
 	// PermissionActionReadNodes captures enum value "read_nodes"
 	PermissionActionReadNodes string = "read_nodes"
 
-	// PermissionActionManageRoles captures enum value "manage_roles"
-	PermissionActionManageRoles string = "manage_roles"
+	// PermissionActionCreateRoles captures enum value "create_roles"
+	PermissionActionCreateRoles string = "create_roles"
 
 	// PermissionActionReadRoles captures enum value "read_roles"
 	PermissionActionReadRoles string = "read_roles"
 
-	// PermissionActionManageCollections captures enum value "manage_collections"
-	PermissionActionManageCollections string = "manage_collections"
+	// PermissionActionUpdateRoles captures enum value "update_roles"
+	PermissionActionUpdateRoles string = "update_roles"
+
+	// PermissionActionDeleteRoles captures enum value "delete_roles"
+	PermissionActionDeleteRoles string = "delete_roles"
 
 	// PermissionActionCreateCollections captures enum value "create_collections"
 	PermissionActionCreateCollections string = "create_collections"
@@ -144,6 +179,63 @@ const (
 
 	// PermissionActionDeleteCollections captures enum value "delete_collections"
 	PermissionActionDeleteCollections string = "delete_collections"
+
+	// PermissionActionAssignAndRevokeUsers captures enum value "assign_and_revoke_users"
+	PermissionActionAssignAndRevokeUsers string = "assign_and_revoke_users"
+
+	// PermissionActionCreateUsers captures enum value "create_users"
+	PermissionActionCreateUsers string = "create_users"
+
+	// PermissionActionReadUsers captures enum value "read_users"
+	PermissionActionReadUsers string = "read_users"
+
+	// PermissionActionUpdateUsers captures enum value "update_users"
+	PermissionActionUpdateUsers string = "update_users"
+
+	// PermissionActionDeleteUsers captures enum value "delete_users"
+	PermissionActionDeleteUsers string = "delete_users"
+
+	// PermissionActionCreateTenants captures enum value "create_tenants"
+	PermissionActionCreateTenants string = "create_tenants"
+
+	// PermissionActionReadTenants captures enum value "read_tenants"
+	PermissionActionReadTenants string = "read_tenants"
+
+	// PermissionActionUpdateTenants captures enum value "update_tenants"
+	PermissionActionUpdateTenants string = "update_tenants"
+
+	// PermissionActionDeleteTenants captures enum value "delete_tenants"
+	PermissionActionDeleteTenants string = "delete_tenants"
+
+	// PermissionActionCreateReplicate captures enum value "create_replicate"
+	PermissionActionCreateReplicate string = "create_replicate"
+
+	// PermissionActionReadReplicate captures enum value "read_replicate"
+	PermissionActionReadReplicate string = "read_replicate"
+
+	// PermissionActionUpdateReplicate captures enum value "update_replicate"
+	PermissionActionUpdateReplicate string = "update_replicate"
+
+	// PermissionActionDeleteReplicate captures enum value "delete_replicate"
+	PermissionActionDeleteReplicate string = "delete_replicate"
+
+	// PermissionActionCreateAliases captures enum value "create_aliases"
+	PermissionActionCreateAliases string = "create_aliases"
+
+	// PermissionActionReadAliases captures enum value "read_aliases"
+	PermissionActionReadAliases string = "read_aliases"
+
+	// PermissionActionUpdateAliases captures enum value "update_aliases"
+	PermissionActionUpdateAliases string = "update_aliases"
+
+	// PermissionActionDeleteAliases captures enum value "delete_aliases"
+	PermissionActionDeleteAliases string = "delete_aliases"
+
+	// PermissionActionAssignAndRevokeGroups captures enum value "assign_and_revoke_groups"
+	PermissionActionAssignAndRevokeGroups string = "assign_and_revoke_groups"
+
+	// PermissionActionReadGroups captures enum value "read_groups"
+	PermissionActionReadGroups string = "read_groups"
 )
 
 // prop value enum
@@ -163,6 +255,25 @@ func (m *Permission) validateAction(formats strfmt.Registry) error {
 	// value enum
 	if err := m.validateActionEnum("action", "body", *m.Action); err != nil {
 		return err
+	}
+
+	return nil
+}
+
+func (m *Permission) validateAliases(formats strfmt.Registry) error {
+	if swag.IsZero(m.Aliases) { // not required
+		return nil
+	}
+
+	if m.Aliases != nil {
+		if err := m.Aliases.Validate(formats); err != nil {
+			if ve, ok := err.(*errors.Validation); ok {
+				return ve.ValidateName("aliases")
+			} else if ce, ok := err.(*errors.CompositeError); ok {
+				return ce.ValidateName("aliases")
+			}
+			return err
+		}
 	}
 
 	return nil
@@ -225,6 +336,25 @@ func (m *Permission) validateData(formats strfmt.Registry) error {
 	return nil
 }
 
+func (m *Permission) validateGroups(formats strfmt.Registry) error {
+	if swag.IsZero(m.Groups) { // not required
+		return nil
+	}
+
+	if m.Groups != nil {
+		if err := m.Groups.Validate(formats); err != nil {
+			if ve, ok := err.(*errors.Validation); ok {
+				return ve.ValidateName("groups")
+			} else if ce, ok := err.(*errors.CompositeError); ok {
+				return ce.ValidateName("groups")
+			}
+			return err
+		}
+	}
+
+	return nil
+}
+
 func (m *Permission) validateNodes(formats strfmt.Registry) error {
 	if swag.IsZero(m.Nodes) { // not required
 		return nil
@@ -236,6 +366,25 @@ func (m *Permission) validateNodes(formats strfmt.Registry) error {
 				return ve.ValidateName("nodes")
 			} else if ce, ok := err.(*errors.CompositeError); ok {
 				return ce.ValidateName("nodes")
+			}
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (m *Permission) validateReplicate(formats strfmt.Registry) error {
+	if swag.IsZero(m.Replicate) { // not required
+		return nil
+	}
+
+	if m.Replicate != nil {
+		if err := m.Replicate.Validate(formats); err != nil {
+			if ve, ok := err.(*errors.Validation); ok {
+				return ve.ValidateName("replicate")
+			} else if ce, ok := err.(*errors.CompositeError); ok {
+				return ce.ValidateName("replicate")
 			}
 			return err
 		}
@@ -263,9 +412,51 @@ func (m *Permission) validateRoles(formats strfmt.Registry) error {
 	return nil
 }
 
+func (m *Permission) validateTenants(formats strfmt.Registry) error {
+	if swag.IsZero(m.Tenants) { // not required
+		return nil
+	}
+
+	if m.Tenants != nil {
+		if err := m.Tenants.Validate(formats); err != nil {
+			if ve, ok := err.(*errors.Validation); ok {
+				return ve.ValidateName("tenants")
+			} else if ce, ok := err.(*errors.CompositeError); ok {
+				return ce.ValidateName("tenants")
+			}
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (m *Permission) validateUsers(formats strfmt.Registry) error {
+	if swag.IsZero(m.Users) { // not required
+		return nil
+	}
+
+	if m.Users != nil {
+		if err := m.Users.Validate(formats); err != nil {
+			if ve, ok := err.(*errors.Validation); ok {
+				return ve.ValidateName("users")
+			} else if ce, ok := err.(*errors.CompositeError); ok {
+				return ce.ValidateName("users")
+			}
+			return err
+		}
+	}
+
+	return nil
+}
+
 // ContextValidate validate this permission based on the context it is used
 func (m *Permission) ContextValidate(ctx context.Context, formats strfmt.Registry) error {
 	var res []error
+
+	if err := m.contextValidateAliases(ctx, formats); err != nil {
+		res = append(res, err)
+	}
 
 	if err := m.contextValidateBackups(ctx, formats); err != nil {
 		res = append(res, err)
@@ -279,7 +470,15 @@ func (m *Permission) ContextValidate(ctx context.Context, formats strfmt.Registr
 		res = append(res, err)
 	}
 
+	if err := m.contextValidateGroups(ctx, formats); err != nil {
+		res = append(res, err)
+	}
+
 	if err := m.contextValidateNodes(ctx, formats); err != nil {
+		res = append(res, err)
+	}
+
+	if err := m.contextValidateReplicate(ctx, formats); err != nil {
 		res = append(res, err)
 	}
 
@@ -287,9 +486,33 @@ func (m *Permission) ContextValidate(ctx context.Context, formats strfmt.Registr
 		res = append(res, err)
 	}
 
+	if err := m.contextValidateTenants(ctx, formats); err != nil {
+		res = append(res, err)
+	}
+
+	if err := m.contextValidateUsers(ctx, formats); err != nil {
+		res = append(res, err)
+	}
+
 	if len(res) > 0 {
 		return errors.CompositeValidationError(res...)
 	}
+	return nil
+}
+
+func (m *Permission) contextValidateAliases(ctx context.Context, formats strfmt.Registry) error {
+
+	if m.Aliases != nil {
+		if err := m.Aliases.ContextValidate(ctx, formats); err != nil {
+			if ve, ok := err.(*errors.Validation); ok {
+				return ve.ValidateName("aliases")
+			} else if ce, ok := err.(*errors.CompositeError); ok {
+				return ce.ValidateName("aliases")
+			}
+			return err
+		}
+	}
+
 	return nil
 }
 
@@ -341,6 +564,22 @@ func (m *Permission) contextValidateData(ctx context.Context, formats strfmt.Reg
 	return nil
 }
 
+func (m *Permission) contextValidateGroups(ctx context.Context, formats strfmt.Registry) error {
+
+	if m.Groups != nil {
+		if err := m.Groups.ContextValidate(ctx, formats); err != nil {
+			if ve, ok := err.(*errors.Validation); ok {
+				return ve.ValidateName("groups")
+			} else if ce, ok := err.(*errors.CompositeError); ok {
+				return ce.ValidateName("groups")
+			}
+			return err
+		}
+	}
+
+	return nil
+}
+
 func (m *Permission) contextValidateNodes(ctx context.Context, formats strfmt.Registry) error {
 
 	if m.Nodes != nil {
@@ -357,6 +596,22 @@ func (m *Permission) contextValidateNodes(ctx context.Context, formats strfmt.Re
 	return nil
 }
 
+func (m *Permission) contextValidateReplicate(ctx context.Context, formats strfmt.Registry) error {
+
+	if m.Replicate != nil {
+		if err := m.Replicate.ContextValidate(ctx, formats); err != nil {
+			if ve, ok := err.(*errors.Validation); ok {
+				return ve.ValidateName("replicate")
+			} else if ce, ok := err.(*errors.CompositeError); ok {
+				return ce.ValidateName("replicate")
+			}
+			return err
+		}
+	}
+
+	return nil
+}
+
 func (m *Permission) contextValidateRoles(ctx context.Context, formats strfmt.Registry) error {
 
 	if m.Roles != nil {
@@ -365,6 +620,38 @@ func (m *Permission) contextValidateRoles(ctx context.Context, formats strfmt.Re
 				return ve.ValidateName("roles")
 			} else if ce, ok := err.(*errors.CompositeError); ok {
 				return ce.ValidateName("roles")
+			}
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (m *Permission) contextValidateTenants(ctx context.Context, formats strfmt.Registry) error {
+
+	if m.Tenants != nil {
+		if err := m.Tenants.ContextValidate(ctx, formats); err != nil {
+			if ve, ok := err.(*errors.Validation); ok {
+				return ve.ValidateName("tenants")
+			} else if ce, ok := err.(*errors.CompositeError); ok {
+				return ce.ValidateName("tenants")
+			}
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (m *Permission) contextValidateUsers(ctx context.Context, formats strfmt.Registry) error {
+
+	if m.Users != nil {
+		if err := m.Users.ContextValidate(ctx, formats); err != nil {
+			if ve, ok := err.(*errors.Validation); ok {
+				return ve.ValidateName("users")
+			} else if ce, ok := err.(*errors.CompositeError); ok {
+				return ce.ValidateName("users")
 			}
 			return err
 		}
@@ -391,12 +678,52 @@ func (m *Permission) UnmarshalBinary(b []byte) error {
 	return nil
 }
 
-// PermissionBackups resources applicable for backup actions
+// PermissionAliases Resource definition for alias-related actions and permissions. Used to specify which aliases and collections can be accessed or modified.
+//
+// swagger:model PermissionAliases
+type PermissionAliases struct {
+
+	// A string that specifies which aliases this permission applies to. Can be an exact alias name or a regex pattern. The default value `*` applies the permission to all aliases.
+	Alias *string `json:"alias,omitempty"`
+
+	// A string that specifies which collections this permission applies to. Can be an exact collection name or a regex pattern. The default value `*` applies the permission to all collections.
+	Collection *string `json:"collection,omitempty"`
+}
+
+// Validate validates this permission aliases
+func (m *PermissionAliases) Validate(formats strfmt.Registry) error {
+	return nil
+}
+
+// ContextValidate validates this permission aliases based on context it is used
+func (m *PermissionAliases) ContextValidate(ctx context.Context, formats strfmt.Registry) error {
+	return nil
+}
+
+// MarshalBinary interface implementation
+func (m *PermissionAliases) MarshalBinary() ([]byte, error) {
+	if m == nil {
+		return nil, nil
+	}
+	return swag.WriteJSON(m)
+}
+
+// UnmarshalBinary interface implementation
+func (m *PermissionAliases) UnmarshalBinary(b []byte) error {
+	var res PermissionAliases
+	if err := swag.ReadJSON(b, &res); err != nil {
+		return err
+	}
+	*m = res
+	return nil
+}
+
+// PermissionBackups Resources applicable for backup actions.
 //
 // swagger:model PermissionBackups
 type PermissionBackups struct {
 
-	// string or regex. if a specific collection name, if left empty it will be ALL or *
+	// A string that specifies which collections this permission applies to. Can be an exact collection name or a regex pattern. The default value `*` applies the permission to all collections.
 	Collection *string `json:"collection,omitempty"`
 }
 
@@ -428,16 +755,13 @@ func (m *PermissionBackups) UnmarshalBinary(b []byte) error {
 	return nil
 }
 
-// PermissionCollections resources applicable for collection and/or tenant actions
+// PermissionCollections Resources applicable for collection and/or tenant actions.
 //
 // swagger:model PermissionCollections
 type PermissionCollections struct {
 
-	// string or regex. if a specific collection name, if left empty it will be ALL or *
+	// A string that specifies which collections this permission applies to. Can be an exact collection name or a regex pattern. The default value `*` applies the permission to all collections.
 	Collection *string `json:"collection,omitempty"`
-
-	// string or regex. if a specific tenant name, if left empty it will be ALL or *
-	Tenant *string `json:"tenant,omitempty"`
 }
 
 // Validate validates this permission collections
@@ -468,18 +792,18 @@ func (m *PermissionCollections) UnmarshalBinary(b []byte) error {
 	return nil
 }
 
-// PermissionData resources applicable for data actions
+// PermissionData Resources applicable for data actions.
 //
 // swagger:model PermissionData
 type PermissionData struct {
 
-	// string or regex. if a specific collection name, if left empty it will be ALL or *
+	// A string that specifies which collections this permission applies to. Can be an exact collection name or a regex pattern. The default value `*` applies the permission to all collections.
 	Collection *string `json:"collection,omitempty"`
 
-	// string or regex. if a specific object ID, if left empty it will be ALL or *
+	// A string that specifies which objects this permission applies to. Can be an exact object ID or a regex pattern. The default value `*` applies the permission to all objects.
 	Object *string `json:"object,omitempty"`
 
-	// string or regex. if a specific tenant name, if left empty it will be ALL or *
+	// A string that specifies which tenants this permission applies to. Can be an exact tenant name or a regex pattern. The default value `*` applies the permission to all tenants.
 	Tenant *string `json:"tenant,omitempty"`
 }
 
@@ -511,15 +835,104 @@ func (m *PermissionData) UnmarshalBinary(b []byte) error {
 	return nil
 }
 
-// PermissionNodes resources applicable for cluster actions
+// PermissionGroups Resources applicable for group actions.
+//
+// swagger:model PermissionGroups
+type PermissionGroups struct {
+
+	// A string that specifies which groups this permission applies to. Can be an exact group name or a regex pattern. The default value `*` applies the permission to all groups.
+	Group *string `json:"group,omitempty"`
+
+	// group type
+	GroupType GroupType `json:"groupType,omitempty"`
+}
+
+// Validate validates this permission groups
+func (m *PermissionGroups) Validate(formats strfmt.Registry) error {
+	var res []error
+
+	if err := m.validateGroupType(formats); err != nil {
+		res = append(res, err)
+	}
+
+	if len(res) > 0 {
+		return errors.CompositeValidationError(res...)
+	}
+	return nil
+}
+
+func (m *PermissionGroups) validateGroupType(formats strfmt.Registry) error {
+	if swag.IsZero(m.GroupType) { // not required
+		return nil
+	}
+
+	if err := m.GroupType.Validate(formats); err != nil {
+		if ve, ok := err.(*errors.Validation); ok {
+			return ve.ValidateName("groups" + "." + "groupType")
+		} else if ce, ok := err.(*errors.CompositeError); ok {
+			return ce.ValidateName("groups" + "." + "groupType")
+		}
+		return err
+	}
+
+	return nil
+}
+
+// ContextValidate validate this permission groups based on the context it is used
+func (m *PermissionGroups) ContextValidate(ctx context.Context, formats strfmt.Registry) error {
+	var res []error
+
+	if err := m.contextValidateGroupType(ctx, formats); err != nil {
+		res = append(res, err)
+	}
+
+	if len(res) > 0 {
+		return errors.CompositeValidationError(res...)
+	}
+	return nil
+}
+
+func (m *PermissionGroups) contextValidateGroupType(ctx context.Context, formats strfmt.Registry) error {
+
+	if err := m.GroupType.ContextValidate(ctx, formats); err != nil {
+		if ve, ok := err.(*errors.Validation); ok {
+			return ve.ValidateName("groups" + "." + "groupType")
+		} else if ce, ok := err.(*errors.CompositeError); ok {
+			return ce.ValidateName("groups" + "." + "groupType")
+		}
+		return err
+	}
+
+	return nil
+}
+
+// MarshalBinary interface implementation
+func (m *PermissionGroups) MarshalBinary() ([]byte, error) {
+	if m == nil {
+		return nil, nil
+	}
+	return swag.WriteJSON(m)
+}
+
+// UnmarshalBinary interface implementation
+func (m *PermissionGroups) UnmarshalBinary(b []byte) error {
+	var res PermissionGroups
+	if err := swag.ReadJSON(b, &res); err != nil {
+		return err
+	}
+	*m = res
+	return nil
+}
+
+// PermissionNodes Resources applicable for cluster actions.
 //
 // swagger:model PermissionNodes
 type PermissionNodes struct {
 
-	// string or regex. if a specific collection name, if left empty it will be ALL or *
+	// A string that specifies which collections this permission applies to. Can be an exact collection name or a regex pattern. The default value `*` applies the permission to all collections.
 	Collection *string `json:"collection,omitempty"`
 
-	// whether to allow (verbose) returning shards and stats data in the response
+	// Whether to allow (verbose) returning shards and stats data in the response.
 	// Enum: [verbose minimal]
 	Verbosity *string `json:"verbosity,omitempty"`
 }
@@ -603,17 +1016,112 @@ func (m *PermissionNodes) UnmarshalBinary(b []byte) error {
 	return nil
 }
 
-// PermissionRoles resources applicable for role actions
+// PermissionReplicate resources applicable for replicate actions
+//
+// swagger:model PermissionReplicate
+type PermissionReplicate struct {
+
+	// string or regex. if a specific collection name, if left empty it will be ALL or *
+	Collection *string `json:"collection,omitempty"`
+
+	// string or regex. if a specific shard name, if left empty it will be ALL or *
+	Shard *string `json:"shard,omitempty"`
+}
+
+// Validate validates this permission replicate
+func (m *PermissionReplicate) Validate(formats strfmt.Registry) error {
+	return nil
+}
+
+// ContextValidate validates this permission replicate based on context it is used
+func (m *PermissionReplicate) ContextValidate(ctx context.Context, formats strfmt.Registry) error {
+	return nil
+}
+
+// MarshalBinary interface implementation
+func (m *PermissionReplicate) MarshalBinary() ([]byte, error) {
+	if m == nil {
+		return nil, nil
+	}
+	return swag.WriteJSON(m)
+}
+
+// UnmarshalBinary interface implementation
+func (m *PermissionReplicate) UnmarshalBinary(b []byte) error {
+	var res PermissionReplicate
+	if err := swag.ReadJSON(b, &res); err != nil {
+		return err
+	}
+	*m = res
+	return nil
+}
+
+// PermissionRoles Resources applicable for role actions.
 //
 // swagger:model PermissionRoles
 type PermissionRoles struct {
 
-	// string or regex. if a specific role name, if left empty it will be ALL or *
+	// A string that specifies which roles this permission applies to. Can be an exact role name or a regex pattern. The default value `*` applies the permission to all roles.
 	Role *string `json:"role,omitempty"`
+
+	// Set the scope for the manage role permission.
+	// Enum: [all match]
+	Scope *string `json:"scope,omitempty"`
 }
 
 // Validate validates this permission roles
 func (m *PermissionRoles) Validate(formats strfmt.Registry) error {
+	var res []error
+
+	if err := m.validateScope(formats); err != nil {
+		res = append(res, err)
+	}
+
+	if len(res) > 0 {
+		return errors.CompositeValidationError(res...)
+	}
+	return nil
+}
+
+var permissionRolesTypeScopePropEnum []interface{}
+
+func init() {
+	var res []string
+	if err := json.Unmarshal([]byte(`["all","match"]`), &res); err != nil {
+		panic(err)
+	}
+	for _, v := range res {
+		permissionRolesTypeScopePropEnum = append(permissionRolesTypeScopePropEnum, v)
+	}
+}
+
+const (
+
+	// PermissionRolesScopeAll captures enum value "all"
+	PermissionRolesScopeAll string = "all"
+
+	// PermissionRolesScopeMatch captures enum value "match"
+	PermissionRolesScopeMatch string = "match"
+)
+
+// prop value enum
+func (m *PermissionRoles) validateScopeEnum(path, location string, value string) error {
+	if err := validate.EnumCase(path, location, value, permissionRolesTypeScopePropEnum, true); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (m *PermissionRoles) validateScope(formats strfmt.Registry) error {
+	if swag.IsZero(m.Scope) { // not required
+		return nil
+	}
+
+	// value enum
+	if err := m.validateScopeEnum("roles"+"."+"scope", "body", *m.Scope); err != nil {
+		return err
+	}
+
 	return nil
 }
 
@@ -633,6 +1141,83 @@ func (m *PermissionRoles) MarshalBinary() ([]byte, error) {
 // UnmarshalBinary interface implementation
 func (m *PermissionRoles) UnmarshalBinary(b []byte) error {
 	var res PermissionRoles
+	if err := swag.ReadJSON(b, &res); err != nil {
+		return err
+	}
+	*m = res
+	return nil
+}
+
+// PermissionTenants Resources applicable for tenant actions.
+//
+// swagger:model PermissionTenants
+type PermissionTenants struct {
+
+	// A string that specifies which collections this permission applies to. Can be an exact collection name or a regex pattern. The default value `*` applies the permission to all collections.
+	Collection *string `json:"collection,omitempty"`
+
+	// A string that specifies which tenants this permission applies to. Can be an exact tenant name or a regex pattern. The default value `*` applies the permission to all tenants.
+	Tenant *string `json:"tenant,omitempty"`
+}
+
+// Validate validates this permission tenants
+func (m *PermissionTenants) Validate(formats strfmt.Registry) error {
+	return nil
+}
+
+// ContextValidate validates this permission tenants based on context it is used
+func (m *PermissionTenants) ContextValidate(ctx context.Context, formats strfmt.Registry) error {
+	return nil
+}
+
+// MarshalBinary interface implementation
+func (m *PermissionTenants) MarshalBinary() ([]byte, error) {
+	if m == nil {
+		return nil, nil
+	}
+	return swag.WriteJSON(m)
+}
+
+// UnmarshalBinary interface implementation
+func (m *PermissionTenants) UnmarshalBinary(b []byte) error {
+	var res PermissionTenants
+	if err := swag.ReadJSON(b, &res); err != nil {
+		return err
+	}
+	*m = res
+	return nil
+}
+
+// PermissionUsers Resources applicable for user actions.
+//
+// swagger:model PermissionUsers
+type PermissionUsers struct {
+
+	// A string that specifies which users this permission applies to. Can be an exact user name or a regex pattern. The default value `*` applies the permission to all users.
+	Users *string `json:"users,omitempty"`
+}
+
+// Validate validates this permission users
+func (m *PermissionUsers) Validate(formats strfmt.Registry) error {
+	return nil
+}
+
+// ContextValidate validates this permission users based on context it is used
+func (m *PermissionUsers) ContextValidate(ctx context.Context, formats strfmt.Registry) error {
+	return nil
+}
+
+// MarshalBinary interface implementation
+func (m *PermissionUsers) MarshalBinary() ([]byte, error) {
+	if m == nil {
+		return nil, nil
+	}
+	return swag.WriteJSON(m)
+}
+
+// UnmarshalBinary interface implementation
+func (m *PermissionUsers) UnmarshalBinary(b []byte) error {
+	var res PermissionUsers
 	if err := swag.ReadJSON(b, &res); err != nil {
 		return err
 	}

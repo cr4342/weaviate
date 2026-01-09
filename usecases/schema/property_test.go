@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -19,9 +19,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
+
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema"
+	"github.com/weaviate/weaviate/entities/tokenizer"
 )
 
 func TestHandler_AddProperty(t *testing.T) {
@@ -31,10 +32,12 @@ func TestHandler_AddProperty(t *testing.T) {
 		handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
 
 		class := models.Class{
-			Class:      "NewClass",
-			Vectorizer: "none",
+			Class:             "NewClass",
+			Vectorizer:        "none",
+			ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 		}
 		fakeSchemaManager.On("AddClass", mock.Anything, mock.Anything).Return(nil)
+		fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
 		_, _, err := handler.AddClass(ctx, nil, &class)
 		require.NoError(t, err)
 		dataTypes := []schema.DataType{
@@ -88,9 +91,11 @@ func TestHandler_AddProperty(t *testing.T) {
 					DataType: schema.DataTypeText.PropString(),
 				},
 			},
-			Vectorizer: "none",
+			Vectorizer:        "none",
+			ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 		}
 		fakeSchemaManager.On("AddClass", mock.Anything, mock.Anything).Return(nil)
+		fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
 		_, _, err := handler.AddClass(ctx, nil, &class)
 		require.NoError(t, err)
 
@@ -128,10 +133,12 @@ func TestHandler_AddProperty_Object(t *testing.T) {
 		handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
 
 		class := models.Class{
-			Class:      "NewClass",
-			Vectorizer: "none",
+			Class:             "NewClass",
+			Vectorizer:        "none",
+			ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 		}
 		fakeSchemaManager.On("AddClass", mock.Anything, mock.Anything).Return(nil)
+		fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
 		_, _, err := handler.AddClass(ctx, nil, &class)
 		require.NoError(t, err)
 		dataTypes := []schema.DataType{
@@ -161,8 +168,9 @@ func TestHandler_AddProperty_Tokenization(t *testing.T) {
 	ctx := context.Background()
 
 	class := models.Class{
-		Class:      "NewClass",
-		Vectorizer: "none",
+		Class:             "NewClass",
+		Vectorizer:        "none",
+		ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 	}
 
 	type testCase struct {
@@ -223,7 +231,7 @@ func TestHandler_AddProperty_Tokenization(t *testing.T) {
 		testCases := []testCase{}
 		for _, dataType := range dataTypes {
 			// all tokenizations
-			for _, tokenization := range helpers.Tokenizations {
+			for _, tokenization := range tokenizer.Tokenizations {
 				testCases = append(testCases, testCase{
 					dataType:             dataType,
 					tokenization:         tokenization,
@@ -243,7 +251,7 @@ func TestHandler_AddProperty_Tokenization(t *testing.T) {
 				dataType:     dataType,
 				tokenization: "nonExistent",
 				expectedErrContains: []string{
-					"Tokenization 'nonExistent' is not allowed for data type",
+					"tokenization 'nonExistent' is not allowed for data type",
 					dataType.String(),
 				},
 			})
@@ -258,7 +266,7 @@ func TestHandler_AddProperty_Tokenization(t *testing.T) {
 		testCases := []testCase{}
 		for _, dataType := range dataTypes {
 			// all tokenizations
-			for _, tokenization := range helpers.Tokenizations {
+			for _, tokenization := range tokenizer.Tokenizations {
 				switch tokenization {
 				case models.PropertyTokenizationWord:
 					testCases = append(testCases, testCase{
@@ -297,7 +305,7 @@ func TestHandler_AddProperty_Tokenization(t *testing.T) {
 				dataType:     dataType,
 				tokenization: "nonExistent",
 				expectedErrContains: []string{
-					"Tokenization 'nonExistent' is not allowed for data type",
+					"tokenization 'nonExistent' is not allowed for data type",
 					dataType.String(),
 				},
 			})
@@ -320,12 +328,12 @@ func TestHandler_AddProperty_Tokenization(t *testing.T) {
 		testCases := []testCase{}
 		for _, dataType := range dataTypes {
 			// all tokenizations
-			for _, tokenization := range helpers.Tokenizations {
+			for _, tokenization := range tokenizer.Tokenizations {
 				testCases = append(testCases, testCase{
 					dataType:     dataType,
 					tokenization: tokenization,
 					expectedErrContains: []string{
-						"Tokenization is not allowed for data type",
+						"tokenization is not allowed for data type",
 						dataType.String(),
 					},
 				})
@@ -343,7 +351,7 @@ func TestHandler_AddProperty_Tokenization(t *testing.T) {
 				dataType:     dataType,
 				tokenization: "nonExistent",
 				expectedErrContains: []string{
-					"Tokenization is not allowed for data type",
+					"tokenization is not allowed for data type",
 					dataType.String(),
 				},
 			})
@@ -358,12 +366,12 @@ func TestHandler_AddProperty_Tokenization(t *testing.T) {
 		testCases := []testCase{}
 		for _, dataType := range dataTypes {
 			// all tokenizations
-			for _, tokenization := range helpers.Tokenizations {
+			for _, tokenization := range tokenizer.Tokenizations {
 				testCases = append(testCases, testCase{
 					dataType:     dataType,
 					tokenization: tokenization,
 					expectedErrContains: []string{
-						"Tokenization is not allowed for object/object[] data types",
+						"tokenization is not allowed for object/object[] data types",
 					},
 				})
 			}
@@ -380,7 +388,7 @@ func TestHandler_AddProperty_Tokenization(t *testing.T) {
 				dataType:     dataType,
 				tokenization: "nonExistent",
 				expectedErrContains: []string{
-					"Tokenization is not allowed for object/object[] data types",
+					"tokenization is not allowed for object/object[] data types",
 				},
 			})
 		}
@@ -395,15 +403,18 @@ func TestHandler_AddProperty_Reference_Tokenization(t *testing.T) {
 	handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
 
 	class := models.Class{
-		Class:      "NewClass",
-		Vectorizer: "none",
+		Class:             "NewClass",
+		Vectorizer:        "none",
+		ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 	}
 	refClass := models.Class{
-		Class:      "RefClass",
-		Vectorizer: "none",
+		Class:             "RefClass",
+		Vectorizer:        "none",
+		ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 	}
 	fakeSchemaManager.On("ReadOnlyClass", mock.Anything, mock.Anything).Return(&refClass)
 	fakeSchemaManager.On("AddClass", mock.Anything, mock.Anything).Return(nil).Twice()
+	fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil).Twice()
 	fakeSchemaManager.On("ReadOnlyClass", mock.Anything, mock.Anything).Return(&class)
 	_, _, err := handler.AddClass(ctx, nil, &class)
 	require.NoError(t, err)
@@ -413,7 +424,7 @@ func TestHandler_AddProperty_Reference_Tokenization(t *testing.T) {
 	dataType := []string{refClass.Class}
 
 	// all tokenizations
-	for _, tokenization := range helpers.Tokenizations {
+	for _, tokenization := range tokenizer.Tokenizations {
 		propName := fmt.Sprintf("ref_%s", tokenization)
 		t.Run(propName, func(t *testing.T) {
 			_, _, err := handler.AddClassProperty(ctx, nil, &class, class.Class, false,
@@ -423,7 +434,7 @@ func TestHandler_AddProperty_Reference_Tokenization(t *testing.T) {
 					Tokenization: tokenization,
 				})
 
-			assert.ErrorContains(t, err, "Tokenization is not allowed for reference data type")
+			assert.ErrorContains(t, err, "tokenization is not allowed for reference data type")
 		})
 	}
 
@@ -439,7 +450,7 @@ func TestHandler_AddProperty_Reference_Tokenization(t *testing.T) {
 				Tokenization: "nonExistent",
 			})
 
-		assert.ErrorContains(t, err, "Tokenization is not allowed for reference data type")
+		assert.ErrorContains(t, err, "tokenization is not allowed for reference data type")
 	})
 
 	fakeSchemaManager.AssertNotCalled(t, "AddProperty", mock.Anything, mock.Anything)
@@ -488,7 +499,7 @@ func Test_Validation_PropertyTokenization(t *testing.T) {
 		for _, dataType := range []schema.DataType{
 			schema.DataTypeText, schema.DataTypeTextArray,
 		} {
-			for _, tokenization := range helpers.Tokenizations {
+			for _, tokenization := range tokenizer.Tokenizations {
 				testCases = append(testCases, testCase{
 					name:             fmt.Sprintf("%s + '%s'", dataType, tokenization),
 					propertyDataType: newFakePrimitivePDT(dataType),
@@ -502,7 +513,7 @@ func Test_Validation_PropertyTokenization(t *testing.T) {
 					name:             fmt.Sprintf("%s + '%s'", dataType, tokenization),
 					propertyDataType: newFakePrimitivePDT(dataType),
 					tokenization:     tokenization,
-					expectedErrMsg:   fmt.Sprintf("Tokenization '%s' is not allowed for data type '%s'", tokenization, dataType),
+					expectedErrMsg:   fmt.Sprintf("tokenization '%s' is not allowed for data type '%s'", tokenization, dataType),
 				})
 			}
 		}
@@ -524,12 +535,12 @@ func Test_Validation_PropertyTokenization(t *testing.T) {
 					expectedErrMsg:   "",
 				})
 
-				for _, tokenization := range append(helpers.Tokenizations, "non_existing") {
+				for _, tokenization := range append(tokenizer.Tokenizations, "non_existing") {
 					testCases = append(testCases, testCase{
 						name:             fmt.Sprintf("%s + '%s'", dataType, tokenization),
 						propertyDataType: newFakePrimitivePDT(dataType),
 						tokenization:     tokenization,
-						expectedErrMsg:   fmt.Sprintf("Tokenization is not allowed for data type '%s'", dataType),
+						expectedErrMsg:   fmt.Sprintf("tokenization is not allowed for data type '%s'", dataType),
 					})
 				}
 			}
@@ -548,12 +559,12 @@ func Test_Validation_PropertyTokenization(t *testing.T) {
 				expectedErrMsg:   "",
 			})
 
-			for _, tokenization := range append(helpers.Tokenizations, "non_existent") {
+			for _, tokenization := range append(tokenizer.Tokenizations, "non_existent") {
 				testCases = append(testCases, testCase{
 					name:             fmt.Sprintf("%s + '%s'", dataType, tokenization),
 					propertyDataType: newFakeNestedPDT(dataType),
 					tokenization:     tokenization,
-					expectedErrMsg:   "Tokenization is not allowed for object/object[] data types",
+					expectedErrMsg:   "tokenization is not allowed for object/object[] data types",
 				})
 			}
 		}
@@ -571,12 +582,12 @@ func Test_Validation_PropertyTokenization(t *testing.T) {
 			expectedErrMsg:   "",
 		})
 
-		for _, tokenization := range append(helpers.Tokenizations, "non_existing") {
+		for _, tokenization := range append(tokenizer.Tokenizations, "non_existing") {
 			testCases = append(testCases, testCase{
 				name:             fmt.Sprintf("ref + '%s'", tokenization),
 				propertyDataType: newFakePrimitivePDT(""),
 				tokenization:     tokenization,
-				expectedErrMsg:   "Tokenization is not allowed for reference data type",
+				expectedErrMsg:   "tokenization is not allowed for reference data type",
 			})
 		}
 
@@ -588,7 +599,7 @@ func Test_Validation_PropertyTokenization(t *testing.T) {
 		for _, dataType := range []schema.DataType{
 			schema.DataTypeString, schema.DataTypeStringArray,
 		} {
-			for _, tokenization := range append(helpers.Tokenizations, "non_existing") {
+			for _, tokenization := range append(tokenizer.Tokenizations, "non_existing") {
 				switch tokenization {
 				case models.PropertyTokenizationWord, models.PropertyTokenizationField:
 					testCases = append(testCases, testCase{
@@ -602,7 +613,7 @@ func Test_Validation_PropertyTokenization(t *testing.T) {
 						name:             fmt.Sprintf("%s + %s", dataType, tokenization),
 						propertyDataType: newFakePrimitivePDT(dataType),
 						tokenization:     tokenization,
-						expectedErrMsg:   fmt.Sprintf("Tokenization '%s' is not allowed for data type '%s'", tokenization, dataType),
+						expectedErrMsg:   fmt.Sprintf("tokenization '%s' is not allowed for data type '%s'", tokenization, dataType),
 					})
 				}
 			}

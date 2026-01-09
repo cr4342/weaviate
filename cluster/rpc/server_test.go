@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -13,24 +13,31 @@ package rpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
 	logrustest "github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	cmd "github.com/weaviate/weaviate/cluster/proto/api"
+	"github.com/weaviate/weaviate/cluster/schema"
 	"github.com/weaviate/weaviate/cluster/types"
 	"github.com/weaviate/weaviate/cluster/utils"
 	"github.com/weaviate/weaviate/usecases/fakes"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
+	"github.com/weaviate/weaviate/usecases/monitoring"
 )
 
 const raftGrpcMessageMaxSize = 1024 * 1024 * 1024
 
 func TestServerNewError(t *testing.T) {
+	sm := monitoring.NewGRPCServerMetrics("rpc_test", prometheus.NewPedanticRegistry())
+
 	var (
 		addr      = fmt.Sprintf("localhost:%v", utils.MustGetFreeTCPPort())
 		members   = &MockMembers{leader: addr}
@@ -39,18 +46,20 @@ func TestServerNewError(t *testing.T) {
 	)
 
 	t.Run("Empty server address", func(t *testing.T) {
-		srv := NewServer(members, executor, "", logger, raftGrpcMessageMaxSize, false)
+		srv := NewServer(members, executor, "", raftGrpcMessageMaxSize, false, sm, logger)
 		assert.NotNil(t, srv.Open())
 	})
 
 	t.Run("Invalid IP", func(t *testing.T) {
-		srv := NewServer(members, executor, "abc", logger, raftGrpcMessageMaxSize, false)
+		srv := NewServer(members, executor, "abc", raftGrpcMessageMaxSize, false, sm, logger)
 		netErr := &net.OpError{}
 		assert.ErrorAs(t, srv.Open(), &netErr)
 	})
 }
 
 func TestRaftRelatedRPC(t *testing.T) {
+	sm := monitoring.NewGRPCServerMetrics("rpc_test", prometheus.NewPedanticRegistry())
+
 	tests := []struct {
 		name     string
 		members  *MockMembers
@@ -65,7 +74,7 @@ func TestRaftRelatedRPC(t *testing.T) {
 				// Setup var, client and server
 				logger, _ := logrustest.NewNullLogger()
 				ctx := context.Background()
-				server := NewServer(members, executor, leaderAddr, logger, raftGrpcMessageMaxSize, false)
+				server := NewServer(members, executor, leaderAddr, raftGrpcMessageMaxSize, false, sm, logger)
 				assert.Nil(t, server.Open())
 				defer server.Close()
 				client := NewClient(fakes.NewFakeRPCAddressResolver(leaderAddr, nil), raftGrpcMessageMaxSize, false, logrus.StandardLogger())
@@ -87,7 +96,7 @@ func TestRaftRelatedRPC(t *testing.T) {
 				// Setup var, client and server
 				logger, _ := logrustest.NewNullLogger()
 				ctx := context.Background()
-				server := NewServer(members, executor, leaderAddr, logger, raftGrpcMessageMaxSize, false)
+				server := NewServer(members, executor, leaderAddr, raftGrpcMessageMaxSize, false, sm, logger)
 				assert.Nil(t, server.Open())
 				defer server.Close()
 				client := NewClient(fakes.NewFakeRPCAddressResolver(leaderAddr, nil), raftGrpcMessageMaxSize, false, logrus.StandardLogger())
@@ -105,7 +114,7 @@ func TestRaftRelatedRPC(t *testing.T) {
 				// Setup var, client and server
 				logger, _ := logrustest.NewNullLogger()
 				ctx := context.Background()
-				server := NewServer(members, executor, leaderAddr, logger, raftGrpcMessageMaxSize, false)
+				server := NewServer(members, executor, leaderAddr, raftGrpcMessageMaxSize, false, sm, logger)
 				assert.Nil(t, server.Open())
 				defer server.Close()
 				client := NewClient(fakes.NewFakeRPCAddressResolver(leaderAddr, nil), raftGrpcMessageMaxSize, false, logrus.StandardLogger())
@@ -127,7 +136,7 @@ func TestRaftRelatedRPC(t *testing.T) {
 				// Setup var, client and server
 				ctx := context.Background()
 				logger, _ := logrustest.NewNullLogger()
-				server := NewServer(members, executor, leaderAddr, logger, raftGrpcMessageMaxSize, false)
+				server := NewServer(members, executor, leaderAddr, raftGrpcMessageMaxSize, false, sm, logger)
 				assert.Nil(t, server.Open())
 				defer server.Close()
 				client := NewClient(fakes.NewFakeRPCAddressResolver(leaderAddr, nil), raftGrpcMessageMaxSize, false, logrus.StandardLogger())
@@ -145,7 +154,7 @@ func TestRaftRelatedRPC(t *testing.T) {
 				// Setup var, client and server
 				ctx := context.Background()
 				logger, _ := logrustest.NewNullLogger()
-				server := NewServer(members, executor, leaderAddr, logger, raftGrpcMessageMaxSize, false)
+				server := NewServer(members, executor, leaderAddr, raftGrpcMessageMaxSize, false, sm, logger)
 				assert.Nil(t, server.Open())
 				defer server.Close()
 				client := NewClient(fakes.NewFakeRPCAddressResolver(leaderAddr, nil), raftGrpcMessageMaxSize, false, logrus.StandardLogger())
@@ -167,7 +176,7 @@ func TestRaftRelatedRPC(t *testing.T) {
 				// Setup var, client and server
 				ctx := context.Background()
 				logger, _ := logrustest.NewNullLogger()
-				server := NewServer(members, executor, leaderAddr, logger, raftGrpcMessageMaxSize, false)
+				server := NewServer(members, executor, leaderAddr, raftGrpcMessageMaxSize, false, sm, logger)
 				assert.Nil(t, server.Open())
 				defer server.Close()
 				client := NewClient(fakes.NewFakeRPCAddressResolver(leaderAddr, nil), raftGrpcMessageMaxSize, false, logrus.StandardLogger())
@@ -189,6 +198,8 @@ func TestRaftRelatedRPC(t *testing.T) {
 }
 
 func TestQueryEndpoint(t *testing.T) {
+	sm := monitoring.NewGRPCServerMetrics("rpc_test", prometheus.NewPedanticRegistry())
+
 	tests := []struct {
 		name     string
 		testFunc func(t *testing.T, leaderAddr string, members *MockMembers, executor *MockExecutor)
@@ -199,7 +210,7 @@ func TestQueryEndpoint(t *testing.T) {
 				// Setup var, client and server
 				ctx := context.Background()
 				logger, _ := logrustest.NewNullLogger()
-				server := NewServer(members, executor, leaderAddr, logger, raftGrpcMessageMaxSize, false)
+				server := NewServer(members, executor, leaderAddr, raftGrpcMessageMaxSize, false, sm, logger)
 				assert.Nil(t, server.Open())
 				defer server.Close()
 				client := NewClient(fakes.NewFakeRPCAddressResolver(leaderAddr, nil), raftGrpcMessageMaxSize, false, logrus.StandardLogger())
@@ -215,7 +226,7 @@ func TestQueryEndpoint(t *testing.T) {
 				// Setup var, client and server
 				ctx := context.Background()
 				logger, _ := logrustest.NewNullLogger()
-				server := NewServer(members, executor, leaderAddr, logger, raftGrpcMessageMaxSize, false)
+				server := NewServer(members, executor, leaderAddr, raftGrpcMessageMaxSize, false, sm, logger)
 				assert.Nil(t, server.Open())
 				defer server.Close()
 				client := NewClient(fakes.NewFakeRPCAddressResolver(leaderAddr, nil), raftGrpcMessageMaxSize, false, logrus.StandardLogger())
@@ -241,7 +252,7 @@ func TestQueryEndpoint(t *testing.T) {
 				// Setup var, client and server
 				ctx := context.Background()
 				logger, _ := logrustest.NewNullLogger()
-				server := NewServer(members, executor, leaderAddr, logger, raftGrpcMessageMaxSize, false)
+				server := NewServer(members, executor, leaderAddr, raftGrpcMessageMaxSize, false, sm, logger)
 				assert.Nil(t, server.Open())
 				defer server.Close()
 				client := NewClient(fakes.NewFakeRPCAddressResolver(leaderAddr, nil), raftGrpcMessageMaxSize, false, logrus.StandardLogger())
@@ -276,6 +287,8 @@ func TestQueryEndpoint(t *testing.T) {
 }
 
 func TestApply(t *testing.T) {
+	sm := monitoring.NewGRPCServerMetrics("rpc_test", prometheus.NewPedanticRegistry())
+
 	tests := []struct {
 		name     string
 		members  *MockMembers
@@ -293,7 +306,7 @@ func TestApply(t *testing.T) {
 			testFunc: func(t *testing.T, leaderAddr string, members *MockMembers, executor *MockExecutor) {
 				// Setup var, client and server
 				logger, _ := logrustest.NewNullLogger()
-				server := NewServer(members, executor, leaderAddr, logger, raftGrpcMessageMaxSize, false)
+				server := NewServer(members, executor, leaderAddr, raftGrpcMessageMaxSize, false, sm, logger)
 				assert.Nil(t, server.Open())
 				defer server.Close()
 				client := NewClient(fakes.NewFakeRPCAddressResolver(leaderAddr, nil), raftGrpcMessageMaxSize, false, logrus.StandardLogger())
@@ -314,7 +327,7 @@ func TestApply(t *testing.T) {
 			testFunc: func(t *testing.T, leaderAddr string, members *MockMembers, executor *MockExecutor) {
 				// Setup var, client and server
 				logger, _ := logrustest.NewNullLogger()
-				server := NewServer(members, executor, leaderAddr, logger, raftGrpcMessageMaxSize, false)
+				server := NewServer(members, executor, leaderAddr, raftGrpcMessageMaxSize, false, sm, logger)
 				assert.Nil(t, server.Open())
 				defer server.Close()
 				client := NewClient(fakes.NewFakeRPCAddressResolver(leaderAddr, nil), raftGrpcMessageMaxSize, false, logrus.StandardLogger())
@@ -341,7 +354,7 @@ func TestApply(t *testing.T) {
 			testFunc: func(t *testing.T, leaderAddr string, members *MockMembers, executor *MockExecutor) {
 				// Setup var, client and server
 				logger, _ := logrustest.NewNullLogger()
-				server := NewServer(members, executor, leaderAddr, logger, raftGrpcMessageMaxSize, false)
+				server := NewServer(members, executor, leaderAddr, raftGrpcMessageMaxSize, false, sm, logger)
 				assert.Nil(t, server.Open())
 				defer server.Close()
 				client := NewClient(fakes.NewFakeRPCAddressResolver(leaderAddr, nil), raftGrpcMessageMaxSize, false, logrus.StandardLogger())
@@ -358,6 +371,67 @@ func TestApply(t *testing.T) {
 			leaderAddr := fmt.Sprintf("localhost:%v", utils.MustGetFreeTCPPort())
 			test.members.leader = leaderAddr
 			test.testFunc(t, leaderAddr, test.members, test.executor)
+		})
+	}
+}
+
+func TestToRPCError(t *testing.T) {
+	tests := []struct {
+		name     string
+		err      error
+		expected codes.Code
+	}{
+		{
+			name:     "ErrNotLeader maps to NotLeaderRPCCode",
+			err:      types.ErrNotLeader,
+			expected: NotLeaderRPCCode,
+		},
+		{
+			name:     "ErrLeaderNotFound maps to NotLeaderRPCCode",
+			err:      types.ErrLeaderNotFound,
+			expected: NotLeaderRPCCode,
+		},
+		{
+			name:     "ErrNotOpen maps to Unavailable",
+			err:      types.ErrNotOpen,
+			expected: codes.Unavailable,
+		},
+		{
+			name:     "ErrMTDisabled maps to FailedPrecondition",
+			err:      schema.ErrMTDisabled,
+			expected: codes.FailedPrecondition,
+		},
+		{
+			name:     "ErrNotFound maps to NotFound",
+			err:      types.ErrNotFound,
+			expected: codes.NotFound,
+		},
+		{
+			name:     "Unknown error maps to Internal",
+			err:      errors.New("unknown error"),
+			expected: codes.Internal,
+		},
+		{
+			name:     "Nil error returns nil",
+			err:      nil,
+			expected: codes.OK,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result := toRPCError(tt.err)
+
+			if tt.err == nil {
+				assert.Nil(t, result)
+				return
+			}
+
+			assert.NotNil(t, result)
+			st, ok := status.FromError(result)
+			assert.True(t, ok)
+			assert.Equal(t, tt.expected, st.Code())
+			assert.Contains(t, st.Message(), tt.err.Error())
 		})
 	}
 }

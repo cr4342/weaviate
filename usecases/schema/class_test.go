@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -18,10 +18,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
-	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
+	"github.com/weaviate/weaviate/entities/filters"
+	"github.com/weaviate/weaviate/entities/modelsext"
+	"github.com/weaviate/weaviate/entities/tokenizer"
+
 	"github.com/weaviate/weaviate/adapters/repos/db/inverted/stopwords"
 	"github.com/weaviate/weaviate/entities/backup"
 	"github.com/weaviate/weaviate/entities/models"
@@ -30,19 +34,41 @@ import (
 	"github.com/weaviate/weaviate/entities/vectorindex/hnsw"
 	"github.com/weaviate/weaviate/usecases/cluster/mocks"
 	"github.com/weaviate/weaviate/usecases/config"
+	"github.com/weaviate/weaviate/usecases/config/runtime"
 	"github.com/weaviate/weaviate/usecases/sharding"
 	shardingConfig "github.com/weaviate/weaviate/usecases/sharding/config"
 )
 
-func Test_GetSchema(t *testing.T) {
+func Test_AddClass_ObjectTTL_InvertedIndex(t *testing.T) {
 	t.Parallel()
-	handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
-	fakeSchemaManager.On("ReadOnlySchema").Return(models.Schema{})
+	ctx := context.Background()
 
-	sch, err := handler.GetSchema(nil)
-	assert.Nil(t, err)
-	assert.NotNil(t, sch)
-	fakeSchemaManager.AssertExpectations(t)
+	handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
+
+	class := &models.Class{
+		Class:      "TTLClass",
+		Vectorizer: "none",
+		ObjectTTLConfig: &models.ObjectTTLConfig{
+			Enabled:    true,
+			DeleteOn:   filters.InternalPropCreationTimeUnix,
+			DefaultTTL: 3600,
+		},
+		ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+	}
+	fakeSchemaManager.On("AddClass", mock.Anything, mock.Anything).Return(nil)
+	fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
+
+	classValidated, _, err := handler.AddClass(ctx, nil, class)
+	assert.NoError(t, err)
+	assert.NotNil(t, classValidated.InvertedIndexConfig)
+	expectedInvertedConfig := models.InvertedIndexConfig{
+		Bm25:                   &models.BM25Config{K1: config.DefaultBM25k1, B: config.DefaultBM25b},
+		CleanupIntervalSeconds: 60,
+		Stopwords:              &models.StopwordConfig{Preset: stopwords.EnglishPreset},
+		UsingBlockMaxWAND:      config.DefaultUsingBlockMaxWAND,
+		IndexTimestamps:        true,
+	}
+	assert.Equal(t, expectedInvertedConfig, *classValidated.InvertedIndexConfig)
 }
 
 func Test_AddClass(t *testing.T) {
@@ -52,48 +78,102 @@ func Test_AddClass(t *testing.T) {
 	t.Run("happy path", func(t *testing.T) {
 		handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
 
-		class := models.Class{
+		class := &models.Class{
 			Class: "NewClass",
 			Properties: []*models.Property{
 				{DataType: []string{"text"}, Name: "textProp"},
 				{DataType: []string{"int"}, Name: "intProp"},
 			},
-			Vectorizer: "none",
+			Vectorizer:        "none",
+			ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 		}
 		fakeSchemaManager.On("AddClass", mock.Anything, mock.Anything).Return(nil)
+		fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
 
-		_, _, err := handler.AddClass(ctx, nil, &class)
+		_, _, err := handler.AddClass(ctx, nil, class)
 		assert.Nil(t, err)
 
 		fakeSchemaManager.AssertExpectations(t)
 	})
 
+	t.Run("happy path, named vectors", func(t *testing.T) {
+		handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
+
+		class := &models.Class{
+			Class: "NewClass",
+			Properties: []*models.Property{
+				{DataType: []string{"text"}, Name: "textProp"},
+			},
+			VectorConfig: map[string]models.VectorConfig{
+				"vec1": {
+					VectorIndexType: hnswT,
+					Vectorizer: map[string]interface{}{
+						"text2vec-contextionary": map[string]interface{}{},
+					},
+				},
+			},
+			ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+		}
+		fakeSchemaManager.On("AddClass", mock.Anything, mock.Anything).Return(nil)
+		fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
+
+		_, _, err := handler.AddClass(ctx, nil, class)
+		require.NoError(t, err)
+
+		fakeSchemaManager.AssertExpectations(t)
+	})
+
+	t.Run("mixed vector schema creation", func(t *testing.T) {
+		handler, _ := newTestHandler(t, &fakeDB{})
+
+		class := &models.Class{
+			Class: "NewClass",
+			Properties: []*models.Property{
+				{DataType: []string{"text"}, Name: "textProp"},
+			},
+			Vectorizer:      "text2vec-contextionary",
+			VectorIndexType: hnswT,
+			VectorConfig: map[string]models.VectorConfig{
+				"vec1": {
+					VectorIndexType: hnswT,
+					Vectorizer: map[string]interface{}{
+						"text2vec-contextionary": map[string]interface{}{},
+					},
+				},
+			},
+			ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+		}
+
+		_, _, err := handler.AddClass(ctx, nil, class)
+		require.ErrorContains(t, err, "creating a class with both a class level vector index and named vectors is forbidden")
+	})
+
 	t.Run("with empty class name", func(t *testing.T) {
 		handler, _ := newTestHandler(t, &fakeDB{})
-		class := models.Class{}
+		class := models.Class{ReplicationConfig: &models.ReplicationConfig{Factor: 1}}
 		_, _, err := handler.AddClass(ctx, nil, &class)
 		assert.EqualError(t, err, "'' is not a valid class name")
 	})
 
 	t.Run("with reserved class name", func(t *testing.T) {
 		handler, _ := newTestHandler(t, &fakeDB{})
-		class := models.Class{Class: config.DefaultRaftDir}
+		class := models.Class{Class: config.DefaultRaftDir, ReplicationConfig: &models.ReplicationConfig{Factor: 1}}
 		_, _, err := handler.AddClass(ctx, nil, &class)
 		assert.EqualError(t, err, fmt.Sprintf("parse class name: class name `%s` is reserved", config.DefaultRaftDir))
 
-		class = models.Class{Class: "rAFT"}
+		class = models.Class{Class: "rAFT", ReplicationConfig: &models.ReplicationConfig{Factor: 1}}
 		_, _, err = handler.AddClass(ctx, nil, &class)
 		assert.EqualError(t, err, fmt.Sprintf("parse class name: class name `%s` is reserved", config.DefaultRaftDir))
 
-		class = models.Class{Class: "rAfT"}
+		class = models.Class{Class: "rAfT", ReplicationConfig: &models.ReplicationConfig{Factor: 1}}
 		_, _, err = handler.AddClass(ctx, nil, &class)
 		assert.EqualError(t, err, fmt.Sprintf("parse class name: class name `%s` is reserved", config.DefaultRaftDir))
 
-		class = models.Class{Class: "RaFT"}
+		class = models.Class{Class: "RaFT", ReplicationConfig: &models.ReplicationConfig{Factor: 1}}
 		_, _, err = handler.AddClass(ctx, nil, &class)
 		assert.EqualError(t, err, fmt.Sprintf("parse class name: class name `%s` is reserved", config.DefaultRaftDir))
 
-		class = models.Class{Class: "RAFT"}
+		class = models.Class{Class: "RAFT", ReplicationConfig: &models.ReplicationConfig{Factor: 1}}
 		_, _, err = handler.AddClass(ctx, nil, &class)
 		assert.EqualError(t, err, fmt.Sprintf("parse class name: class name `%s` is reserved", config.DefaultRaftDir))
 	})
@@ -101,8 +181,9 @@ func Test_AddClass(t *testing.T) {
 	t.Run("with default params", func(t *testing.T) {
 		handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
 		class := models.Class{
-			Class:      "NewClass",
-			Vectorizer: "none",
+			Class:             "NewClass",
+			Vectorizer:        "none",
+			ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 		}
 
 		expectedBM25Config := &models.BM25Config{
@@ -117,9 +198,10 @@ func Test_AddClass(t *testing.T) {
 			Bm25:                   expectedBM25Config,
 			CleanupIntervalSeconds: 60,
 			Stopwords:              expectedStopwordConfig,
+			UsingBlockMaxWAND:      config.DefaultUsingBlockMaxWAND,
 		}
 		fakeSchemaManager.On("AddClass", expectedClass, mock.Anything).Return(nil)
-
+		fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
 		_, _, err := handler.AddClass(ctx, nil, &class)
 		require.Nil(t, err)
 		fakeSchemaManager.AssertExpectations(t)
@@ -134,9 +216,11 @@ func Test_AddClass(t *testing.T) {
 		class := models.Class{
 			Class: "NewClass",
 			InvertedIndexConfig: &models.InvertedIndexConfig{
-				Bm25: expectedBM25Config,
+				Bm25:              expectedBM25Config,
+				UsingBlockMaxWAND: config.DefaultUsingBlockMaxWAND,
 			},
-			Vectorizer: "none",
+			Vectorizer:        "none",
+			ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 		}
 
 		expectedStopwordConfig := &models.StopwordConfig{
@@ -149,8 +233,10 @@ func Test_AddClass(t *testing.T) {
 			Bm25:                   expectedBM25Config,
 			CleanupIntervalSeconds: 60,
 			Stopwords:              expectedStopwordConfig,
+			UsingBlockMaxWAND:      config.DefaultUsingBlockMaxWAND,
 		}
 		fakeSchemaManager.On("AddClass", expectedClass, mock.Anything).Return(nil)
+		fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
 		_, _, err := handler.AddClass(ctx, nil, &class)
 		require.Nil(t, err)
 		fakeSchemaManager.AssertExpectations(t)
@@ -176,9 +262,9 @@ func Test_AddClass(t *testing.T) {
 
 		// These classes are necessary for tests using references
 		classes := map[string]models.Class{
-			"SomeClass":       {Class: "SomeClass", Vectorizer: "none"},
-			"SomeOtherClass":  {Class: "SomeOtherClass", Vectorizer: "none"},
-			"YetAnotherClass": {Class: "YetAnotherClass", Vectorizer: "none"},
+			"SomeClass":       {Class: "SomeClass", Vectorizer: "none", ReplicationConfig: &models.ReplicationConfig{Factor: 1}},
+			"SomeOtherClass":  {Class: "SomeOtherClass", Vectorizer: "none", ReplicationConfig: &models.ReplicationConfig{Factor: 1}},
+			"YetAnotherClass": {Class: "YetAnotherClass", Vectorizer: "none", ReplicationConfig: &models.ReplicationConfig{Factor: 1}},
 		}
 
 		runTestCases := func(t *testing.T, testCases []testCase) {
@@ -195,7 +281,8 @@ func Test_AddClass(t *testing.T) {
 								Tokenization: tc.tokenization,
 							},
 						},
-						Vectorizer: "none",
+						Vectorizer:        "none",
+						ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 					}
 					classes[class.Class] = *class
 
@@ -210,6 +297,7 @@ func Test_AddClass(t *testing.T) {
 					// fakeSchemaManager.On("ReadOnlyClass", mock.Anything).Return(&models.Class{Class: classes[tc.dataType[0]].Class, Vectorizer: classes[tc.dataType[0]].Vectorizer})
 					if tc.expectedErrMsg == "" {
 						fakeSchemaManager.On("AddClass", mock.Anything, mock.Anything).Return(nil)
+						fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
 					}
 
 					_, _, err := handler.AddClass(context.Background(), nil, class)
@@ -228,7 +316,7 @@ func Test_AddClass(t *testing.T) {
 			for _, dataType := range []schema.DataType{
 				schema.DataTypeText, schema.DataTypeTextArray,
 			} {
-				for _, tokenization := range append(helpers.Tokenizations, "") {
+				for _, tokenization := range append(tokenizer.Tokenizations, "") {
 					testCases = append(testCases, testCase{
 						propName:       propName(dataType, tokenization),
 						dataType:       dataType.PropString(),
@@ -242,7 +330,7 @@ func Test_AddClass(t *testing.T) {
 					propName:       propName(dataType, tokenization),
 					dataType:       dataType.PropString(),
 					tokenization:   tokenization,
-					expectedErrMsg: fmt.Sprintf("Tokenization '%s' is not allowed for data type '%s'", tokenization, dataType),
+					expectedErrMsg: fmt.Sprintf("tokenization '%s' is not allowed for data type '%s'", tokenization, dataType),
 				})
 			}
 
@@ -264,12 +352,12 @@ func Test_AddClass(t *testing.T) {
 						expectedErrMsg: "",
 					})
 
-					for _, tokenization := range append(helpers.Tokenizations, "non_existing") {
+					for _, tokenization := range append(tokenizer.Tokenizations, "non_existing") {
 						testCases = append(testCases, testCase{
 							propName:       propName(dataType, tokenization),
 							dataType:       dataType.PropString(),
 							tokenization:   tokenization,
-							expectedErrMsg: fmt.Sprintf("Tokenization is not allowed for data type '%s'", dataType),
+							expectedErrMsg: fmt.Sprintf("tokenization is not allowed for data type '%s'", dataType),
 						})
 					}
 				}
@@ -292,12 +380,12 @@ func Test_AddClass(t *testing.T) {
 					callReadOnly:   true,
 				})
 
-				for _, tokenization := range append(helpers.Tokenizations, "non_existing") {
+				for _, tokenization := range append(tokenizer.Tokenizations, "non_existing") {
 					testCases = append(testCases, testCase{
 						propName:       fmt.Sprintf("RefProp_%d_%s", i, tokenization),
 						dataType:       dataType,
 						tokenization:   tokenization,
-						expectedErrMsg: "Tokenization is not allowed for reference data type",
+						expectedErrMsg: "tokenization is not allowed for reference data type",
 						callReadOnly:   true,
 					})
 				}
@@ -322,7 +410,7 @@ func Test_AddClass(t *testing.T) {
 					})
 				}
 
-				for _, tokenization := range append(helpers.Tokenizations, "non_existing") {
+				for _, tokenization := range append(tokenizer.Tokenizations, "non_existing") {
 					switch tokenization {
 					case models.PropertyTokenizationWord, models.PropertyTokenizationField:
 						continue
@@ -331,7 +419,7 @@ func Test_AddClass(t *testing.T) {
 							propName:       propName(dataType, tokenization),
 							dataType:       dataType.PropString(),
 							tokenization:   tokenization,
-							expectedErrMsg: fmt.Sprintf("Tokenization '%s' is not allowed for data type '%s'", tokenization, dataType),
+							expectedErrMsg: fmt.Sprintf("tokenization '%s' is not allowed for data type '%s'", tokenization, dataType),
 						})
 					}
 				}
@@ -344,51 +432,169 @@ func Test_AddClass(t *testing.T) {
 	t.Run("with invalid settings", func(t *testing.T) {
 		handler, _ := newTestHandler(t, &fakeDB{})
 
-		// Vectorizer while VectorConfig exists
 		_, _, err := handler.AddClass(ctx, nil, &models.Class{
-			Class:      "NewClass",
-			Vectorizer: "some",
-			VectorConfig: map[string]models.VectorConfig{"custom": {
-				VectorIndexType:   "hnsw",
-				VectorIndexConfig: hnsw.UserConfig{},
-				Vectorizer:        map[string]interface{}{"none": map[string]interface{}{}},
-			}},
+			Class:             "NewClass",
+			VectorIndexType:   "invalid",
+			ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 		})
-		assert.EqualError(t, err, "class.vectorizer \"some\" can not be set if class.vectorConfig is configured")
-
-		// VectorIndexType while VectorConfig exists
-		_, _, err = handler.AddClass(ctx, nil, &models.Class{
-			Class:           "NewClass",
-			VectorIndexType: "some",
-			VectorConfig: map[string]models.VectorConfig{"custom": {
-				VectorIndexType:   "hnsw",
-				VectorIndexConfig: hnsw.UserConfig{},
-				Vectorizer:        map[string]interface{}{"none": map[string]interface{}{}},
-			}},
-		})
-		assert.EqualError(t, err, "class.vectorIndexType \"some\" can not be set if class.vectorConfig is configured")
+		assert.EqualError(t, err, `unrecognized or unsupported vectorIndexType "invalid"`)
 
 		// VectorConfig is invalid VectorIndexType
 		_, _, err = handler.AddClass(ctx, nil, &models.Class{
 			Class: "NewClass",
-			VectorConfig: map[string]models.VectorConfig{"custom": {
-				VectorIndexType:   "invalid",
-				VectorIndexConfig: hnsw.UserConfig{},
-				Vectorizer:        map[string]interface{}{"none": map[string]interface{}{}},
-			}},
+			VectorConfig: map[string]models.VectorConfig{
+				"custom": {
+					VectorIndexType:   "invalid",
+					VectorIndexConfig: hnsw.UserConfig{},
+					Vectorizer:        map[string]interface{}{"none": map[string]interface{}{}},
+				},
+			},
+			ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 		})
-		assert.EqualError(t, err, "target vector \"custom\": unrecognized or unsupported vectorIndexType \"invalid\"")
+		assert.EqualError(t, err, `target vector "custom": unrecognized or unsupported vectorIndexType "invalid"`)
 
 		// VectorConfig is invalid Vectorizer
 		_, _, err = handler.AddClass(ctx, nil, &models.Class{
 			Class: "NewClass",
-			VectorConfig: map[string]models.VectorConfig{"custom": {
-				VectorIndexType:   "flat",
-				VectorIndexConfig: hnsw.UserConfig{},
-				Vectorizer:        map[string]interface{}{"invalid": nil},
-			}},
+			VectorConfig: map[string]models.VectorConfig{
+				"custom": {
+					VectorIndexType:   "flat",
+					VectorIndexConfig: hnsw.UserConfig{},
+					Vectorizer:        map[string]interface{}{"invalid": nil},
+				},
+			},
+			ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 		})
-		assert.EqualError(t, err, "target vector \"custom\": vectorizer: invalid vectorizer \"invalid\"")
+		assert.EqualError(t, err, `target vector "custom": vectorizer: invalid vectorizer "invalid"`)
+	})
+}
+
+func Test_AddClassWithLimits(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("with max collections limit", func(t *testing.T) {
+		tests := []struct {
+			name          string
+			existingCount int
+			maxAllowed    int
+			expectedError error
+		}{
+			{
+				name:          "under the limit",
+				existingCount: 5,
+				maxAllowed:    10,
+				expectedError: nil,
+			},
+			{
+				name:          "at the limit",
+				existingCount: 10,
+				maxAllowed:    10,
+				expectedError: fmt.Errorf("maximum number of collections (10) reached"),
+			},
+			{
+				name:          "over the limit",
+				existingCount: 11,
+				maxAllowed:    10,
+				expectedError: fmt.Errorf("maximum number of collections (10) reached"),
+			},
+			{
+				name:          "no limit set",
+				existingCount: 100,
+				maxAllowed:    -1,
+				expectedError: nil,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
+
+				// Mock the schema count
+				fakeSchemaManager.On("QueryCollectionsCount").Return(tt.existingCount, nil)
+
+				// Set the max collections limit in config
+				handler.schemaConfig.MaximumAllowedCollectionsCount = runtime.NewDynamicValue(tt.maxAllowed)
+
+				class := &models.Class{
+					Class:             "NewClass",
+					Vectorizer:        "none",
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				}
+
+				if tt.expectedError == nil {
+					fakeSchemaManager.On("AddClass", mock.Anything, mock.Anything).Return(nil)
+					fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
+				}
+
+				_, _, err := handler.AddClass(ctx, nil, class)
+				if tt.expectedError != nil {
+					require.NotNil(t, err)
+					assert.Contains(t, err.Error(), tt.expectedError.Error())
+				} else {
+					require.Nil(t, err)
+				}
+				fakeSchemaManager.AssertExpectations(t)
+			})
+		}
+	})
+
+	t.Run("adding dynamic index", func(t *testing.T) {
+		for _, tt := range []struct {
+			name                 string
+			asyncIndexingEnabled bool
+
+			expectError string
+		}{
+			{
+				name:                 "async indexing disabled",
+				asyncIndexingEnabled: false,
+
+				expectError: "the dynamic index can only be created when async indexing is enabled",
+			},
+			{
+				name:                 "async indexing enabled",
+				asyncIndexingEnabled: true,
+			},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				handler, schemaManager := newTestHandler(t, &fakeDB{})
+				handler.asyncIndexingEnabled = tt.asyncIndexingEnabled
+
+				if tt.expectError == "" {
+					schemaManager.On("AddClass", mock.Anything, mock.Anything).Return(nil)
+					schemaManager.On("QueryCollectionsCount").Return(0, nil)
+					defer schemaManager.AssertExpectations(t)
+				}
+
+				assertError := func(err error) {
+					if tt.expectError != "" {
+						require.ErrorContains(t, err, tt.expectError)
+					} else {
+						require.NoError(t, err)
+					}
+				}
+
+				_, _, err := handler.AddClass(ctx, nil, &models.Class{
+					Class:             "NewClass",
+					VectorIndexType:   "dynamic",
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				})
+				assertError(err)
+
+				_, _, err = handler.AddClass(ctx, nil, &models.Class{
+					Class: "NewClass",
+					VectorConfig: map[string]models.VectorConfig{
+						"vec1": {
+							VectorIndexType: "dynamic",
+							Vectorizer:      map[string]any{"text2vec-contextionary": map[string]any{}},
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				})
+				assertError(err)
+			})
+		}
 	})
 }
 
@@ -416,7 +622,7 @@ func Test_AddClass_DefaultsAndMigration(t *testing.T) {
 		for _, dataType := range []schema.DataType{
 			schema.DataTypeText, schema.DataTypeTextArray,
 		} {
-			for _, tokenization := range helpers.Tokenizations {
+			for _, tokenization := range tokenizer.Tokenizations {
 				testCases = append(testCases, testCase{
 					propName:             propName(dataType, tokenization),
 					dataType:             dataType,
@@ -477,15 +683,17 @@ func Test_AddClass_DefaultsAndMigration(t *testing.T) {
 		}
 
 		class := models.Class{
-			Class:      className,
-			Properties: properties,
-			Vectorizer: "none",
+			Class:             className,
+			Properties:        properties,
+			Vectorizer:        "none",
+			ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 		}
 
 		t.Run("create class with all properties", func(t *testing.T) {
 			fakeSchemaManager.On("AddClass", mock.Anything, mock.Anything).Return(nil)
 			fakeSchemaManager.On("ReadOnlyClass", mock.Anything, mock.Anything).Return(nil)
-
+			fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
+			handler.schemaConfig.MaximumAllowedCollectionsCount = runtime.NewDynamicValue(-1)
 			_, _, err := handler.AddClass(ctx, nil, &class)
 			require.Nil(t, err)
 		})
@@ -644,13 +852,15 @@ func Test_AddClass_DefaultsAndMigration(t *testing.T) {
 		}
 
 		class := models.Class{
-			Class:      className,
-			Properties: properties,
-			Vectorizer: "none",
+			Class:             className,
+			Properties:        properties,
+			Vectorizer:        "none",
+			ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 		}
 		t.Run("create class with all properties", func(t *testing.T) {
 			handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
 			fakeSchemaManager.On("AddClass", mock.Anything, mock.Anything).Return(nil)
+			fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
 			_, _, err := handler.AddClass(ctx, nil, &class)
 			require.Nil(t, err)
 			fakeSchemaManager.AssertExpectations(t)
@@ -675,6 +885,131 @@ func Test_AddClass_DefaultsAndMigration(t *testing.T) {
 			}
 			fakeSchemaManager.AssertExpectations(t)
 		})
+	})
+}
+
+func Test_AddClass_ObjectTTLConfig(t *testing.T) {
+	vFalse := false
+	vTrue := true
+
+	createCollection := func() *models.Class {
+		return &models.Class{
+			Class: "CollectionWithTTL",
+			ObjectTTLConfig: &models.ObjectTTLConfig{
+				Enabled:    true,
+				DeleteOn:   filters.InternalPropCreationTimeUnix,
+				DefaultTTL: 3600,
+			},
+			InvertedIndexConfig: &models.InvertedIndexConfig{
+				IndexTimestamps: true,
+			},
+			Properties: []*models.Property{
+				{
+					Name:     "customPropertyDate",
+					DataType: schema.DataTypeDate.PropString(),
+				},
+				{
+					Name:              "customPropertyDateRangeable",
+					DataType:          schema.DataTypeDate.PropString(),
+					IndexFilterable:   &vFalse,
+					IndexRangeFilters: &vTrue,
+				},
+				{
+					Name:            "customPropertyDateNoIndex",
+					DataType:        schema.DataTypeDate.PropString(),
+					IndexFilterable: &vFalse,
+				},
+				{
+					Name:     "customPropertyInt",
+					DataType: schema.DataTypeInt.PropString(),
+				},
+			},
+			Vectorizer:        "none",
+			ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+		}
+	}
+
+	t.Run("valid config", func(t *testing.T) {
+		testCases := []struct {
+			name        string
+			reconfigure func(c *models.Class)
+		}{
+			{
+				name:        "deleteOn creation time",
+				reconfigure: func(c *models.Class) { c.ObjectTTLConfig.DeleteOn = filters.InternalPropCreationTimeUnix },
+			},
+			{
+				name:        "deleteOn update time",
+				reconfigure: func(c *models.Class) { c.ObjectTTLConfig.DeleteOn = filters.InternalPropLastUpdateTimeUnix },
+			},
+			{
+				name:        "deleteOn custom property (implicit filterable)",
+				reconfigure: func(c *models.Class) { c.ObjectTTLConfig.DeleteOn = "customPropertyDate" },
+			},
+			{
+				name:        "deleteOn custom property (explicit rangeable)",
+				reconfigure: func(c *models.Class) { c.ObjectTTLConfig.DeleteOn = "customPropertyDateRangeable" },
+			},
+			{
+				name:        "no ttl config",
+				reconfigure: func(c *models.Class) { c.ObjectTTLConfig = nil },
+			},
+			{
+				name:        "ttl disabled",
+				reconfigure: func(c *models.Class) { c.ObjectTTLConfig.Enabled = false },
+			},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				collection := createCollection()
+				tc.reconfigure(collection)
+				handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
+				fakeSchemaManager.On("AddClass", mock.Anything, mock.Anything).Return(nil)
+				fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
+
+				_, _, err := handler.AddClass(context.Background(), nil, collection)
+
+				assert.NoError(t, err)
+				fakeSchemaManager.AssertExpectations(t)
+			})
+		}
+	})
+
+	t.Run("invalid config returns error", func(t *testing.T) {
+		testCases := []struct {
+			name        string
+			reconfigure func(c *models.Class)
+		}{
+			{
+				name:        "non existing property",
+				reconfigure: func(c *models.Class) { c.ObjectTTLConfig.DeleteOn = "customPropertyNotExistent" },
+			},
+			{
+				name:        "property without index",
+				reconfigure: func(c *models.Class) { c.ObjectTTLConfig.DeleteOn = "customPropertyDateNoIndex" },
+			},
+			{
+				name:        "property invalid datatype",
+				reconfigure: func(c *models.Class) { c.ObjectTTLConfig.DeleteOn = "customPropertyInt" },
+			},
+			{
+				name:        "ttl too small",
+				reconfigure: func(c *models.Class) { c.ObjectTTLConfig.DefaultTTL = 42 },
+			},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				collection := createCollection()
+				tc.reconfigure(collection)
+				handler, _ := newTestHandler(t, &fakeDB{})
+
+				_, _, err := handler.AddClass(context.Background(), nil, collection)
+
+				assert.ErrorContains(t, err, "ObjectTTLConfig")
+			})
+		}
 	})
 }
 
@@ -809,12 +1144,14 @@ func Test_Validation_ClassNames(t *testing.T) {
 				t.Run(test.name+" as thing class", func(t *testing.T) {
 					handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
 					class := &models.Class{
-						Vectorizer: "none",
-						Class:      test.input,
+						Vectorizer:        "none",
+						Class:             test.input,
+						ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 					}
 
 					if test.valid {
 						fakeSchemaManager.On("AddClass", class, mock.Anything).Return(nil)
+						fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
 					}
 					_, _, err := handler.AddClass(context.Background(), nil, class)
 					t.Log(err)
@@ -829,12 +1166,14 @@ func Test_Validation_ClassNames(t *testing.T) {
 				t.Run(test.name+" as thing class", func(t *testing.T) {
 					handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
 					class := &models.Class{
-						Vectorizer: "none",
-						Class:      test.input,
+						Vectorizer:        "none",
+						Class:             test.input,
+						ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 					}
 
 					if test.valid {
 						fakeSchemaManager.On("AddClass", class, mock.Anything).Return(nil)
+						fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
 					}
 					_, _, err := handler.AddClass(context.Background(), nil, class)
 					t.Log(err)
@@ -927,13 +1266,15 @@ func Test_Validation_PropertyNames(t *testing.T) {
 							DataType: schema.DataTypeText.PropString(),
 							Name:     test.input,
 						}},
+						ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 					}
 
 					if test.valid {
 						fakeSchemaManager.On("AddClass", class, mock.Anything).Return(nil)
+						fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
 					}
+					handler.schemaConfig.MaximumAllowedCollectionsCount = runtime.NewDynamicValue(-1)
 					_, _, err := handler.AddClass(context.Background(), nil, class)
-					t.Log(err)
 					assert.Equal(t, test.valid, err == nil)
 					fakeSchemaManager.AssertExpectations(t)
 				})
@@ -951,10 +1292,12 @@ func Test_Validation_PropertyNames(t *testing.T) {
 							DataType: schema.DataTypeText.PropString(),
 							Name:     test.input,
 						}},
+						ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 					}
 
 					if test.valid {
 						fakeSchemaManager.On("AddClass", class, mock.Anything).Return(nil)
+						fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
 					}
 					_, _, err := handler.AddClass(context.Background(), nil, class)
 					t.Log(err)
@@ -979,9 +1322,11 @@ func Test_Validation_PropertyNames(t *testing.T) {
 								DataType: schema.DataTypeText.PropString(),
 							},
 						},
+						ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 					}
 
 					fakeSchemaManager.On("AddClass", class, mock.Anything).Return(nil)
+					fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
 					_, _, err := handler.AddClass(context.Background(), nil, class)
 					require.Nil(t, err)
 
@@ -1011,10 +1356,12 @@ func Test_Validation_PropertyNames(t *testing.T) {
 							DataType: schema.DataTypeText.PropString(),
 							Name:     test.input,
 						}},
+						ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 					}
 
 					if test.valid {
 						fakeSchemaManager.On("AddClass", class, mock.Anything).Return(nil)
+						fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
 					}
 					_, _, err := handler.AddClass(ctx, nil, class)
 					t.Log(err)
@@ -1029,18 +1376,17 @@ func Test_Validation_PropertyNames(t *testing.T) {
 // As of now, most class settings are immutable, but we need to allow some
 // specific updates, such as the vector index config
 func Test_UpdateClass(t *testing.T) {
-	t.Run("ClassNotFound", func(t *testing.T) {
+	t.Run("class not found", func(t *testing.T) {
 		handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
 		fakeSchemaManager.On("ReadOnlyClass", "WrongClass", mock.Anything).Return(nil)
 		fakeSchemaManager.On("UpdateClass", mock.Anything, mock.Anything).Return(ErrNotFound)
 
-		err := handler.UpdateClass(context.Background(), nil, "WrongClass", &models.Class{})
-		require.NotNil(t, err)
-		assert.Equal(t, ErrNotFound, err)
+		err := handler.UpdateClass(context.Background(), nil, "WrongClass", &models.Class{ReplicationConfig: &models.ReplicationConfig{Factor: 1}})
+		require.ErrorIs(t, err, ErrNotFound)
 		fakeSchemaManager.AssertExpectations(t)
 	})
 
-	t.Run("Fields validation", func(t *testing.T) {
+	t.Run("fields validation", func(t *testing.T) {
 		tests := []struct {
 			name          string
 			initial       *models.Class
@@ -1049,37 +1395,37 @@ func Test_UpdateClass(t *testing.T) {
 		}{
 			{
 				name:    "ChangeName",
-				initial: &models.Class{Class: "InitialName", Vectorizer: "none"},
-				update:  &models.Class{Class: "UpdatedName", Vectorizer: "none"},
+				initial: &models.Class{Class: "InitialName", Vectorizer: "none", ReplicationConfig: &models.ReplicationConfig{Factor: 1}},
+				update:  &models.Class{Class: "UpdatedName", Vectorizer: "none", ReplicationConfig: &models.ReplicationConfig{Factor: 1}},
 				expectedError: fmt.Errorf(
 					"class name is immutable: " +
 						"attempted change from \"InitialName\" to \"UpdatedName\""),
 			},
 			{
 				name:    "ModifyVectorizer",
-				initial: &models.Class{Class: "InitialName", Vectorizer: "model1"},
-				update:  &models.Class{Class: "InitialName", Vectorizer: "model2"},
+				initial: &models.Class{Class: "InitialName", Vectorizer: "model1", ReplicationConfig: &models.ReplicationConfig{Factor: 1}},
+				update:  &models.Class{Class: "InitialName", Vectorizer: "model2", ReplicationConfig: &models.ReplicationConfig{Factor: 1}},
 				expectedError: fmt.Errorf(
 					"vectorizer is immutable: " +
 						"attempted change from \"model1\" to \"model2\""),
 			},
 			{
 				name:    "ModifyVectorIndexType",
-				initial: &models.Class{Class: "InitialName", VectorIndexType: "hnsw", Vectorizer: "none"},
-				update:  &models.Class{Class: "InitialName", VectorIndexType: "flat", Vectorizer: "none"},
+				initial: &models.Class{Class: "InitialName", VectorIndexType: "hnsw", Vectorizer: "none", ReplicationConfig: &models.ReplicationConfig{Factor: 1}},
+				update:  &models.Class{Class: "InitialName", VectorIndexType: "flat", Vectorizer: "none", ReplicationConfig: &models.ReplicationConfig{Factor: 1}},
 				expectedError: fmt.Errorf(
 					"vector index type is immutable: " +
 						"attempted change from \"hnsw\" to \"flat\""),
 			},
 			{
 				name:          "UnsupportedVectorIndex",
-				initial:       &models.Class{Class: "InitialName", VectorIndexType: "hnsw", Vectorizer: "none"},
-				update:        &models.Class{Class: "InitialName", VectorIndexType: "lsh", Vectorizer: "none"},
+				initial:       &models.Class{Class: "InitialName", VectorIndexType: "hnsw", Vectorizer: "none", ReplicationConfig: &models.ReplicationConfig{Factor: 1}},
+				update:        &models.Class{Class: "InitialName", VectorIndexType: "lsh", Vectorizer: "none", ReplicationConfig: &models.ReplicationConfig{Factor: 1}},
 				expectedError: fmt.Errorf("unsupported vector"),
 			},
 			{
-				name:    "AddProperty",
-				initial: &models.Class{Class: "InitialName", Vectorizer: "none"},
+				name:    "add property to an empty class",
+				initial: &models.Class{Class: "InitialName", Vectorizer: "none", ReplicationConfig: &models.ReplicationConfig{Factor: 1}},
 				update: &models.Class{
 					Class:      "InitialName",
 					Vectorizer: "none",
@@ -1088,11 +1434,77 @@ func Test_UpdateClass(t *testing.T) {
 							Name: "newProp",
 						},
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
-				expectedError: fmt.Errorf(
-					"properties cannot be updated through updating the class. Use the add " +
-						"property feature (e.g. \"POST /v1/schema/{className}/properties\") " +
-						"to add additional properties"),
+				expectedError: errPropertiesUpdatedInClassUpdate,
+			},
+			{
+				name: "updating second property",
+				initial: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					Properties: []*models.Property{
+						{
+							Name:     "prop1",
+							DataType: schema.DataTypeText.PropString(),
+						},
+						{
+							Name:     "prop2",
+							DataType: schema.DataTypeText.PropString(),
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				update: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					Properties: []*models.Property{
+						{
+							Name:     "prop1",
+							DataType: schema.DataTypeText.PropString(),
+						},
+						{
+							Name:     "prop2",
+							DataType: schema.DataTypeInt.PropString(),
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				expectedError: errPropertiesUpdatedInClassUpdate,
+			},
+			{
+				name: "properties order should not matter",
+				initial: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					Properties: []*models.Property{
+						{
+							Name:     "prop1",
+							DataType: schema.DataTypeText.PropString(),
+						},
+						{
+							Name:     "prop2",
+							DataType: schema.DataTypeInt.PropString(),
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				update: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					Properties: []*models.Property{
+						{
+							Name:     "prop2",
+							DataType: schema.DataTypeInt.PropString(),
+						},
+						{
+							Name:     "prop1",
+							DataType: schema.DataTypeText.PropString(),
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				expectedError: nil,
 			},
 			{
 				name: "leaving properties unchanged",
@@ -1105,6 +1517,7 @@ func Test_UpdateClass(t *testing.T) {
 							DataType: schema.DataTypeText.PropString(),
 						},
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 				update: &models.Class{
 					Class:      "InitialName",
@@ -1115,6 +1528,7 @@ func Test_UpdateClass(t *testing.T) {
 							DataType: schema.DataTypeText.PropString(),
 						},
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 				expectedError: nil,
 			},
@@ -1129,6 +1543,7 @@ func Test_UpdateClass(t *testing.T) {
 							DataType: schema.DataTypeText.PropString(),
 						},
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 				update: &models.Class{
 					Class:      "InitialName",
@@ -1139,9 +1554,10 @@ func Test_UpdateClass(t *testing.T) {
 							DataType: schema.DataTypeText.PropString(),
 						},
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 				expectedError: fmt.Errorf(
-					"properties cannot be updated through updating the class. Use the add " +
+					"property fields other than description cannot be updated through updating the class. Use the add " +
 						"property feature (e.g. \"POST /v1/schema/{className}/properties\") " +
 						"to add additional properties"),
 			},
@@ -1152,7 +1568,9 @@ func Test_UpdateClass(t *testing.T) {
 					Vectorizer: "none",
 					InvertedIndexConfig: &models.InvertedIndexConfig{
 						CleanupIntervalSeconds: 17,
+						UsingBlockMaxWAND:      config.DefaultUsingBlockMaxWAND,
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 				update: &models.Class{
 					Class:      "InitialName",
@@ -1163,7 +1581,9 @@ func Test_UpdateClass(t *testing.T) {
 							K1: config.DefaultBM25k1,
 							B:  config.DefaultBM25b,
 						},
+						UsingBlockMaxWAND: config.DefaultUsingBlockMaxWAND,
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 			},
 			{
@@ -1177,7 +1597,9 @@ func Test_UpdateClass(t *testing.T) {
 							K1: 1.012,
 							B:  0.125,
 						},
+						UsingBlockMaxWAND: config.DefaultUsingBlockMaxWAND,
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 				update: &models.Class{
 					Class:      "InitialName",
@@ -1188,7 +1610,9 @@ func Test_UpdateClass(t *testing.T) {
 							K1: 1.012,
 							B:  0.125,
 						},
+						UsingBlockMaxWAND: config.DefaultUsingBlockMaxWAND,
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 			},
 			{
@@ -1201,7 +1625,9 @@ func Test_UpdateClass(t *testing.T) {
 						Stopwords: &models.StopwordConfig{
 							Preset: "en",
 						},
+						UsingBlockMaxWAND: config.DefaultUsingBlockMaxWAND,
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 				update: &models.Class{
 					Class:      "InitialName",
@@ -1213,9 +1639,133 @@ func Test_UpdateClass(t *testing.T) {
 							Additions: []string{"banana", "passionfruit", "kiwi"},
 							Removals:  []string{"a", "the"},
 						},
+						UsingBlockMaxWAND: config.DefaultUsingBlockMaxWAND,
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 			},
+
+			{
+				name: "attempting to update the inverted IndexTimestamps true->false",
+				initial: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					InvertedIndexConfig: &models.InvertedIndexConfig{
+						IndexTimestamps: true,
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				update: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					InvertedIndexConfig: &models.InvertedIndexConfig{
+						IndexTimestamps: false,
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				expectedError: fmt.Errorf("\"indexTimestamp\" setting is immutable. Value changed from \"true\" to \"false\""),
+			},
+			{
+				name: "attempting to update the inverted IndexTimestamps false->true",
+				initial: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					InvertedIndexConfig: &models.InvertedIndexConfig{
+						IndexTimestamps: false,
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				update: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					InvertedIndexConfig: &models.InvertedIndexConfig{
+						IndexTimestamps: true,
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				expectedError: fmt.Errorf("\"indexTimestamp\" setting is immutable. Value changed from \"false\" to \"true\""),
+			},
+			{
+				name: "attempting to update the inverted IndexNullState true->false",
+				initial: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					InvertedIndexConfig: &models.InvertedIndexConfig{
+						IndexNullState: true,
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				update: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					InvertedIndexConfig: &models.InvertedIndexConfig{
+						IndexNullState: false,
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				expectedError: fmt.Errorf("\"indexNullState\" setting is immutable. Value changed from \"true\" to \"false\""),
+			},
+			{
+				name: "attempting to update the inverted IndexNullState false->true",
+				initial: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					InvertedIndexConfig: &models.InvertedIndexConfig{
+						IndexNullState: false,
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				update: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					InvertedIndexConfig: &models.InvertedIndexConfig{
+						IndexNullState: true,
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				expectedError: fmt.Errorf("\"indexNullState\" setting is immutable. Value changed from \"false\" to \"true\""),
+			},
+			{
+				name: "attempting to update the inverted IndexPropertyLength true->false",
+				initial: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					InvertedIndexConfig: &models.InvertedIndexConfig{
+						IndexPropertyLength: true,
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				update: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					InvertedIndexConfig: &models.InvertedIndexConfig{
+						IndexPropertyLength: false,
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				expectedError: fmt.Errorf("\"indexPropertyLength\" setting is immutable. Value changed from \"true\" to \"false\""),
+			},
+			{
+				name: "attempting to update the inverted IndexPropertyLength false->true",
+				initial: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					InvertedIndexConfig: &models.InvertedIndexConfig{
+						IndexPropertyLength: false,
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				update: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					InvertedIndexConfig: &models.InvertedIndexConfig{
+						IndexPropertyLength: true,
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				expectedError: fmt.Errorf("\"indexPropertyLength\" setting is immutable. Value changed from \"false\" to \"true\""),
+			},
+
 			{
 				name: "attempting to update module config",
 				initial: &models.Class{
@@ -1226,6 +1776,7 @@ func Test_UpdateClass(t *testing.T) {
 							"my-setting": "some-value",
 						},
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 				update: &models.Class{
 					Class:      "InitialName",
@@ -1235,8 +1786,147 @@ func Test_UpdateClass(t *testing.T) {
 							"my-setting": "updated-value",
 						},
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 				expectedError: fmt.Errorf("can only update generative and reranker module configs"),
+			},
+			{
+				name: "adding new module configuration",
+				initial: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					ModuleConfig: map[string]interface{}{
+						"my-module1": map[string]interface{}{
+							"my-setting": "some-value",
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				update: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					ModuleConfig: map[string]interface{}{
+						"my-module1": map[string]interface{}{
+							"my-setting": "some-value",
+						},
+						"my-module2": map[string]interface{}{
+							"my-setting": "some-value",
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				expectedError: nil,
+			},
+			{
+				name: "adding new module configuration for a property",
+				initial: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					Properties: []*models.Property{
+						{
+							Name:     "text",
+							DataType: schema.DataTypeText.PropString(),
+							ModuleConfig: map[string]interface{}{
+								"my-module1": map[string]interface{}{
+									"my-setting": "some-value",
+								},
+							},
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				update: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					Properties: []*models.Property{
+						{
+							Name:     "text",
+							DataType: schema.DataTypeText.PropString(),
+							ModuleConfig: map[string]interface{}{
+								"my-module1": map[string]interface{}{
+									"my-setting": "some-value",
+								},
+								"my-module2": map[string]interface{}{
+									"my-setting": "some-value",
+								},
+							},
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				expectedError: nil,
+			},
+			{
+				name: "updating existing module configuration for a property",
+				initial: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					Properties: []*models.Property{
+						{
+							Name:     "text",
+							DataType: schema.DataTypeText.PropString(),
+							ModuleConfig: map[string]interface{}{
+								"my-module1": map[string]interface{}{
+									"my-setting": "some-value",
+								},
+							},
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				update: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					Properties: []*models.Property{
+						{
+							Name:     "text",
+							DataType: schema.DataTypeText.PropString(),
+							ModuleConfig: map[string]interface{}{
+								"my-module1": map[string]interface{}{
+									"my-setting": "new-value",
+								},
+							},
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				expectedError: errors.New(`module "my-module1" configuration cannot be updated`),
+			},
+			{
+				name: "removing existing module configuration for a property",
+				initial: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					Properties: []*models.Property{
+						{
+							Name:     "text",
+							DataType: schema.DataTypeText.PropString(),
+							ModuleConfig: map[string]interface{}{
+								"my-module1": map[string]interface{}{
+									"my-setting": "some-value",
+								},
+							},
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				update: &models.Class{
+					Class:      "InitialName",
+					Vectorizer: "none",
+					Properties: []*models.Property{
+						{
+							Name:     "text",
+							DataType: schema.DataTypeText.PropString(),
+							ModuleConfig: map[string]interface{}{
+								"my-module2": map[string]interface{}{
+									"my-setting": "new-value",
+								},
+							},
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				expectedError: errors.New(`module "my-module1" configuration was removed`),
 			},
 			{
 				name: "updating vector index config",
@@ -1246,6 +1936,7 @@ func Test_UpdateClass(t *testing.T) {
 					VectorIndexConfig: map[string]interface{}{
 						"some-setting": "old-value",
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 				update: &models.Class{
 					Class:      "InitialName",
@@ -1253,6 +1944,7 @@ func Test_UpdateClass(t *testing.T) {
 					VectorIndexConfig: map[string]interface{}{
 						"some-setting": "new-value",
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 				expectedError: nil,
 			},
@@ -1264,6 +1956,7 @@ func Test_UpdateClass(t *testing.T) {
 					MultiTenancyConfig: &models.MultiTenancyConfig{
 						Enabled: false,
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 				update: &models.Class{
 					Class:      "InitialName",
@@ -1271,6 +1964,7 @@ func Test_UpdateClass(t *testing.T) {
 					MultiTenancyConfig: &models.MultiTenancyConfig{
 						Enabled: true,
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 				expectedError: fmt.Errorf("enabling multi-tenancy for an existing class is not supported"),
 			},
@@ -1282,6 +1976,7 @@ func Test_UpdateClass(t *testing.T) {
 					MultiTenancyConfig: &models.MultiTenancyConfig{
 						Enabled: true,
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 				update: &models.Class{
 					Class:      "InitialName",
@@ -1289,6 +1984,7 @@ func Test_UpdateClass(t *testing.T) {
 					MultiTenancyConfig: &models.MultiTenancyConfig{
 						Enabled: false,
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 				expectedError: fmt.Errorf("disabling multi-tenancy for an existing class is not supported"),
 			},
@@ -1300,6 +1996,7 @@ func Test_UpdateClass(t *testing.T) {
 					MultiTenancyConfig: &models.MultiTenancyConfig{
 						Enabled: true,
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 				update: &models.Class{
 					Class:      "InitialName",
@@ -1308,6 +2005,7 @@ func Test_UpdateClass(t *testing.T) {
 						Enabled:            true,
 						AutoTenantCreation: true,
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 				expectedError: nil,
 			},
@@ -1319,6 +2017,7 @@ func Test_UpdateClass(t *testing.T) {
 					MultiTenancyConfig: &models.MultiTenancyConfig{
 						Enabled: true,
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 				update: &models.Class{
 					Class:      "InitialName",
@@ -1327,23 +2026,188 @@ func Test_UpdateClass(t *testing.T) {
 						Enabled:              true,
 						AutoTenantActivation: true,
 					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 				},
 				expectedError: nil,
+			},
+			{
+				name: "adding named vector on a class with legacy index",
+				initial: &models.Class{
+					Class:             "InitialName",
+					Vectorizer:        "text2vec-contextionary",
+					VectorIndexType:   hnswT,
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				update: &models.Class{
+					Class:           "InitialName",
+					Vectorizer:      "text2vec-contextionary",
+					VectorIndexType: hnswT,
+					VectorConfig: map[string]models.VectorConfig{
+						"vec1": {
+							VectorIndexType: hnswT,
+							Vectorizer: map[string]interface{}{
+								"text2vec-contextionary": map[string]interface{}{},
+							},
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				expectedError: nil,
+			},
+			{
+				name: "adding new vector to a class with named vectors",
+				initial: &models.Class{
+					Class: "InitialName",
+					VectorConfig: map[string]models.VectorConfig{
+						"initial": {
+							VectorIndexType: hnswT,
+							Vectorizer: map[string]interface{}{
+								"text2vec-contextionary": map[string]interface{}{},
+							},
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				update: &models.Class{
+					Class: "InitialName",
+					VectorConfig: map[string]models.VectorConfig{
+						"initial": {
+							VectorIndexType: hnswT,
+							Vectorizer: map[string]interface{}{
+								"text2vec-contextionary": map[string]interface{}{},
+							},
+						},
+						"new": {
+							VectorIndexType: hnswT,
+							Vectorizer: map[string]interface{}{
+								"text2vec-contextionary": map[string]interface{}{},
+							},
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+			},
+			{
+				name: "adding legacy vector to a class with named vectors",
+				initial: &models.Class{
+					Class: "InitialName",
+					VectorConfig: map[string]models.VectorConfig{
+						"initial": {
+							VectorIndexType: hnswT,
+							Vectorizer: map[string]interface{}{
+								"text2vec-contextionary": map[string]interface{}{},
+							},
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				update: &models.Class{
+					Class:           "InitialName",
+					Vectorizer:      "text2vec-contextionary",
+					VectorIndexType: hnswT,
+					VectorConfig: map[string]models.VectorConfig{
+						"initial": {
+							VectorIndexType: hnswT,
+							Vectorizer: map[string]interface{}{
+								"text2vec-contextionary": map[string]interface{}{},
+							},
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				expectedError: fmt.Errorf("vectorizer is immutable"),
+			},
+			{
+				name: "removing existing named vector",
+				initial: &models.Class{
+					Class: "InitialName",
+					VectorConfig: map[string]models.VectorConfig{
+						"first": {
+							VectorIndexType: hnswT,
+							Vectorizer: map[string]interface{}{
+								"text2vec-contextionary": map[string]interface{}{},
+							},
+						},
+						"second": {
+							VectorIndexType: hnswT,
+							Vectorizer: map[string]interface{}{
+								"text2vec-contextionary": map[string]interface{}{},
+							},
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				update: &models.Class{
+					Class: "InitialName",
+					VectorConfig: map[string]models.VectorConfig{
+						"first": {
+							VectorIndexType: hnswT,
+							Vectorizer: map[string]interface{}{
+								"text2vec-contextionary": map[string]interface{}{},
+							},
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				expectedError: fmt.Errorf(`missing config for vector "second"`),
+			},
+			{
+				name: "removing existing legacy vector",
+				initial: &models.Class{
+					Class:             "InitialName",
+					Vectorizer:        "text2vec-contextionary",
+					VectorIndexType:   hnswT,
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				update: &models.Class{
+					Class:             "InitialName",
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				expectedError: fmt.Errorf("vectorizer is immutable"),
+			},
+			{
+				name: "adding named vector with reserved named on a collection with legacy index",
+				initial: &models.Class{
+					Class:             "InitialName",
+					Vectorizer:        "text2vec-contextionary",
+					VectorIndexType:   hnswT,
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				update: &models.Class{
+					Class:           "InitialName",
+					Vectorizer:      "text2vec-contextionary",
+					VectorIndexType: hnswT,
+					VectorConfig: map[string]models.VectorConfig{
+						modelsext.DefaultNamedVectorName: {
+							VectorIndexType: hnswT,
+							Vectorizer: map[string]interface{}{
+								"text2vec-contextionary": map[string]interface{}{},
+							},
+						},
+					},
+					ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+				},
+				expectedError: fmt.Errorf("vector named %s cannot be created when collection level vector index is configured", modelsext.DefaultNamedVectorName),
 			},
 		}
 
 		for _, test := range tests {
-			store := NewFakeStore()
 			t.Run(test.name, func(t *testing.T) {
 				handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
 				ctx := context.Background()
 
+				store := NewFakeStore()
+				store.parser = handler.parser
+
 				fakeSchemaManager.On("AddClass", test.initial, mock.Anything).Return(nil)
+				fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
 				fakeSchemaManager.On("UpdateClass", mock.Anything, mock.Anything).Return(nil)
 				fakeSchemaManager.On("ReadOnlyClass", test.initial.Class, mock.Anything).Return(test.initial)
+				fakeSchemaManager.On("CopyShardingState", mock.Anything).Return(&sharding.State{}, nil)
 				if len(test.initial.Properties) > 0 {
 					fakeSchemaManager.On("ReadOnlyClass", test.initial.Class, mock.Anything).Return(test.initial)
 				}
+				handler.schemaConfig.MaximumAllowedCollectionsCount = runtime.NewDynamicValue(-1)
 				_, _, err := handler.AddClass(ctx, nil, test.initial)
 				assert.Nil(t, err)
 				store.AddClass(test.initial)
@@ -1355,11 +2219,164 @@ func Test_UpdateClass(t *testing.T) {
 				}
 
 				if test.expectedError == nil {
-					assert.Nil(t, err)
+					assert.NoError(t, err)
 				} else {
-					require.NotNil(t, err, "update must error")
-					assert.Contains(t, err.Error(), test.expectedError.Error())
+					assert.ErrorContains(t, err, test.expectedError.Error())
 				}
+			})
+		}
+	})
+}
+
+func Test_UpdateClass_ObjectTTLConfig(t *testing.T) {
+	vFalse := false
+
+	createCollection := func() *models.Class {
+		return &models.Class{
+			Class: "CollectionWithTTL",
+			ObjectTTLConfig: &models.ObjectTTLConfig{
+				Enabled:    true,
+				DeleteOn:   filters.InternalPropCreationTimeUnix,
+				DefaultTTL: 3600,
+			},
+			InvertedIndexConfig: &models.InvertedIndexConfig{
+				IndexTimestamps: true,
+			},
+			Properties: []*models.Property{
+				{
+					Name:     "customPropertyDate",
+					DataType: schema.DataTypeDate.PropString(),
+				},
+				{
+					Name:            "customPropertyDateNoIndex",
+					DataType:        schema.DataTypeDate.PropString(),
+					IndexFilterable: &vFalse,
+				},
+				{
+					Name:     "customPropertyInt",
+					DataType: schema.DataTypeInt.PropString(),
+				},
+			},
+			Vectorizer:        "none",
+			ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+		}
+	}
+
+	t.Run("valid config", func(t *testing.T) {
+		testCases := []struct {
+			name        string
+			reconfigure func(c *models.Class)
+		}{
+			{
+				name:        "deleteOn creation time",
+				reconfigure: func(c *models.Class) { c.ObjectTTLConfig.DeleteOn = filters.InternalPropCreationTimeUnix },
+			},
+			{
+				name:        "deleteOn update time",
+				reconfigure: func(c *models.Class) { c.ObjectTTLConfig.DeleteOn = filters.InternalPropLastUpdateTimeUnix },
+			},
+			{
+				name:        "deleteOn custom property",
+				reconfigure: func(c *models.Class) { c.ObjectTTLConfig.DeleteOn = "customPropertyDate" },
+			},
+			{
+				name:        "no ttl config",
+				reconfigure: func(c *models.Class) { c.ObjectTTLConfig = nil },
+			},
+			{
+				name:        "ttl disabled",
+				reconfigure: func(c *models.Class) { c.ObjectTTLConfig.Enabled = false },
+			},
+		}
+
+		run := func(t *testing.T, initial, updated *models.Class) {
+			t.Helper()
+
+			handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
+			store := NewFakeStore()
+			store.parser = handler.parser
+
+			fakeSchemaManager.On("AddClass", initial, mock.Anything).Return(nil)
+			fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
+			fakeSchemaManager.On("UpdateClass", mock.Anything, mock.Anything).Return(nil)
+			fakeSchemaManager.On("ReadOnlyClass", initial.Class, mock.Anything).Return(initial)
+
+			handler.schemaConfig.MaximumAllowedCollectionsCount = runtime.NewDynamicValue(-1)
+			_, _, err := handler.AddClass(context.Background(), nil, initial)
+			assert.NoError(t, err)
+			store.AddClass(initial)
+
+			err = handler.UpdateClass(context.Background(), nil, initial.Class, updated)
+
+			assert.NoError(t, err)
+			fakeSchemaManager.AssertExpectations(t)
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Run("reconfigured initial", func(t *testing.T) {
+					initial := createCollection()
+					tc.reconfigure(initial)
+					updated := createCollection()
+
+					run(t, initial, updated)
+				})
+				t.Run("reconfigured updated", func(t *testing.T) {
+					initial := createCollection()
+					updated := createCollection()
+					tc.reconfigure(updated)
+
+					run(t, initial, updated)
+				})
+			})
+		}
+	})
+
+	t.Run("invalid config returns error", func(t *testing.T) {
+		testCases := []struct {
+			name        string
+			reconfigure func(c *models.Class)
+		}{
+			{
+				name:        "non existing property",
+				reconfigure: func(c *models.Class) { c.ObjectTTLConfig.DeleteOn = "customPropertyNotExistent" },
+			},
+			{
+				name:        "property without index",
+				reconfigure: func(c *models.Class) { c.ObjectTTLConfig.DeleteOn = "customPropertyNoIndex" },
+			},
+			{
+				name:        "property invalid datatype",
+				reconfigure: func(c *models.Class) { c.ObjectTTLConfig.DeleteOn = "customPropertyInt" },
+			},
+			{
+				name:        "ttl too small",
+				reconfigure: func(c *models.Class) { c.ObjectTTLConfig.DefaultTTL = 42 },
+			},
+		}
+
+		for _, tc := range testCases {
+			t.Run(tc.name, func(t *testing.T) {
+				initial := createCollection()
+				updated := createCollection()
+				tc.reconfigure(updated)
+
+				handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
+				store := NewFakeStore()
+				store.parser = handler.parser
+
+				fakeSchemaManager.On("AddClass", initial, mock.Anything).Return(nil)
+				fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
+
+				handler.schemaConfig.MaximumAllowedCollectionsCount = runtime.NewDynamicValue(-1)
+				_, _, err := handler.AddClass(context.Background(), nil, initial)
+				assert.NoError(t, err)
+				store.AddClass(initial)
+
+				err = handler.UpdateClass(context.Background(), nil, initial.Class, updated)
+
+				assert.ErrorContains(t, err, "ObjectTTLConfig")
+				fakeSchemaManager.AssertExpectations(t)
 			})
 		}
 	})
@@ -1430,7 +2447,7 @@ func TestRestoreClass_WithCircularRefs(t *testing.T) {
 
 		descriptor := backup.ClassDescriptor{Name: classRaw.Class, Schema: schemaBytes, ShardingState: shardingBytes}
 		fakeSchemaManager.On("RestoreClass", mock.Anything, mock.Anything).Return(nil)
-		err = handler.RestoreClass(context.Background(), &descriptor, map[string]string{})
+		err = handler.RestoreClass(context.Background(), &descriptor, map[string]string{}, false)
 		assert.Nil(t, err, "class passes validation")
 		fakeSchemaManager.AssertExpectations(t)
 	}
@@ -1463,7 +2480,7 @@ func TestRestoreClass_WithNodeMapping(t *testing.T) {
 		expectedShardingState.ApplyNodeMapping(map[string]string{"node1": "new-node1"})
 		expectedShardingState.SetLocalName("")
 		fakeSchemaManager.On("RestoreClass", mock.Anything, shardingState).Return(nil)
-		err = handler.RestoreClass(context.Background(), &descriptor, map[string]string{"node1": "new-node1"})
+		err = handler.RestoreClass(context.Background(), &descriptor, map[string]string{"node1": "new-node1"}, false)
 		assert.NoError(t, err)
 	}
 }
@@ -1627,9 +2644,12 @@ func Test_AddClass_MultiTenancy(t *testing.T) {
 			MultiTenancyConfig: &models.MultiTenancyConfig{Enabled: true},
 			Class:              "NewClass",
 			Vectorizer:         "none",
+			ReplicationConfig:  &models.ReplicationConfig{Factor: 1},
 		}
 
 		fakeSchemaManager.On("AddClass", mock.Anything, mock.Anything).Return(nil)
+		fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
+		handler.schemaConfig.MaximumAllowedCollectionsCount = runtime.NewDynamicValue(-1)
 		c, _, err := handler.AddClass(ctx, nil, &class)
 		require.Nil(t, err)
 		assert.False(t, schema.AutoTenantCreationEnabled(c))
@@ -1644,11 +2664,14 @@ func Test_AddClass_MultiTenancy(t *testing.T) {
 				AutoTenantCreation:   true,
 				AutoTenantActivation: true,
 			},
-			Class:      "NewClass",
-			Vectorizer: "none",
+			Class:             "NewClass",
+			Vectorizer:        "none",
+			ReplicationConfig: &models.ReplicationConfig{Factor: 1},
 		}
 
 		fakeSchemaManager.On("AddClass", mock.Anything, mock.Anything).Return(nil)
+		fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
+		handler.schemaConfig.MaximumAllowedCollectionsCount = runtime.NewDynamicValue(-1)
 		c, _, err := handler.AddClass(ctx, nil, &class)
 		require.Nil(t, err)
 		assert.True(t, schema.AutoTenantCreationEnabled(c))
@@ -1661,9 +2684,12 @@ func Test_AddClass_MultiTenancy(t *testing.T) {
 			MultiTenancyConfig: &models.MultiTenancyConfig{Enabled: false, AutoTenantCreation: true},
 			Class:              "NewClass",
 			Vectorizer:         "none",
+			ReplicationConfig:  &models.ReplicationConfig{Factor: 1},
 		}
 
 		fakeSchemaManager.On("AddClass", mock.Anything, mock.Anything).Return(nil)
+		fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
+		handler.schemaConfig.MaximumAllowedCollectionsCount = runtime.NewDynamicValue(-1)
 		_, _, err := handler.AddClass(ctx, nil, &class)
 		require.NotNil(t, err)
 	})
@@ -1674,9 +2700,12 @@ func Test_AddClass_MultiTenancy(t *testing.T) {
 			MultiTenancyConfig: &models.MultiTenancyConfig{Enabled: false, AutoTenantActivation: true},
 			Class:              "NewClass",
 			Vectorizer:         "none",
+			ReplicationConfig:  &models.ReplicationConfig{Factor: 1},
 		}
 
 		fakeSchemaManager.On("AddClass", mock.Anything, mock.Anything).Return(nil)
+		fakeSchemaManager.On("QueryCollectionsCount").Return(0, nil)
+		handler.schemaConfig.MaximumAllowedCollectionsCount = runtime.NewDynamicValue(-1)
 		_, _, err := handler.AddClass(ctx, nil, &class)
 		require.NotNil(t, err)
 	})
@@ -1740,4 +2769,83 @@ func Test_SetClassDefaults(t *testing.T) {
 			assert.Equal(t, tt.expectedFactor, tt.class.ReplicationConfig.Factor)
 		})
 	}
+}
+
+func Test_GetConsistentClass_WithAlias(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	t.Run("get class via alias - alias resolves to existing class", func(t *testing.T) {
+		handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
+
+		className := "RealClass"
+		aliasName := "TestAlias"
+		expectedClass := &models.Class{
+			Class:             className,
+			VectorIndexType:   "hnsw",
+			ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+		}
+
+		// Mock the alias resolution and class retrieval
+		fakeSchemaManager.On("ReadOnlyClassWithVersion", mock.Anything, className, mock.Anything).Return(expectedClass, nil)
+
+		// Create a custom fakeSchemaManager with alias support
+		fakeSchemaManagerWithAlias := &fakeSchemaManagerWithAlias{
+			fakeSchemaManager: fakeSchemaManager,
+			aliasMap:          map[string]string{aliasName: className},
+		}
+		handler.schemaReader = fakeSchemaManagerWithAlias
+
+		class, _, err := handler.GetConsistentClass(ctx, nil, aliasName, false)
+		require.NoError(t, err)
+		assert.Equal(t, expectedClass, class)
+		fakeSchemaManager.AssertExpectations(t)
+	})
+
+	t.Run("get class via alias - alias resolves to empty (class not found via alias)", func(t *testing.T) {
+		handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
+
+		aliasName := "NonExistentAlias"
+
+		// Mock the class retrieval with the alias name (will be called since alias doesn't resolve)
+		fakeSchemaManager.On("ReadOnlyClassWithVersion", mock.Anything, "NonExistentAlias", mock.Anything).Return(nil, nil)
+
+		// Create a custom fakeSchemaManager with empty alias resolution
+		fakeSchemaManagerWithAlias := &fakeSchemaManagerWithAlias{
+			fakeSchemaManager: fakeSchemaManager,
+			aliasMap:          map[string]string{}, // empty map
+		}
+		handler.schemaReader = fakeSchemaManagerWithAlias
+
+		class, _, err := handler.GetConsistentClass(ctx, nil, aliasName, false)
+		require.NoError(t, err)
+		assert.Nil(t, class)
+		fakeSchemaManager.AssertExpectations(t)
+	})
+
+	t.Run("get class via direct name - no alias resolution needed", func(t *testing.T) {
+		handler, fakeSchemaManager := newTestHandler(t, &fakeDB{})
+
+		className := "RealClass"
+		expectedClass := &models.Class{
+			Class:             className,
+			VectorIndexType:   "hnsw",
+			ReplicationConfig: &models.ReplicationConfig{Factor: 1},
+		}
+
+		// Mock the direct class retrieval
+		fakeSchemaManager.On("ReadOnlyClassWithVersion", mock.Anything, className, mock.Anything).Return(expectedClass, nil)
+
+		// Create a custom fakeSchemaManager (alias resolution returns empty for direct class names)
+		fakeSchemaManagerWithAlias := &fakeSchemaManagerWithAlias{
+			fakeSchemaManager: fakeSchemaManager,
+			aliasMap:          map[string]string{}, // empty map
+		}
+		handler.schemaReader = fakeSchemaManagerWithAlias
+
+		class, _, err := handler.GetConsistentClass(ctx, nil, className, false)
+		require.NoError(t, err)
+		assert.Equal(t, expectedClass, class)
+		fakeSchemaManager.AssertExpectations(t)
+	})
 }

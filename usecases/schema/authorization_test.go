@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/usecases/auth/authorization"
 	"github.com/weaviate/weaviate/usecases/auth/authorization/mocks"
@@ -37,17 +38,6 @@ func Test_Schema_Authorization(t *testing.T) {
 	}
 
 	tests := []testCase{
-		{
-			methodName:        "GetSchema",
-			expectedVerb:      authorization.READ,
-			expectedResources: authorization.CollectionsMetadata(),
-		},
-		{
-			methodName:        "GetConsistentSchema",
-			expectedVerb:      authorization.READ,
-			additionalArgs:    []interface{}{false},
-			expectedResources: authorization.CollectionsMetadata(),
-		},
 		{
 			methodName:        "GetClass",
 			additionalArgs:    []interface{}{"classname"},
@@ -112,7 +102,7 @@ func Test_Schema_Authorization(t *testing.T) {
 			methodName:        "AddTenants",
 			additionalArgs:    []interface{}{"className", []*models.Tenant{{Name: "P1"}}},
 			expectedVerb:      authorization.CREATE,
-			expectedResources: authorization.ShardsMetadata("className"),
+			expectedResources: authorization.ShardsMetadata("className", "P1"),
 		},
 		{
 			methodName: "UpdateTenants",
@@ -129,22 +119,34 @@ func Test_Schema_Authorization(t *testing.T) {
 			expectedResources: authorization.ShardsMetadata("className", "P1"),
 		},
 		{
-			methodName:        "GetTenants",
-			additionalArgs:    []interface{}{"className"},
-			expectedVerb:      authorization.READ,
-			expectedResources: authorization.ShardsMetadata("className"),
-		},
-		{
-			methodName:        "GetConsistentTenants",
-			additionalArgs:    []interface{}{"className", false, []string{}},
-			expectedVerb:      authorization.READ,
-			expectedResources: authorization.ShardsMetadata("className"),
-		},
-		{
 			methodName:        "ConsistentTenantExists",
 			additionalArgs:    []interface{}{"className", false, "P1"},
 			expectedVerb:      authorization.READ,
-			expectedResources: authorization.ShardsMetadata("className"),
+			expectedResources: authorization.ShardsMetadata("className", "P1"),
+		},
+		{
+			methodName:        "AddAlias",
+			additionalArgs:    []interface{}{&models.Alias{Class: "classname", Alias: "aliasName"}},
+			expectedVerb:      authorization.CREATE,
+			expectedResources: authorization.Aliases("Classname", "AliasName"),
+		},
+		{
+			methodName:        "UpdateAlias",
+			additionalArgs:    []interface{}{"aliasName", "class"},
+			expectedVerb:      authorization.UPDATE,
+			expectedResources: authorization.Aliases("class", "aliasName"),
+		},
+		{
+			methodName:        "DeleteAlias",
+			additionalArgs:    []interface{}{"aliasName"},
+			expectedVerb:      authorization.DELETE,
+			expectedResources: authorization.Aliases("class", "aliasName"),
+		},
+		{
+			methodName:        "GetAlias",
+			additionalArgs:    []interface{}{"aliasName"},
+			expectedVerb:      authorization.READ,
+			expectedResources: authorization.Aliases("class", "aliasName"),
 		},
 	}
 
@@ -154,19 +156,20 @@ func Test_Schema_Authorization(t *testing.T) {
 			testedMethods[i] = test.methodName
 		}
 
-		for _, method := range allExportedMethods(&Handler{}) {
+		for _, method := range allExportedMethods(&Handler{classGetter: nil}) {
 			switch method {
 			case "RegisterSchemaUpdateCallback",
 				// introduced by sync.Mutex in go 1.18
 				"UpdateMeta", "GetSchemaSkipAuth", "IndexedInverted", "RLock", "RUnlock", "Lock", "Unlock",
-				"TryLock", "RLocker", "TryRLock", "CopyShardingState", "TxManager", "RestoreClass",
+				"TryLock", "RLocker", "TryRLock", "TxManager", "RestoreClass",
 				"ShardOwner", "TenantShard", "ShardFromUUID", "LockGuard", "RLockGuard", "ShardReplicas",
+				"GetCachedClassNoAuth",
 				// internal methods to indicate readiness state
 				"StartServing", "Shutdown", "Statistics",
 				// Cluster/nodes related endpoint
 				"JoinNode", "RemoveNode", "Nodes", "NodeName", "ClusterHealthScore", "ClusterStatus", "ResolveParentNodes",
-				// revert to schema v0 (non raft)
-				"StoreSchemaV1":
+				// revert to schema v0 (non raft),
+				"GetConsistentSchema", "GetConsistentTenants", "GetConsistentTenant", "GetAliases":
 				// don't require auth on methods which are exported because other
 				// packages need to call them for maintenance and other regular jobs,
 				// but aren't user facing
@@ -185,6 +188,11 @@ func Test_Schema_Authorization(t *testing.T) {
 				handler, fakeSchemaManager := newTestHandlerWithCustomAuthorizer(t, &fakeDB{}, authorizer)
 				fakeSchemaManager.On("ReadOnlySchema").Return(models.Schema{})
 				fakeSchemaManager.On("ReadOnlyClass", mock.Anything).Return(models.Class{})
+				fakeSchemaManager.On("GetAliases", mock.Anything, mock.Anything, mock.Anything).Return([]*models.Alias{{}}, nil)
+				// NOTE: When user invoking GetAlias by name, the collection is unknown.
+				// So we get the right alias (if exists) and use the collection that alias belongs to
+				// to verify the permission
+				fakeSchemaManager.On("GetAlias", mock.Anything, mock.Anything).Return(&models.Alias{Alias: "aliasName", Class: "class"}, nil)
 
 				var args []interface{}
 				if test.methodName == "GetSchema" || test.methodName == "GetConsistentSchema" {
@@ -217,7 +225,7 @@ func callFuncByName(manager interface{}, funcName string, params ...interface{})
 		in[i] = reflect.ValueOf(param)
 	}
 	out = m.Call(in)
-	return
+	return out, err
 }
 
 func allExportedMethods(subject interface{}) []string {
@@ -231,4 +239,141 @@ func allExportedMethods(subject interface{}) []string {
 	}
 
 	return methods
+}
+
+// Test_Schema_Authorization_AliasResolution tests the specific bug fix where
+// authorization should happen on resolved collection names, not alias names
+func Test_Schema_Authorization_AliasResolution(t *testing.T) {
+	principal := &models.Principal{}
+	aliasName := "MyAlias"
+	resolvedClassName := "ResolvedClass"
+	shardName := "shard1"
+
+	t.Run("GetConsistentClass - authorization uses resolved class name, not alias", func(t *testing.T) {
+		authorizer := mocks.NewMockAuthorizer()
+		handler, fakeSchemaManager := newTestHandlerWithCustomAuthorizer(t, &fakeDB{}, authorizer)
+
+		// Mock class retrieval
+		fakeSchemaManager.On("ReadOnlyClassWithVersion", mock.Anything, resolvedClassName, mock.Anything).Return(&models.Class{Class: resolvedClassName}, nil)
+
+		// Create custom schema manager with alias resolution
+		fakeSchemaManagerWithAlias := &fakeSchemaManagerWithAlias{
+			fakeSchemaManager: fakeSchemaManager,
+			aliasMap:          map[string]string{aliasName: resolvedClassName},
+		}
+		handler.schemaReader = fakeSchemaManagerWithAlias
+
+		_, _, err := handler.GetConsistentClass(context.Background(), principal, aliasName, false)
+		require.NoError(t, err)
+
+		// Verify authorization was called with resolved class name, not alias
+		require.Len(t, authorizer.Calls(), 1, "Authorizer must be called exactly once")
+		authCall := authorizer.Calls()[0]
+		assert.Equal(t, principal, authCall.Principal)
+		assert.Equal(t, authorization.READ, authCall.Verb)
+		assert.Equal(t, authorization.CollectionsMetadata(resolvedClassName), authCall.Resources,
+			"Authorization should use resolved class name '%s', not alias '%s'", resolvedClassName, aliasName)
+
+		fakeSchemaManager.AssertExpectations(t)
+	})
+
+	t.Run("ShardsStatus - authorization uses resolved class name, not alias", func(t *testing.T) {
+		authorizer := mocks.NewMockAuthorizer()
+		handler, fakeSchemaManager := newTestHandlerWithCustomAuthorizer(t, &fakeDB{}, authorizer)
+
+		// Mock shard status retrieval
+		expectedStatus := models.ShardStatusList{
+			&models.ShardStatusGetResponse{
+				Name:   shardName,
+				Status: "READY",
+			},
+		}
+		fakeSchemaManager.On("GetShardsStatus", resolvedClassName, shardName).Return(expectedStatus, nil)
+
+		// Create custom schema manager with alias resolution
+		fakeSchemaManagerWithAlias := &fakeSchemaManagerWithAlias{
+			fakeSchemaManager: fakeSchemaManager,
+			aliasMap:          map[string]string{aliasName: resolvedClassName},
+		}
+		handler.schemaReader = fakeSchemaManagerWithAlias
+
+		_, err := handler.ShardsStatus(context.Background(), principal, aliasName, shardName)
+		require.NoError(t, err)
+
+		// Verify authorization was called with resolved class name, not alias
+		require.Len(t, authorizer.Calls(), 1, "Authorizer must be called exactly once")
+		authCall := authorizer.Calls()[0]
+		assert.Equal(t, principal, authCall.Principal)
+		assert.Equal(t, authorization.READ, authCall.Verb)
+		assert.Equal(t, authorization.ShardsMetadata(resolvedClassName, shardName), authCall.Resources,
+			"Authorization should use resolved class name '%s', not alias '%s'", resolvedClassName, aliasName)
+
+		fakeSchemaManager.AssertExpectations(t)
+	})
+
+	t.Run("GetConsistentClass - authorization uses original class name when no alias resolution", func(t *testing.T) {
+		authorizer := mocks.NewMockAuthorizer()
+		handler, fakeSchemaManager := newTestHandlerWithCustomAuthorizer(t, &fakeDB{}, authorizer)
+
+		className := "DirectClassName"
+
+		// Mock class retrieval
+		fakeSchemaManager.On("ReadOnlyClassWithVersion", mock.Anything, className, mock.Anything).Return(&models.Class{Class: className}, nil)
+
+		// Create custom schema manager without alias resolution
+		fakeSchemaManagerWithAlias := &fakeSchemaManagerWithAlias{
+			fakeSchemaManager: fakeSchemaManager,
+			aliasMap:          map[string]string{}, // empty - no aliases
+		}
+		handler.schemaReader = fakeSchemaManagerWithAlias
+
+		_, _, err := handler.GetConsistentClass(context.Background(), principal, className, false)
+		require.NoError(t, err)
+
+		// Verify authorization was called with the original class name
+		require.Len(t, authorizer.Calls(), 1, "Authorizer must be called exactly once")
+		authCall := authorizer.Calls()[0]
+		assert.Equal(t, principal, authCall.Principal)
+		assert.Equal(t, authorization.READ, authCall.Verb)
+		assert.Equal(t, authorization.CollectionsMetadata(className), authCall.Resources,
+			"Authorization should use class name '%s' when no alias resolution", className)
+
+		fakeSchemaManager.AssertExpectations(t)
+	})
+
+	t.Run("ShardsStatus - authorization uses original class name when no alias resolution", func(t *testing.T) {
+		authorizer := mocks.NewMockAuthorizer()
+		handler, fakeSchemaManager := newTestHandlerWithCustomAuthorizer(t, &fakeDB{}, authorizer)
+
+		className := "DirectClassName"
+
+		// Mock shard status retrieval
+		expectedStatus := models.ShardStatusList{
+			&models.ShardStatusGetResponse{
+				Name:   shardName,
+				Status: "READY",
+			},
+		}
+		fakeSchemaManager.On("GetShardsStatus", className, shardName).Return(expectedStatus, nil)
+
+		// Create custom schema manager without alias resolution
+		fakeSchemaManagerWithAlias := &fakeSchemaManagerWithAlias{
+			fakeSchemaManager: fakeSchemaManager,
+			aliasMap:          map[string]string{}, // empty - no aliases
+		}
+		handler.schemaReader = fakeSchemaManagerWithAlias
+
+		_, err := handler.ShardsStatus(context.Background(), principal, className, shardName)
+		require.NoError(t, err)
+
+		// Verify authorization was called with the original class name
+		require.Len(t, authorizer.Calls(), 1, "Authorizer must be called exactly once")
+		authCall := authorizer.Calls()[0]
+		assert.Equal(t, principal, authCall.Principal)
+		assert.Equal(t, authorization.READ, authCall.Verb)
+		assert.Equal(t, authorization.ShardsMetadata(className, shardName), authCall.Resources,
+			"Authorization should use class name '%s' when no alias resolution", className)
+
+		fakeSchemaManager.AssertExpectations(t)
+	})
 }

@@ -4,13 +4,12 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
 
 //go:build integrationTest && !race
-// +build integrationTest,!race
 
 package hnsw
 
@@ -27,6 +26,7 @@ import (
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/testinghelpers"
 	"github.com/weaviate/weaviate/entities/cyclemanager"
 	ent "github.com/weaviate/weaviate/entities/vectorindex/hnsw"
+	"github.com/weaviate/weaviate/usecases/memwatch"
 )
 
 // The !race build tag makes sure that this test is EXCLUDED from running with
@@ -84,6 +84,7 @@ func Test_NoRace_ManySmallCommitlogs(t *testing.T) {
 
 	t.Run("set up an index with the specified commit logger", func(t *testing.T) {
 		idx, err := New(Config{
+			AllocChecker: memwatch.NewDummyMonitor(),
 			MakeCommitLoggerThunk: func() (CommitLogger, error) {
 				return original, nil
 			},
@@ -105,7 +106,7 @@ func Test_NoRace_ManySmallCommitlogs(t *testing.T) {
 			VectorCacheMaxObjects: 2 * n,
 		}, tombstoneCleanupCallbacks, testinghelpers.NewDummyStore(t))
 		require.Nil(t, err)
-		idx.PostStartup()
+		idx.PostStartup(context.Background())
 		index = idx
 	})
 
@@ -148,7 +149,7 @@ func Test_NoRace_ManySmallCommitlogs(t *testing.T) {
 				continue
 			}
 
-			for level, conns := range node.connections {
+			node.connections.IterateOnLayers(func(level uint8, conns []uint64) {
 				m := index.maximumConnections
 				if level == 0 {
 					m = index.maximumConnectionsLayerZero
@@ -156,7 +157,7 @@ func Test_NoRace_ManySmallCommitlogs(t *testing.T) {
 
 				assert.LessOrEqualf(t, len(conns), m, "node %d at level %d with %d conns",
 					i, level, len(conns))
-			}
+			})
 		}
 	})
 
@@ -199,7 +200,7 @@ func Test_NoRace_ManySmallCommitlogs(t *testing.T) {
 				continue
 			}
 
-			for level, conns := range node.connections {
+			node.connections.IterateOnLayers(func(level uint8, conns []uint64) {
 				m := index.maximumConnections
 				if level == 0 {
 					m = index.maximumConnectionsLayerZero
@@ -207,7 +208,7 @@ func Test_NoRace_ManySmallCommitlogs(t *testing.T) {
 
 				assert.LessOrEqualf(t, len(conns), m, "node %d at level %d with %d conns",
 					i, level, len(conns))
-			}
+			})
 		}
 	})
 
@@ -220,6 +221,7 @@ func Test_NoRace_ManySmallCommitlogs(t *testing.T) {
 
 	t.Run("create a new one from the disk files", func(t *testing.T) {
 		idx, err := New(Config{
+			AllocChecker:          memwatch.NewDummyMonitor(),
 			MakeCommitLoggerThunk: MakeNoopCommitLogger, // no longer need a real one
 			ID:                    "too_many_links_test",
 			RootPath:              rootPath,
@@ -239,7 +241,7 @@ func Test_NoRace_ManySmallCommitlogs(t *testing.T) {
 			VectorCacheMaxObjects: 2 * n,
 		}, tombstoneCleanupCallbacks, testinghelpers.NewDummyStore(t))
 		require.Nil(t, err)
-		idx.PostStartup()
+		idx.PostStartup(context.Background())
 		index = idx
 	})
 
@@ -249,7 +251,7 @@ func Test_NoRace_ManySmallCommitlogs(t *testing.T) {
 				continue
 			}
 
-			for level, conns := range node.connections {
+			node.connections.IterateOnLayers(func(level uint8, conns []uint64) {
 				m := index.maximumConnections
 				if level == 0 {
 					m = index.maximumConnectionsLayerZero
@@ -257,12 +259,12 @@ func Test_NoRace_ManySmallCommitlogs(t *testing.T) {
 
 				require.LessOrEqualf(t, len(conns), m, "node %d at level %d with %d conns",
 					i, level, len(conns))
-			}
+			})
 		}
 	})
 
 	t.Run("destroy the index", func(t *testing.T) {
-		require.Nil(t, index.Drop(context.Background()))
+		require.Nil(t, index.Drop(context.Background(), false))
 		require.Nil(t, commitLoggerCallbacksCtrl.Unregister(ctx))
 		require.Nil(t, tombstoneCleanupCallbacksCtrl.Unregister(ctx))
 	})

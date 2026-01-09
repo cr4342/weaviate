@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -12,28 +12,21 @@
 package hnsw
 
 import (
-	"bufio"
 	"context"
-	"io"
-	"os"
+	"encoding/binary"
 	"time"
 
-	"github.com/sirupsen/logrus"
-	enterrors "github.com/weaviate/weaviate/entities/errors"
-
 	"github.com/pkg/errors"
+	"github.com/sirupsen/logrus"
+
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/compressionhelpers"
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/hnsw/visited"
 	"github.com/weaviate/weaviate/entities/cyclemanager"
-	"github.com/weaviate/weaviate/entities/diskio"
+	enterrors "github.com/weaviate/weaviate/entities/errors"
 )
 
 func (h *hnsw) init(cfg Config) error {
 	h.pools = newPools(h.maximumConnectionsLayerZero, h.visitedListPoolMaxSize)
-
-	if err := h.restoreFromDisk(); err != nil {
-		return errors.Wrapf(err, "restore hnsw index %q", cfg.ID)
-	}
 
 	// init commit logger for future writes
 	cl, err := cfg.MakeCommitLoggerThunk()
@@ -41,6 +34,9 @@ func (h *hnsw) init(cfg Config) error {
 		return errors.Wrap(err, "create commit logger")
 	}
 
+	if err := h.restoreFromDisk(cl); err != nil {
+		return errors.Wrapf(err, "restore hnsw index %q", cfg.ID)
+	}
 	h.commitLog = cl
 
 	// report the vector_index_size at server startup.
@@ -54,67 +50,65 @@ func (h *hnsw) init(cfg Config) error {
 
 // if a commit log is already present it will be read into memory, if not we
 // start with an empty model
-func (h *hnsw) restoreFromDisk() error {
+func (h *hnsw) restoreFromDisk(cl CommitLogger) error {
 	beforeAll := time.Now()
 	defer h.metrics.TrackStartupTotal(beforeAll)
+	defer func() {
+		h.logger.WithField("action", "restore_from_disk").
+			WithField("duration", time.Since(beforeAll).String()).
+			Info("restored data from disk")
+	}()
 
-	fileNames, err := getCommitFileNames(h.rootPath, h.id)
+	var state *DeserializationResult
+	var stateTimestamp int64
+	var err error
+
+	if !h.disableSnapshots {
+		if h.snapshotOnStartup {
+			// This will opportunistically create a snapshot if it does not exist yet,
+			// as we are loading state from disk. Otherwise, it simply loads
+			// the last snapshot.
+			state, stateTimestamp, err = cl.CreateAndLoadSnapshot()
+		} else {
+			state, stateTimestamp, err = cl.LoadSnapshot()
+		}
+
+		if err != nil {
+			// errors reading snapshots are not fatal
+			// we can still read the commit log from the beginning
+			h.logger.
+				WithError(err).
+				WithField("action", "restore_from_disk").
+				Error("failed to read last snapshot, loading from commit log")
+
+			state = nil
+			stateTimestamp = 0
+		} else if state == nil {
+			h.logger.
+				WithField("action", "restore_from_disk").
+				Info("no snapshot found, loading from commit log")
+		}
+	} else {
+		h.logger.
+			WithField("action", "restore_from_disk").
+			Info("snapshots disabled, loading from commit log")
+	}
+
+	fileNames, err := getCommitFileNames(h.rootPath, h.id, stateTimestamp, h.fs)
 	if err != nil {
 		return err
 	}
 
-	if len(fileNames) == 0 {
+	state, err = loadCommitLoggerState(h.fs, h.logger, fileNames, state, h.metrics)
+	if err != nil {
+		return errors.Wrap(err, "load commit logger state")
+	}
+
+	h.cachePrefilled.Store(state == nil)
+
+	if state == nil {
 		// nothing to do
 		return nil
-	}
-
-	fileNames, err = NewCorruptedCommitLogFixer(h.logger).Do(fileNames)
-	if err != nil {
-		return errors.Wrap(err, "corrupted commit log fixer")
-	}
-
-	var state *DeserializationResult
-	for i, fileName := range fileNames {
-		beforeIndividual := time.Now()
-
-		fd, err := os.Open(fileName)
-		if err != nil {
-			return errors.Wrapf(err, "open commit log %q for reading", fileName)
-		}
-
-		defer fd.Close()
-
-		metered := diskio.NewMeteredReader(fd,
-			h.metrics.TrackStartupReadCommitlogDiskIO)
-		fdBuf := bufio.NewReaderSize(metered, 256*1024)
-
-		var valid int
-		state, valid, err = NewDeserializer(h.logger).Do(fdBuf, state, false)
-		if err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				// we need to check for both EOF or UnexpectedEOF, as we don't know where
-				// the commit log got corrupted, a field ending that weset a longer
-				// encoding for would return EOF, whereas a field read with binary.Read
-				// with a fixed size would return UnexpectedEOF. From our perspective both
-				// are unexpected.
-
-				h.logger.WithField("action", "hnsw_load_commit_log_corruption").
-					WithField("path", fileName).
-					Error("write-ahead-log ended abruptly, some elements may not have been recovered")
-
-				// we need to truncate the file to its valid length!
-				if err := os.Truncate(fileName, int64(valid)); err != nil {
-					return errors.Wrapf(err, "truncate corrupt commit log %q", fileName)
-				}
-			} else {
-				// only return an actual error on non-EOF errors, otherwise we'll end
-				// up in a startup crashloop
-				return errors.Wrapf(err, "deserialize commit log %q", fileName)
-			}
-		}
-
-		h.metrics.StartupProgress(float64(i+1) / float64(len(fileNames)))
-		h.metrics.TrackStartupIndividual(beforeIndividual)
 	}
 
 	h.Lock()
@@ -130,6 +124,18 @@ func (h *hnsw) restoreFromDisk() error {
 	h.tombstones = state.Tombstones
 	h.tombstoneLock.Unlock()
 
+	if h.multivector.Load() {
+		if !h.muvera.Load() {
+			if err := h.restoreDocMappings(); err != nil {
+				return errors.Wrapf(err, "restore doc mappings %q", h.id)
+			}
+		} else if state.MuveraEnabled {
+			h.trackMuveraOnce.Do(func() {
+				h.muveraEncoder.LoadMuveraConfig(*state.EncoderMuvera)
+			})
+			h.muvera.Store(true)
+		}
+	}
 	if state.Compressed {
 		h.compressed.Store(state.Compressed)
 		h.cache.Drop()
@@ -142,17 +148,34 @@ func (h *hnsw) restoreFromDisk() error {
 				if h.pqConfig.Segments == 0 {
 					h.pqConfig.Segments = int(data.Dimensions)
 				}
-				h.compressor, err = compressionhelpers.RestoreHNSWPQCompressor(
-					h.pqConfig,
-					h.distancerProvider,
-					int(data.Dimensions),
-					// ToDo: we need to read this value from somewhere
-					1e12,
-					h.logger,
-					data.Encoders,
-					h.store,
-					h.allocChecker,
-				)
+				if !h.multivector.Load() || h.muvera.Load() {
+					h.compressor, err = compressionhelpers.RestoreHNSWPQCompressor(
+						h.pqConfig,
+						h.distancerProvider,
+						int(data.Dimensions),
+						// ToDo: we need to read this value from somewhere
+						1e12,
+						h.logger,
+						data.Encoders,
+						h.store,
+						h.makeBucketOptions,
+						h.allocChecker,
+						h.getTargetVector(),
+					)
+				} else {
+					h.compressor, err = compressionhelpers.RestoreHNSWPQMultiCompressor(
+						h.pqConfig,
+						h.distancerProvider,
+						int(data.Dimensions),
+						1e12,
+						h.logger,
+						data.Encoders,
+						h.store,
+						h.makeBucketOptions,
+						h.allocChecker,
+						h.getTargetVector(),
+					)
+				}
 				if err != nil {
 					return errors.Wrap(err, "Restoring compressed data.")
 				}
@@ -160,17 +183,42 @@ func (h *hnsw) restoreFromDisk() error {
 		} else if state.CompressionSQData != nil {
 			data := state.CompressionSQData
 			h.dims = int32(data.Dimensions)
-			h.compressor, err = compressionhelpers.RestoreHNSWSQCompressor(
-				h.distancerProvider,
-				1e12,
-				h.logger,
-				data.A,
-				data.B,
-				data.Dimensions,
-				h.store,
-				h.allocChecker,
-			)
+			if !h.multivector.Load() || h.muvera.Load() {
+				h.compressor, err = compressionhelpers.RestoreHNSWSQCompressor(
+					h.distancerProvider,
+					1e12,
+					h.logger,
+					data.A,
+					data.B,
+					data.Dimensions,
+					h.store,
+					h.makeBucketOptions,
+					h.allocChecker,
+					h.getTargetVector(),
+				)
+			} else {
+				h.compressor, err = compressionhelpers.RestoreHNSWSQMultiCompressor(
+					h.distancerProvider,
+					1e12,
+					h.logger,
+					data.A,
+					data.B,
+					data.Dimensions,
+					h.store,
+					h.makeBucketOptions,
+					h.allocChecker,
+					h.getTargetVector(),
+				)
+			}
 			if err != nil {
+				return errors.Wrap(err, "Restoring compressed data.")
+			}
+		} else if state.CompressionRQData != nil {
+			if err := h.restoreRotationalQuantization(state.CompressionRQData); err != nil {
+				return errors.Wrap(err, "Restoring compressed data.")
+			}
+		} else if state.CompressionBRQData != nil {
+			if err := h.restoreBinaryRotationalQuantization(state.CompressionBRQData); err != nil {
 				return errors.Wrap(err, "Restoring compressed data.")
 			}
 		} else {
@@ -182,12 +230,24 @@ func (h *hnsw) restoreFromDisk() error {
 		// make sure the cache fits the current size
 		h.cache.Grow(uint64(len(h.nodes)))
 
+		if h.multivector.Load() && !h.muvera.Load() {
+			h.populateKeys()
+		}
 		if len(h.nodes) > 0 {
 			if vec, err := h.vectorForID(context.Background(), h.entryPointID); err == nil {
 				h.dims = int32(len(vec))
 			}
 		}
+	} else {
+		h.compressor.GrowCache(uint64(len(h.nodes)))
 	}
+
+	if h.compressed.Load() && h.multivector.Load() && !h.muvera.Load() {
+		h.compressor.GrowCache(uint64(len(h.nodes)))
+		h.populateKeys()
+	}
+
+	h.resetTombstoneMetric()
 
 	// make sure the visited list pool fits the current size
 	h.pools.visitedLists.Destroy()
@@ -195,6 +255,175 @@ func (h *hnsw) restoreFromDisk() error {
 	h.pools.visitedLists = visited.NewPool(1, len(h.nodes)+512, h.visitedListPoolMaxSize)
 
 	return nil
+}
+
+func (h *hnsw) restoreRotationalQuantization(data *compressionhelpers.RQData) error {
+	var err error
+	if !h.multivector.Load() || h.muvera.Load() {
+		h.trackRQOnce.Do(func() {
+			h.compressor, err = compressionhelpers.RestoreRQCompressor(
+				h.distancerProvider,
+				1e12,
+				h.logger,
+				int(data.InputDim),
+				int(data.Bits),
+				int(data.Rotation.OutputDim),
+				int(data.Rotation.Rounds),
+				data.Rotation.Swaps,
+				data.Rotation.Signs,
+				nil,
+				h.store,
+				h.allocChecker,
+				h.makeBucketOptions,
+				h.getTargetVector(),
+			)
+		})
+	} else {
+		h.trackRQOnce.Do(func() {
+			h.compressor, err = compressionhelpers.RestoreRQMultiCompressor(
+				h.distancerProvider,
+				1e12,
+				h.logger,
+				int(data.InputDim),
+				int(data.Bits),
+				int(data.Rotation.OutputDim),
+				int(data.Rotation.Rounds),
+				data.Rotation.Swaps,
+				data.Rotation.Signs,
+				nil,
+				h.store,
+				h.allocChecker,
+				h.makeBucketOptions,
+				h.getTargetVector(),
+			)
+		})
+	}
+
+	return err
+}
+
+func (h *hnsw) restoreBinaryRotationalQuantization(data *compressionhelpers.BRQData) error {
+	var err error
+	if !h.multivector.Load() || h.muvera.Load() {
+		h.trackRQOnce.Do(func() {
+			h.compressor, err = compressionhelpers.RestoreRQCompressor(
+				h.distancerProvider,
+				1e12,
+				h.logger,
+				int(data.InputDim),
+				1,
+				int(data.Rotation.OutputDim),
+				int(data.Rotation.Rounds),
+				data.Rotation.Swaps,
+				data.Rotation.Signs,
+				data.Rounding,
+				h.store,
+				h.allocChecker,
+				h.makeBucketOptions,
+				h.getTargetVector(),
+			)
+		})
+	} else {
+		h.trackRQOnce.Do(func() {
+			h.compressor, err = compressionhelpers.RestoreRQMultiCompressor(
+				h.distancerProvider,
+				1e12,
+				h.logger,
+				int(data.InputDim),
+				1,
+				int(data.Rotation.OutputDim),
+				int(data.Rotation.Rounds),
+				data.Rotation.Swaps,
+				data.Rotation.Signs,
+				data.Rounding,
+				h.store,
+				h.allocChecker,
+				h.makeBucketOptions,
+				h.getTargetVector(),
+			)
+		})
+	}
+	return err
+}
+
+func (h *hnsw) restoreDocMappings() error {
+	prevDocID := uint64(0)
+	relativeID := uint64(0)
+	maxNodeID := uint64(0)
+	maxDocID := uint64(0)
+	buf := make([]byte, 8)
+
+	// Get the mappings bucket - handle case where it might be nil
+	bucket := h.store.Bucket(h.id + "_mv_mappings")
+	if bucket == nil {
+		err := errors.New("multivector mappings bucket not found")
+		h.logger.WithField("action", "restore_doc_mappings").
+			WithError(err)
+		return err
+	}
+
+	for _, node := range h.nodes {
+		if node == nil {
+			continue
+		}
+		binary.BigEndian.PutUint64(buf, node.id)
+		docIDBytes, err := bucket.Get(buf)
+		if err != nil {
+			// If the mapping is not found (e.g., due to corrupted state after ungraceful shutdown),
+			// log a warning and skip this node instead of failing completely
+			h.logger.WithFields(map[string]interface{}{
+				"action":  "restore_doc_mappings",
+				"node_id": node.id,
+				"error":   err.Error(),
+			}).Error("skipping node with missing doc mapping")
+			h.nodes[node.id] = nil
+			continue
+		}
+
+		// Validate that we have enough bytes for a uint64 (8 bytes)
+		if len(docIDBytes) < 8 {
+			h.logger.WithFields(map[string]interface{}{
+				"action":       "restore_doc_mappings",
+				"node_id":      node.id,
+				"bytes_length": len(docIDBytes),
+			}).Error("skipping node with invalid doc mapping data")
+			h.nodes[node.id] = nil
+			continue
+		}
+
+		docID := binary.BigEndian.Uint64(docIDBytes)
+		if docID != prevDocID {
+			relativeID = 0
+			prevDocID = docID
+		}
+		h.Lock()
+		h.docIDVectors[docID] = append(h.docIDVectors[docID], node.id)
+		h.Unlock()
+		relativeID++
+		if node.id > maxNodeID {
+			maxNodeID = node.id
+		}
+		if docID > maxDocID {
+			maxDocID = docID
+		}
+	}
+	h.Lock()
+	h.vecIDcounter = maxNodeID + 1
+	h.maxDocID = maxDocID
+	h.Unlock()
+	return nil
+}
+
+func (h *hnsw) populateKeys() {
+	for docID, nodeIDs := range h.docIDVectors {
+		for relativeID, nodeID := range nodeIDs {
+			if h.compressed.Load() {
+				h.compressor.SetKeys(nodeID, docID, uint64(relativeID))
+			} else {
+				h.cache.SetKeys(nodeID, docID, uint64(relativeID))
+			}
+		}
+	}
 }
 
 func (h *hnsw) tombstoneCleanup(shouldAbort cyclemanager.ShouldAbortCallback) bool {
@@ -229,16 +458,28 @@ func (h *hnsw) tombstoneCleanup(shouldAbort cyclemanager.ShouldAbortCallback) bo
 	return executed
 }
 
+// The vector_index_tombstones metric is represented as a counter so on
+// restart we need to reset it to the current number of tombstones read from
+// the commit log.
+func (h *hnsw) resetTombstoneMetric() {
+	h.tombstoneLock.Lock()
+	defer h.tombstoneLock.Unlock()
+	if len(h.tombstones) > 0 {
+		h.metrics.SetTombstone(len(h.tombstones))
+	}
+}
+
 // PostStartup triggers routines that should happen after startup. The startup
 // process is triggered during the creation which in turn happens as part of
 // the shard creation. Some post-startup routines, such as prefilling the
 // vector cache, however, depend on the shard being ready as they will call
 // getVectorForID.
-func (h *hnsw) PostStartup() {
-	h.prefillCache()
+func (h *hnsw) PostStartup(ctx context.Context) {
+	h.commitLog.InitMaintenance()
+	h.prefillCache(ctx)
 }
 
-func (h *hnsw) prefillCache() {
+func (h *hnsw) prefillCache(ctx context.Context) {
 	limit := 0
 	if h.compressed.Load() {
 		limit = int(h.compressor.GetCacheMaxSize())
@@ -246,10 +487,7 @@ func (h *hnsw) prefillCache() {
 		limit = int(h.cache.CopyMaxSize())
 	}
 
-	f := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Minute)
-		defer cancel()
-
+	prefillCacheFunc := func() {
 		h.logger.WithFields(logrus.Fields{
 			"action":   "prefill_cache",
 			"duration": 60 * time.Minute,
@@ -257,14 +495,20 @@ func (h *hnsw) prefillCache() {
 
 		var err error
 		if h.compressed.Load() {
-			h.compressor.PrefillCache()
+			if !h.multivector.Load() || h.muvera.Load() {
+				h.compressor.PrefillCache(ctx)
+			} else {
+				h.compressor.PrefillMultiCache(ctx, h.docIDVectors)
+			}
 		} else {
-			err = newVectorCachePrefiller(h.cache, h, h.logger).Prefill(ctx, limit)
+			err = newVectorCachePrefiller(h.cache, h, h.logger).Prefill(context.Background(), limit)
 		}
 
 		if err != nil {
 			h.logger.WithError(err).Error("prefill vector cache")
 		}
+
+		h.cachePrefilled.Store(true)
 	}
 
 	if h.waitForCachePrefill {
@@ -272,12 +516,12 @@ func (h *hnsw) prefillCache() {
 			"action":                 "hnsw_prefill_cache_sync",
 			"wait_for_cache_prefill": true,
 		}).Info("waiting for vector cache prefill to complete")
-		f()
+		prefillCacheFunc()
 	} else {
 		h.logger.WithFields(logrus.Fields{
 			"action":                 "hnsw_prefill_cache_async",
 			"wait_for_cache_prefill": false,
 		}).Info("not waiting for vector cache prefill, running in background")
-		enterrors.GoWrapper(f, h.logger)
+		enterrors.GoWrapper(prefillCacheFunc, h.logger)
 	}
 }

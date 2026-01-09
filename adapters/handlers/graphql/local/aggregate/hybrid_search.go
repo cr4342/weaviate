@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -15,7 +15,7 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/tailor-inc/graphql"
+	"github.com/tailor-platform/graphql"
 	"github.com/weaviate/weaviate/adapters/handlers/graphql/local/common_filters"
 	"github.com/weaviate/weaviate/entities/models"
 
@@ -45,6 +45,7 @@ func hybridOperands(classObject *graphql.Object,
 		Fields: hybridSubSearch(classObject, class, modulesProvider),
 	})
 	prefixName := class.Class + "HybridSubSearch"
+	searchesPrefixName := prefixName + "Searches"
 	fieldMap := graphql.InputObjectConfigFieldMap{
 		"query": &graphql.InputObjectFieldConfig{
 			Description: "Query string",
@@ -60,23 +61,23 @@ func hybridOperands(classObject *graphql.Object,
 		},
 		"vector": &graphql.InputObjectFieldConfig{
 			Description: "Vector search",
-			Type:        graphql.NewList(graphql.Float),
+			Type:        common_filters.Vector(prefixName),
 		},
 		"targetVectors": &graphql.InputObjectFieldConfig{
 			Description: "Target vectors",
 			Type:        graphql.NewList(graphql.String),
 		},
 		"properties": &graphql.InputObjectFieldConfig{
-			Description: "Target vectors",
+			Description: "Properties to search",
 			Type:        graphql.NewList(graphql.String),
 		},
-
+		"bm25SearchOperator": common_filters.GenerateBM25SearchOperatorFields(prefixName),
 		"searches": &graphql.InputObjectFieldConfig{
 			Description: "Subsearch list",
 			Type: graphql.NewList(graphql.NewInputObject(
 				graphql.InputObjectConfig{
 					Description: "Subsearch list",
-					Name:        fmt.Sprintf("%sSearchesInpObj", prefixName),
+					Name:        fmt.Sprintf("%sSearchesInpObj", searchesPrefixName),
 					Fields: (func() graphql.InputObjectConfigFieldMap {
 						subSearchFields := make(graphql.InputObjectConfigFieldMap)
 						fieldMap := graphql.InputObjectConfigFieldMap{
@@ -85,8 +86,8 @@ func hybridOperands(classObject *graphql.Object,
 
 								Type: graphql.NewInputObject(
 									graphql.InputObjectConfig{
-										Name:        fmt.Sprintf("%sNearTextInpObj", prefixName),
-										Fields:      nearTextFields(prefixName),
+										Name:        fmt.Sprintf("%sNearTextInpObj", searchesPrefixName),
+										Fields:      nearTextFields(searchesPrefixName),
 										Description: "Near text search",
 									},
 								),
@@ -95,9 +96,9 @@ func hybridOperands(classObject *graphql.Object,
 								Description: "nearVector element",
 								Type: graphql.NewInputObject(
 									graphql.InputObjectConfig{
-										Name:        fmt.Sprintf("%sNearVectorInpObj", prefixName),
+										Name:        fmt.Sprintf("%sNearVectorInpObj", searchesPrefixName),
 										Description: "Near vector search",
-										Fields:      common_filters.NearVectorFields(prefixName, false),
+										Fields:      common_filters.NearVectorFields(searchesPrefixName, false),
 									},
 								),
 							},

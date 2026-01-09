@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -21,15 +21,20 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-openapi/strfmt"
+	"github.com/sirupsen/logrus"
+
+	"github.com/weaviate/weaviate/cluster/router/types"
 	enterrors "github.com/weaviate/weaviate/entities/errors"
 	"github.com/weaviate/weaviate/entities/storobj"
+	"github.com/weaviate/weaviate/usecases/cluster"
 	"github.com/weaviate/weaviate/usecases/objects"
 	"github.com/weaviate/weaviate/usecases/replica"
 	"github.com/weaviate/weaviate/usecases/replica/hashtree"
-	"github.com/weaviate/weaviate/usecases/scaler"
 )
 
 type replicator interface {
@@ -49,33 +54,53 @@ type replicator interface {
 	CommitReplication(indexName, shardName, requestID string) interface{}
 	AbortReplication(indexName, shardName, requestID string) interface{}
 	OverwriteObjects(ctx context.Context, index, shard string,
-		vobjects []*objects.VObject) ([]replica.RepairResponse, error)
+		vobjects []*objects.VObject) ([]types.RepairResponse, error)
 	// Read endpoints
 	FetchObject(ctx context.Context, indexName,
-		shardName string, id strfmt.UUID) (objects.Replica, error)
+		shardName string, id strfmt.UUID) (replica.Replica, error)
 	FetchObjects(ctx context.Context, class,
-		shardName string, ids []strfmt.UUID) ([]objects.Replica, error)
+		shardName string, ids []strfmt.UUID) ([]replica.Replica, error)
 	DigestObjects(ctx context.Context, class, shardName string,
-		ids []strfmt.UUID) (result []replica.RepairResponse, err error)
-	DigestObjectsInTokenRange(ctx context.Context, class, shardName string,
-		initialToken, finalToken uint64, limit int) (result []replica.RepairResponse, lastTokenRead uint64, err error)
+		ids []strfmt.UUID) (result []types.RepairResponse, err error)
+	DigestObjectsInRange(ctx context.Context, class, shardName string,
+		initialUUID, finalUUID strfmt.UUID, limit int) (result []types.RepairResponse, err error)
 	HashTreeLevel(ctx context.Context, index, shard string,
 		level int, discriminant *hashtree.Bitset) (digests []hashtree.Digest, err error)
 }
 
-type localScaler interface {
-	LocalScaleOut(ctx context.Context, className string,
-		dist scaler.ShardDist) error
-}
-
 type replicatedIndices struct {
 	shards replicator
-	scaler localScaler
 	auth   auth
 	// maintenanceModeEnabled is an experimental feature to allow the system to be
 	// put into a maintenance mode where all replicatedIndices requests just return a 418
 	maintenanceModeEnabled func() bool
+
+	requestQueueConfig cluster.RequestQueueConfig
+	// requestQueue buffers requests until they're picked up by a worker, goal is to avoid
+	// overwhelming the system with requests during spikes (also allows for backpressure)
+	requestQueue chan queuedRequest
+	// requestQueueMu guards access to the queue during shutdown
+	requestQueueMu sync.RWMutex
+	// startWorkersOnce ensures that the workers are started only once
+	startWorkersOnce sync.Once
+	// set to true when shutting down
+	isShutdown atomic.Bool
+	// workerWg waits for all workers to finish
+	workerWg sync.WaitGroup
+	logger   logrus.FieldLogger
+	// nodeReady reports whether the node is ready to accept requests
+	nodeReady func() bool
 }
+
+var (
+	errReplicatedIndicesShutdown  = errors.New("replicated indices shutting down")
+	errReplicatedIndicesQueueFull = errors.New("replicated indices request queue full")
+)
+
+const (
+	responseShuttingDown = "503 Service Unavailable - shutting down"
+	responseQueueFull    = "too many buffered requests"
+)
 
 var (
 	regxObject = regexp.MustCompile(`\/replicas\/indices\/(` + cl + `)` +
@@ -84,26 +109,105 @@ var (
 		`\/shards\/(` + sh + `)\/objects/_overwrite`)
 	regxObjectsDigest = regexp.MustCompile(`\/indices\/(` + cl + `)` +
 		`\/shards\/(` + sh + `)\/objects/_digest`)
-	regexObjectsDigestsInTokenRange = regexp.MustCompile(`\/indices\/(` + cl + `)` +
-		`\/shards\/(` + sh + `)\/objects/digestsInTokenRange`)
+	regexObjectsDigestsInRange = regexp.MustCompile(`\/indices\/(` + cl + `)` +
+		`\/shards\/(` + sh + `)\/objects/digestsInRange`)
 	regxHashTreeLevel = regexp.MustCompile(`\/indices\/(` + cl + `)` +
 		`\/shards\/(` + sh + `)\/objects\/hashtree\/(` + l + `)`)
 	regxObjects = regexp.MustCompile(`\/replicas\/indices\/(` + cl + `)` +
 		`\/shards\/(` + sh + `)\/objects`)
 	regxReferences = regexp.MustCompile(`\/replicas\/indices\/(` + cl + `)` +
 		`\/shards\/(` + sh + `)\/objects/references`)
-	regxIncreaseRepFactor = regexp.MustCompile(`\/replicas\/indices\/(` + cl + `)` +
-		`\/replication-factor:increase`)
 	regxCommitPhase = regexp.MustCompile(`\/replicas\/indices\/(` + cl + `)` +
 		`\/shards\/(` + sh + `):(commit|abort)`)
 )
 
-func NewReplicatedIndices(shards replicator, scaler localScaler, auth auth, maintenanceModeEnabled func() bool) *replicatedIndices {
-	return &replicatedIndices{
+func NewReplicatedIndices(
+	shards replicator,
+	auth auth,
+	maintenanceModeEnabled func() bool,
+	requestQueueConfig cluster.RequestQueueConfig,
+	logger logrus.FieldLogger,
+	nodeReady func() bool,
+) *replicatedIndices {
+	// validate the requestQueueConfig
+	if requestQueueConfig.QueueFullHttpStatus == 0 {
+		logger.WithField("default_status", cluster.DefaultRequestQueueFullHttpStatus).Debug("no replicated indices buffer full http status provided, using default")
+		requestQueueConfig.QueueFullHttpStatus = cluster.DefaultRequestQueueFullHttpStatus
+	}
+	if requestQueueConfig.QueueFullHttpStatus != http.StatusTooManyRequests && requestQueueConfig.QueueFullHttpStatus != http.StatusGatewayTimeout {
+		logger.WithField("status", requestQueueConfig.QueueFullHttpStatus).Warn("unexpected replicated indices buffer full http status")
+	}
+
+	i := &replicatedIndices{
 		shards:                 shards,
-		scaler:                 scaler,
 		auth:                   auth,
 		maintenanceModeEnabled: maintenanceModeEnabled,
+		requestQueue:           make(chan queuedRequest, requestQueueConfig.QueueSize),
+		requestQueueConfig:     requestQueueConfig,
+		logger:                 logger,
+		nodeReady:              nodeReady,
+	}
+	if requestQueueConfig.IsEnabled != nil && requestQueueConfig.IsEnabled.Get() {
+		i.startWorkersOnce.Do(i.startWorkers)
+	}
+	return i
+}
+
+func (i *replicatedIndices) queueEnabled() bool {
+	return i.requestQueueConfig.IsEnabled != nil && i.requestQueueConfig.IsEnabled.Get()
+}
+
+func (i *replicatedIndices) writeResponse(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, errReplicatedIndicesShutdown):
+		http.Error(w, responseShuttingDown, http.StatusServiceUnavailable)
+	case errors.Is(err, errReplicatedIndicesQueueFull):
+		http.Error(w, responseQueueFull, i.requestQueueConfig.QueueFullHttpStatus)
+	default:
+		i.logger.WithError(err).Error("unhandled error in replicated indices handler")
+		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+	}
+}
+
+func (i *replicatedIndices) enqueueRequest(r *http.Request, w http.ResponseWriter, wg *sync.WaitGroup) error {
+	i.requestQueueMu.RLock()
+	defer i.requestQueueMu.RUnlock()
+
+	if i.isShutdown.Load() {
+		return errReplicatedIndicesShutdown
+	}
+
+	select {
+	case i.requestQueue <- queuedRequest{r: r, w: w, wg: wg}:
+		return nil
+	default:
+		return errReplicatedIndicesQueueFull
+	}
+}
+
+type queuedRequest struct {
+	r *http.Request
+	w http.ResponseWriter
+	// when the request is done being handled, the waitgroup is done
+	wg *sync.WaitGroup
+}
+
+func (i *replicatedIndices) startWorkers() {
+	for j := 0; j < max(1, i.requestQueueConfig.NumWorkers); j++ {
+		i.workerWg.Add(1)
+		enterrors.GoWrapper(func() {
+			defer i.workerWg.Done()
+			for rq := range i.requestQueue {
+				if rq.r.Context().Err() != nil {
+					if rq.wg != nil {
+						rq.wg.Done() //nolint:SA2000
+					}
+					rq.w.WriteHeader(http.StatusRequestTimeout)
+					continue
+				}
+				i.handleRequest(rq)
+			}
+		}, i.logger)
 	}
 }
 
@@ -113,113 +217,140 @@ func (i *replicatedIndices) Indices() http.Handler {
 
 func (i *replicatedIndices) indicesHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		path := r.URL.Path
 		if i.maintenanceModeEnabled() {
 			http.Error(w, "418 Maintenance mode", http.StatusTeapot)
 			return
 		}
-		// NOTE if you update any of these handler methods/paths, also update the indices_replicas_test.go
-		// TestMaintenanceModeReplicatedIndices test to include the new methods/paths.
-		switch {
-		case regxObjectsDigest.MatchString(path):
-			if r.Method == http.MethodGet {
-				i.getObjectsDigest().ServeHTTP(w, r)
-				return
-			}
 
-			http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
-			return
-		case regexObjectsDigestsInTokenRange.MatchString(path):
-			if r.Method == http.MethodPost {
-				i.getObjectsDigestsInTokenRange().ServeHTTP(w, r)
-				return
-			}
-
-			http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
-			return
-		case regxHashTreeLevel.MatchString(path):
-			if r.Method == http.MethodPost {
-				i.getHashTreeLevel().ServeHTTP(w, r)
-				return
-			}
-
-			http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
-			return
-		case regxOverwriteObjects.MatchString(path):
-			if r.Method == http.MethodPut {
-				i.putOverwriteObjects().ServeHTTP(w, r)
-				return
-			}
-
-			http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
-			return
-		case regxObject.MatchString(path):
-			if r.Method == http.MethodDelete {
-				i.deleteObject().ServeHTTP(w, r)
-				return
-			}
-
-			if r.Method == http.MethodPatch {
-				i.patchObject().ServeHTTP(w, r)
-				return
-			}
-
-			if r.Method == http.MethodGet {
-				i.getObject().ServeHTTP(w, r)
-				return
-			}
-
-			if regxReferences.MatchString(path) {
-				if r.Method == http.MethodPost {
-					i.postRefs().ServeHTTP(w, r)
-					return
-				}
-			}
-
-			http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
-			return
-
-		case regxObjects.MatchString(path):
-			if r.Method == http.MethodGet {
-				i.getObjectsMulti().ServeHTTP(w, r)
-				return
-			}
-
-			if r.Method == http.MethodPost {
-				i.postObject().ServeHTTP(w, r)
-				return
-			}
-
-			if r.Method == http.MethodDelete {
-				i.deleteObjects().ServeHTTP(w, r)
-				return
-			}
-
-			http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
-			return
-
-		case regxIncreaseRepFactor.MatchString(path):
-			if r.Method == http.MethodPut {
-				i.increaseReplicationFactor().ServeHTTP(w, r)
-				return
-			}
-
-			http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
-			return
-
-		case regxCommitPhase.MatchString(path):
-			if r.Method == http.MethodPost {
-				i.executeCommitPhase().ServeHTTP(w, r)
-				return
-			}
-
-			http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
-			return
-
-		default:
-			http.NotFound(w, r)
+		if i.nodeReady != nil && !i.nodeReady() {
+			http.Error(w, "503 Node not ready", http.StatusServiceUnavailable)
 			return
 		}
+
+		if i.isShutdown.Load() {
+			i.writeResponse(w, errReplicatedIndicesShutdown)
+			return
+		}
+
+		if i.queueEnabled() {
+			i.startWorkersOnce.Do(i.startWorkers)
+
+			wg := &sync.WaitGroup{}
+			wg.Add(1)
+			err := i.enqueueRequest(r, w, wg)
+			if err != nil {
+				wg.Done() //nolint:SA2000
+				i.writeResponse(w, err)
+				return
+			}
+			wg.Wait() // worker calls Done() after handling request
+			return
+		}
+
+		i.handleRequest(queuedRequest{r: r, w: w, wg: nil})
+	}
+}
+
+func (i *replicatedIndices) handleRequest(qr queuedRequest) {
+	if qr.wg != nil {
+		defer qr.wg.Done()
+	}
+	r := qr.r
+	w := qr.w
+	path := r.URL.Path
+
+	// NOTE if you update any of these handler methods/paths, also update the indices_replicas_test.go
+	// TestMaintenanceModeReplicatedIndices test to include the new methods/paths.
+	switch {
+	case regxObjectsDigest.MatchString(path):
+		if r.Method == http.MethodGet {
+			i.getObjectsDigest().ServeHTTP(w, r)
+			return
+		}
+
+		http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
+		return
+	case regexObjectsDigestsInRange.MatchString(path):
+		if r.Method == http.MethodPost {
+			i.getObjectsDigestsInRange().ServeHTTP(w, r)
+			return
+		}
+
+		http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
+		return
+	case regxHashTreeLevel.MatchString(path):
+		if r.Method == http.MethodPost {
+			i.getHashTreeLevel().ServeHTTP(w, r)
+			return
+		}
+
+		http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
+		return
+	case regxOverwriteObjects.MatchString(path):
+		if r.Method == http.MethodPut {
+			i.putOverwriteObjects().ServeHTTP(w, r)
+			return
+		}
+
+		http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
+		return
+	case regxObject.MatchString(path):
+		if r.Method == http.MethodDelete {
+			i.deleteObject().ServeHTTP(w, r)
+			return
+		}
+
+		if r.Method == http.MethodPatch {
+			i.patchObject().ServeHTTP(w, r)
+			return
+		}
+
+		if r.Method == http.MethodGet {
+			i.getObject().ServeHTTP(w, r)
+			return
+		}
+
+		if regxReferences.MatchString(path) {
+			if r.Method == http.MethodPost {
+				i.postRefs().ServeHTTP(w, r)
+				return
+			}
+		}
+
+		http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
+		return
+
+	case regxObjects.MatchString(path):
+		if r.Method == http.MethodGet {
+			i.getObjectsMulti().ServeHTTP(w, r)
+			return
+		}
+
+		if r.Method == http.MethodPost {
+			i.postObject().ServeHTTP(w, r)
+			return
+		}
+
+		if r.Method == http.MethodDelete {
+			i.deleteObjects().ServeHTTP(w, r)
+			return
+		}
+
+		http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
+		return
+
+	case regxCommitPhase.MatchString(path):
+		if r.Method == http.MethodPost {
+			i.executeCommitPhase().ServeHTTP(w, r)
+			return
+		}
+
+		http.Error(w, "405 Method not Allowed", http.StatusMethodNotAllowed)
+		return
+
+	default:
+		http.NotFound(w, r)
+		return
 	}
 }
 
@@ -261,37 +392,6 @@ func (i *replicatedIndices) executeCommitPhase() http.Handler {
 			return
 		}
 		w.Write(b)
-	})
-}
-
-func (i *replicatedIndices) increaseReplicationFactor() http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		args := regxIncreaseRepFactor.FindStringSubmatch(r.URL.Path)
-		if len(args) != 2 {
-			http.Error(w, "invalid URI", http.StatusBadRequest)
-			return
-		}
-
-		index := args[1]
-
-		bodyBytes, err := io.ReadAll(r.Body)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-
-		dist, err := IndicesPayloads.IncreaseReplicationFactor.Unmarshal(bodyBytes)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-
-		if err := i.scaler.LocalScaleOut(r.Context(), index, dist); err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return
-		}
-
-		w.WriteHeader(http.StatusNoContent)
 	})
 }
 
@@ -433,9 +533,9 @@ func (i *replicatedIndices) getObjectsDigest() http.Handler {
 	})
 }
 
-func (i *replicatedIndices) getObjectsDigestsInTokenRange() http.Handler {
+func (i *replicatedIndices) getObjectsDigestsInRange() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		args := regexObjectsDigestsInTokenRange.FindStringSubmatch(r.URL.Path)
+		args := regexObjectsDigestsInRange.FindStringSubmatch(r.URL.Path)
 		if len(args) != 3 {
 			http.Error(w, "invalid URI", http.StatusBadRequest)
 			return
@@ -450,24 +550,23 @@ func (i *replicatedIndices) getObjectsDigestsInTokenRange() http.Handler {
 			return
 		}
 
-		var tokenRangeReq replica.DigestObjectsInTokenRangeReq
-		if err := json.Unmarshal(reqPayload, &tokenRangeReq); err != nil {
+		var rangeReq replica.DigestObjectsInRangeReq
+		if err := json.Unmarshal(reqPayload, &rangeReq); err != nil {
 			http.Error(w, "unmarshal digest objects in token range params from json: "+err.Error(),
 				http.StatusBadRequest)
 			return
 		}
 
-		digests, lastTokenRead, err := i.shards.DigestObjectsInTokenRange(r.Context(),
-			index, shard, tokenRangeReq.InitialToken, tokenRangeReq.FinalToken, tokenRangeReq.Limit)
+		digests, err := i.shards.DigestObjectsInRange(r.Context(),
+			index, shard, rangeReq.InitialUUID, rangeReq.FinalUUID, rangeReq.Limit)
 		if err != nil {
 			http.Error(w, "digest objects in range: "+err.Error(),
 				http.StatusInternalServerError)
 			return
 		}
 
-		resBytes, err := json.Marshal(replica.DigestObjectsInTokenRangeResp{
-			Digests:       digests,
-			LastTokenRead: lastTokenRead,
+		resBytes, err := json.Marshal(replica.DigestObjectsInRangeResp{
+			Digests: digests,
 		})
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -675,7 +774,7 @@ func (i *replicatedIndices) postObjectSingle(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	obj, err := IndicesPayloads.SingleObject.Unmarshal(bodyBytes)
+	obj, err := IndicesPayloads.SingleObject.Unmarshal(bodyBytes, MethodPut)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -706,7 +805,7 @@ func (i *replicatedIndices) postObjectBatch(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	objs, err := IndicesPayloads.ObjectList.Unmarshal(bodyBytes)
+	objs, err := IndicesPayloads.ObjectList.Unmarshal(bodyBytes, MethodPut)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -741,7 +840,7 @@ func (i *replicatedIndices) getObject() http.Handler {
 		defer r.Body.Close()
 
 		var (
-			resp objects.Replica
+			resp replica.Replica
 			err  error
 		)
 
@@ -813,7 +912,7 @@ func (i *replicatedIndices) getObjectsMulti() http.Handler {
 			return
 		}
 
-		b, err := objects.Replicas(resp).MarshalBinary()
+		b, err := replica.Replicas(resp).MarshalBinary()
 		if err != nil {
 			http.Error(w, fmt.Sprintf("unmarshal resp: %+v, error: %v", resp, err),
 				http.StatusInternalServerError)
@@ -876,10 +975,65 @@ func (i *replicatedIndices) postRefs() http.Handler {
 
 func localIndexNotReady(resp replica.SimpleResponse) bool {
 	if err := resp.FirstError(); err != nil {
-		re, ok := err.(*replica.Error)
-		if ok && re.IsStatusCode(replica.StatusNotReady) {
+		var replicaErr *replica.Error
+		if errors.As(err, &replicaErr) && replicaErr.IsStatusCode(replica.StatusNotReady) {
 			return true
 		}
 	}
 	return false
+}
+
+// Close gracefully shuts down the replicatedIndices by draining the queue and waiting for workers to finish
+func (i *replicatedIndices) Close(ctx context.Context) error {
+	i.logger.WithField("action", "close_replicated_indices").Debug("attempting to shut down replicated indices")
+	if i.isShutdown.CompareAndSwap(false, true) {
+		i.logger.WithField("action", "close_replicated_indices").Debug("shutting down replicated indices")
+		// Set a timeout for graceful shutdown
+		shutdownTimeoutSeconds := i.requestQueueConfig.QueueShutdownTimeoutSeconds
+		if shutdownTimeoutSeconds == 0 {
+			shutdownTimeoutSeconds = cluster.DefaultRequestQueueShutdownTimeoutSeconds
+		}
+
+		// Create a context with timeout for shutdown
+		shutdownCtx, cancel := context.WithTimeout(ctx, time.Duration(shutdownTimeoutSeconds)*time.Second)
+		defer cancel()
+
+		// Wait for workers to finish with timeout
+		done := make(chan struct{})
+		enterrors.GoWrapper(func() {
+			i.workerWg.Wait()
+			close(done)
+		}, i.logger)
+
+		i.requestQueueMu.Lock()
+		close(i.requestQueue)
+		i.requestQueueMu.Unlock()
+		select {
+		case <-done:
+			// Workers finished gracefully
+			i.logger.WithField("action", "close_replicated_indices").Debug("workers finished gracefully")
+		case <-shutdownCtx.Done():
+			// Timeout reached, workers are still running
+			err := fmt.Errorf("shutdown timeout reached, some workers may still be running")
+			i.logger.WithField("action", "close_replicated_indices").WithError(err).Warn("shutdown timeout reached, attempting to drain queue")
+			for {
+				select {
+				case rq, ok := <-i.requestQueue:
+					if !ok {
+						i.logger.WithField("action", "close_replicated_indices").Debug("queue closed")
+						return err
+					}
+					func() {
+						defer rq.wg.Done()
+						rq.w.WriteHeader(http.StatusRequestTimeout)
+					}()
+				default:
+					i.logger.WithField("action", "close_replicated_indices").Debug("no more requests to drain")
+					return err
+				}
+			}
+		}
+		i.logger.WithField("action", "close_replicated_indices").Debug("replicated indices shutdown complete")
+	}
+	return nil
 }

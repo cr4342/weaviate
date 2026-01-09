@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -12,24 +12,20 @@
 package db
 
 import (
-	"bufio"
 	"context"
 	"encoding/binary"
 	"fmt"
 	"io"
-	"math"
-	"os"
 	"path"
-	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	enterrors "github.com/weaviate/weaviate/entities/errors"
-
 	"github.com/go-openapi/strfmt"
-	"github.com/google/uuid"
 	"github.com/pkg/errors"
+	shardusage "github.com/weaviate/weaviate/adapters/repos/db/shard_usage"
+	"go.etcd.io/bbolt"
+
 	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
 	"github.com/weaviate/weaviate/adapters/repos/db/indexcheckpoint"
 	"github.com/weaviate/weaviate/adapters/repos/db/indexcounter"
@@ -38,11 +34,14 @@ import (
 	"github.com/weaviate/weaviate/adapters/repos/db/propertyspecific"
 	"github.com/weaviate/weaviate/adapters/repos/db/queue"
 	"github.com/weaviate/weaviate/adapters/repos/db/roaringset"
+	"github.com/weaviate/weaviate/cluster/router/types"
 	"github.com/weaviate/weaviate/entities/additional"
 	"github.com/weaviate/weaviate/entities/aggregation"
 	"github.com/weaviate/weaviate/entities/backup"
 	"github.com/weaviate/weaviate/entities/dto"
+	enterrors "github.com/weaviate/weaviate/entities/errors"
 	"github.com/weaviate/weaviate/entities/filters"
+	entinverted "github.com/weaviate/weaviate/entities/inverted"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/multi"
 	"github.com/weaviate/weaviate/entities/schema"
@@ -51,6 +50,7 @@ import (
 	"github.com/weaviate/weaviate/entities/searchparams"
 	"github.com/weaviate/weaviate/entities/storagestate"
 	"github.com/weaviate/weaviate/entities/storobj"
+	"github.com/weaviate/weaviate/usecases/file"
 	"github.com/weaviate/weaviate/usecases/modules"
 	"github.com/weaviate/weaviate/usecases/monitoring"
 	"github.com/weaviate/weaviate/usecases/objects"
@@ -58,24 +58,26 @@ import (
 	"github.com/weaviate/weaviate/usecases/replica/hashtree"
 )
 
-const IdLockPoolSize = 128
+const IdLockPoolSize uint64 = 1024
 
-var errAlreadyShutdown = errors.New("already shut or dropped")
+var (
+	errAlreadyShutdown    = errors.New("already shut or dropped")
+	errShutdownInProgress = errors.New("shard shutdown in progress")
+)
 
 type ShardLike interface {
-	Index() *Index                  // Get the parent index
-	Name() string                   // Get the shard name
-	Store() *lsmkv.Store            // Get the underlying store
-	NotifyReady()                   // Set shard status to ready
-	GetStatus() storagestate.Status // Return the shard status
-	GetStatusNoLoad() storagestate.Status
-	UpdateStatus(status string) error                                                   // Set shard status
+	Index() *Index                                                                      // Get the parent index
+	Name() string                                                                       // Get the shard name
+	Store() *lsmkv.Store                                                                // Get the underlying store
+	NotifyReady()                                                                       // Set shard status to ready
+	GetStatus() storagestate.Status                                                     // Return the shard status
+	UpdateStatus(status, reason string) error                                           // Set shard status
 	SetStatusReadonly(reason string) error                                              // Set shard status to readonly with reason
 	FindUUIDs(ctx context.Context, filters *filters.LocalFilter) ([]strfmt.UUID, error) // Search and return document ids
 
 	Counter() *indexcounter.Counter
-	ObjectCount() int
-	ObjectCountAsync() int
+	ObjectCount(ctx context.Context) (int, error)
+	ObjectCountAsync(ctx context.Context) (int64, error)
 	GetPropertyLengthTracker() *inverted.JsonShardMetaData
 
 	PutObject(context.Context, *storobj.Object) error
@@ -84,29 +86,28 @@ type ShardLike interface {
 	ObjectByIDErrDeleted(ctx context.Context, id strfmt.UUID, props search.SelectProperties, additional additional.Properties) (*storobj.Object, error)
 	Exists(ctx context.Context, id strfmt.UUID) (bool, error)
 	ObjectSearch(ctx context.Context, limit int, filters *filters.LocalFilter, keywordRanking *searchparams.KeywordRanking, sort []filters.Sort, cursor *filters.Cursor, additional additional.Properties, properties []string) ([]*storobj.Object, []float32, error)
-	ObjectVectorSearch(ctx context.Context, searchVectors [][]float32, targetVectors []string, targetDist float32, limit int, filters *filters.LocalFilter, sort []filters.Sort, groupBy *searchparams.GroupBy, additional additional.Properties, targetCombination *dto.TargetCombination, properties []string) ([]*storobj.Object, []float32, error)
+	ObjectVectorSearch(ctx context.Context, searchVectors []models.Vector, targetVectors []string, targetDist float32, limit int, filters *filters.LocalFilter, sort []filters.Sort, groupBy *searchparams.GroupBy, additional additional.Properties, targetCombination *dto.TargetCombination, properties []string) ([]*storobj.Object, []float32, error)
 	UpdateVectorIndexConfig(ctx context.Context, updated schemaConfig.VectorIndexConfig) error
 	UpdateVectorIndexConfigs(ctx context.Context, updated map[string]schemaConfig.VectorIndexConfig) error
-	UpdateAsyncReplication(ctx context.Context, enabled bool) error
 	AddReferencesBatch(ctx context.Context, refs objects.BatchReferences) []error
 	DeleteObjectBatch(ctx context.Context, ids []strfmt.UUID, deletionTime time.Time, dryRun bool) objects.BatchSimpleObjects // Delete many objects by id
 	DeleteObject(ctx context.Context, id strfmt.UUID, deletionTime time.Time) error                                           // Delete object by id
 	MultiObjectByID(ctx context.Context, query []multi.Identifier) ([]*storobj.Object, error)
-	ObjectDigestsByTokenRange(ctx context.Context, initialToken, finalToken uint64, limit int) (objs []replica.RepairResponse, lastTokenRead uint64, err error)
+	ObjectDigestsInRange(ctx context.Context, initialUUID, finalUUID strfmt.UUID, limit int) (objs []types.RepairResponse, err error)
 	ID() string // Get the shard id
-	drop() error
-	HaltForTransfer(ctx context.Context) error
-	initPropertyBuckets(ctx context.Context, eg *enterrors.ErrorGroupWrapper, props ...*models.Property)
+	drop(keepFiles bool) error
+	HaltForTransfer(ctx context.Context, offloading bool, inactivityTimeout time.Duration) error
+	initPropertyBuckets(ctx context.Context, eg *enterrors.ErrorGroupWrapper, lazyLoadSegments bool, props ...*models.Property)
 	ListBackupFiles(ctx context.Context, ret *backup.ShardDescriptor) error
 	resumeMaintenanceCycles(ctx context.Context) error
+	GetFileMetadata(ctx context.Context, relativeFilePath string) (file.FileMetadata, error)
+	GetFile(ctx context.Context, relativeFilePath string) (io.ReadCloser, error)
 	SetPropertyLengths(props []inverted.Property) error
 	AnalyzeObject(*storobj.Object) ([]inverted.Property, []inverted.NilProperty, error)
 	Aggregate(ctx context.Context, params aggregation.Params, modules *modules.Provider) (*aggregation.Result, error)
 	HashTreeLevel(ctx context.Context, level int, discriminant *hashtree.Bitset) (digests []hashtree.Digest, err error)
 	MergeObject(ctx context.Context, object objects.MergeDocument) error
-	Queue() *VectorIndexQueue
-	Queues() map[string]*VectorIndexQueue
-	VectorDistanceForQuery(ctx context.Context, id uint64, searchVectors [][]float32, targets []string) ([]float32, error)
+	VectorDistanceForQuery(ctx context.Context, id uint64, searchVectors []models.Vector, targets []string) ([]float32, error)
 	ConvertQueue(targetVector string) error
 	FillQueue(targetVector string, from uint64) error
 	Shutdown(context.Context) error // Shutdown the shard
@@ -116,13 +117,17 @@ type ShardLike interface {
 	ObjectList(ctx context.Context, limit int, sort []filters.Sort, cursor *filters.Cursor,
 		additional additional.Properties, className schema.ClassName) ([]*storobj.Object, error) // Search and return objects
 	WasDeleted(ctx context.Context, id strfmt.UUID) (bool, time.Time, error) // Check if an object was deleted
-	VectorIndex() VectorIndex                                                // Get the vector index
-	VectorIndexes() map[string]VectorIndex                                   // Get the vector indexes
-	hasTargetVectors() bool
+	GetVectorIndexQueue(targetVector string) (*VectorIndexQueue, bool)
+	GetVectorIndex(targetVector string) (VectorIndex, bool)
+	ForEachVectorIndex(f func(targetVector string, index VectorIndex) error) error
+	ForEachVectorQueue(f func(targetVector string, queue *VectorIndexQueue) error) error
 	// TODO tests only
 	Versioner() *shardVersioner // Get the shard versioner
 
+	SetAsyncReplicationEnabled(ctx context.Context, enabled bool) error
+
 	isReadOnly() error
+	pathLSM() string
 
 	preparePutObject(context.Context, string, *storobj.Object) replica.SimpleResponse
 	preparePutObjects(context.Context, string, []*storobj.Object) replica.SimpleResponse
@@ -131,17 +136,16 @@ type ShardLike interface {
 	prepareDeleteObjects(context.Context, string, []strfmt.UUID, time.Time, bool) replica.SimpleResponse
 	prepareAddReferences(context.Context, string, []objects.BatchReference) replica.SimpleResponse
 
-	commitReplication(context.Context, string, *shardTransfer) interface{}
+	commitReplication(context.Context, string) interface{}
 	abortReplication(context.Context, string) replica.SimpleResponse
 	filePutter(context.Context, string) (io.WriteCloser, error)
 
-	// TODO tests only
-	Dimensions(ctx context.Context) int // dim(vector)*number vectors
-	// TODO tests only
-	QuantizedDimensions(ctx context.Context, segments int) int
-	extendDimensionTrackerLSM(dimLength int, docID uint64) error
-	extendDimensionTrackerForVecLSM(dimLength int, docID uint64, vecName string) error
-	publishDimensionMetrics(ctx context.Context)
+	// Dimensions returns the total number of dimensions for a given vector
+	Dimensions(ctx context.Context, targetVector string) (int, error)
+	QuantizedDimensions(ctx context.Context, targetVector string, segments int) (int, error)
+
+	extendDimensionTrackerLSM(dimLength int, docID uint64, targetVector string) error
+	resetDimensionsLSM(ctx context.Context) error
 
 	addToPropertySetBucket(bucket *lsmkv.Bucket, docID uint64, key []byte) error
 	deleteFromPropertySetBucket(bucket *lsmkv.Bucket, docID uint64, key []byte) error
@@ -163,17 +167,36 @@ type ShardLike interface {
 	updateVectorIndexesIgnoreDelete(ctx context.Context, vectors map[string][]float32, status objectInsertStatus) error
 	updateMultiVectorIndexesIgnoreDelete(ctx context.Context, multiVectors map[string][][]float32, status objectInsertStatus) error
 	hasGeoIndex() bool
+	// addTargetNodeOverride adds a target node override to the shard.
+	addTargetNodeOverride(ctx context.Context, targetNodeOverride additional.AsyncReplicationTargetNodeOverride) error
+	// removeTargetNodeOverride removes a target node override from the shard.
+	removeTargetNodeOverride(ctx context.Context, targetNodeOverride additional.AsyncReplicationTargetNodeOverride) error
+	// removeAllTargetNodeOverrides removes all target node overrides from the shard
+	// and resets the async replication config.
+	removeAllTargetNodeOverrides(ctx context.Context) error
+
+	// getAsyncReplicationStats returns all current sync replication stats for this node/shard
+	getAsyncReplicationStats(ctx context.Context) []*models.AsyncReplicationStatus
 
 	Metrics() *Metrics
 
 	// A thread-safe counter that goes up any time there is activity on this
 	// shard. The absolute value has no meaning, it's only purpose is to compare
-	// the previous value to the current value.
-	Activity() int32
+	// the previous value to the current value. First value is for reads, second
+	// for writes.
+	Activity() (int32, int32)
 	// Debug methods
 	DebugResetVectorIndex(ctx context.Context, targetVector string) error
 	RepairIndex(ctx context.Context, targetVector string) error
+	RequantizeIndex(ctx context.Context, targetVector string) error
+
+	// Debug method for docID lock debugging and contention detection and simulation
+	DebugGetDocIdLockStatus() (bool, error)
 }
+
+type onAddToPropertyValueIndex func(shard *Shard, docID uint64, property *inverted.Property) error
+
+type onDeleteFromPropertyValueIndex func(shard *Shard, docID uint64, property *inverted.Property) error
 
 // Shard is the smallest completely-contained index unit. A shard manages
 // database files for all the objects it owns. How a shard is determined for a
@@ -181,15 +204,11 @@ type ShardLike interface {
 type Shard struct {
 	index             *Index // a reference to the underlying index, which in turn contains schema information
 	class             *models.Class
-	queue             *VectorIndexQueue
-	queues            map[string]*VectorIndexQueue
 	scheduler         *queue.Scheduler
 	name              string
 	store             *lsmkv.Store
 	counter           *indexcounter.Counter
 	indexCheckpoints  *indexcheckpoint.Checkpoints
-	vectorIndex       VectorIndex
-	vectorIndexes     map[string]VectorIndex
 	metrics           *Metrics
 	promMetrics       *monitoring.PrometheusMetrics
 	slowQueryReporter helpers.SlowQueryReporter
@@ -197,24 +216,33 @@ type Shard struct {
 	propLenTracker    *inverted.JsonShardMetaData
 	versioner         *shardVersioner
 
-	hashtree             hashtree.AggregatedHashTree
-	hashtreeRWMux        sync.RWMutex
-	hashtreeInitialized  atomic.Bool
-	hashBeaterCtx        context.Context
-	hashBeaterCancelFunc context.CancelFunc
+	vectorIndexMu sync.RWMutex
+	vectorIndex   VectorIndex
+	queue         *VectorIndexQueue
+	vectorIndexes map[string]VectorIndex
+	queues        map[string]*VectorIndexQueue
 
-	objectPropagationNeededCond *sync.Cond
-	objectPropagationNeeded     bool
+	// async replication
+	asyncReplicationRWMux           sync.RWMutex
+	asyncReplicationConfig          asyncReplicationConfig
+	hashtree                        hashtree.AggregatedHashTree
+	hashtreeFullyInitialized        bool
+	minimalHashtreeInitializationCh chan struct{}
+	asyncReplicationCancelFunc      context.CancelFunc
 
-	lastComparedHosts    []string
-	lastComparedHostsMux sync.RWMutex
+	lastComparedHosts                 []string
+	lastComparedHostsMux              sync.RWMutex
+	asyncReplicationStatsByTargetNode map[string]*hashBeatHostStats
+
+	haltForTransferMux               sync.Mutex
+	haltForTransferInactivityTimeout time.Duration
+	haltForTransferInactivityTimer   *time.Timer
+	haltForTransferCount             int
+	haltForTransferCancel            func()
 
 	status              ShardStatus
-	statusLock          sync.Mutex
+	statusLock          sync.RWMutex
 	propertyIndicesLock sync.RWMutex
-
-	stopDimensionTracking        chan struct{}
-	dimensionTrackingInitialized atomic.Bool
 
 	centralJobQueue chan job // reference to queue used by all shards
 
@@ -235,15 +263,42 @@ type Shard struct {
 
 	cycleCallbacks *shardCycleCallbacks
 	bitmapFactory  *roaringset.BitmapFactory
+	bitmapBufPool  roaringset.BitmapBufPool
 
-	activityTracker atomic.Int32
+	activityTrackerRead  atomic.Int32
+	activityTrackerWrite atomic.Int32
+
+	// shared bolt database for dynamic vector indexes.
+	// nil if there is no configured dynamic vector index
+	dynamicVectorIndexDB *bbolt.DB
 
 	// indicates whether shard is shut down or dropped (or ongoing)
-	shut bool
+	shut atomic.Bool
 	// indicates whether shard in being used at the moment (e.g. write request)
 	inUseCounter atomic.Int64
 	// allows concurrent shut read/write
 	shutdownLock *sync.RWMutex
+
+	shutCtx       context.Context
+	shutCtxCancel context.CancelCauseFunc
+
+	reindexer                             ShardReindexerV3
+	callbacksAddToPropertyValueIndex      []onAddToPropertyValueIndex
+	callbacksRemoveFromPropertyValueIndex []onDeleteFromPropertyValueIndex
+	// stores names of properties that are searchable and use buckets of
+	// inverted strategy. for such properties delta analyzer should avoid
+	// computing delta between previous and current values of properties
+	searchableBlockmaxPropNames     []string
+	searchableBlockmaxPropNamesLock *sync.Mutex
+
+	usingBlockMaxWAND bool
+
+	// shutdownRequested marks shard as requested for shutdown
+	shutdownRequested atomic.Bool
+
+	HFreshEnabled bool
+
+	lazySegmentLoadingEnabled bool
 }
 
 func (s *Shard) ID() string {
@@ -255,371 +310,33 @@ func (s *Shard) path() string {
 }
 
 func (s *Shard) pathLSM() string {
-	return path.Join(s.path(), "lsm")
+	return shardPathLSM(s.index.path(), s.name)
+}
+
+func (s *Shard) pathHashTree() string {
+	return path.Join(s.path(), "hashtree_uuid")
 }
 
 func (s *Shard) vectorIndexID(targetVector string) string {
 	if targetVector != "" {
-		return fmt.Sprintf("vectors_%s", targetVector)
+		return fmt.Sprintf("%s_%s", helpers.VectorsBucketLSM, targetVector)
 	}
 	return "main"
 }
 
-func (s *Shard) pathHashTree() string {
-	return path.Join(s.path(), "hashtree")
-}
-
-func (s *Shard) uuidToIdLockPoolId(idBytes []byte) uint8 {
-	// use the last byte of the uuid to determine which locking-pool a given object should use. The last byte is used
-	// as uuids probably often have some kind of order and the last byte will in general be the one that changes the most
-	return idBytes[15] % IdLockPoolSize
-}
-
-func (s *Shard) initHashTree(ctx context.Context) error {
-	bucket := s.store.Bucket(helpers.ObjectsBucketLSM)
-
-	if bucket.GetSecondaryIndices() < 2 {
-		s.index.logger.
-			WithField("action", "async_replication").
-			WithField("class_name", s.class.Class).
-			WithField("shard_name", s.name).
-			Warn("secondary index for token ranges is not available")
-		return nil
-	}
-
-	s.hashBeaterCtx, s.hashBeaterCancelFunc = context.WithCancel(context.Background())
-
-	if err := os.MkdirAll(s.pathHashTree(), os.ModePerm); err != nil {
-		return err
-	}
-
-	partitioningEnabled := s.index.partitioningEnabled
-
-	// load the most recent hashtree file
-	dirEntries, err := os.ReadDir(s.pathHashTree())
-	if err != nil {
-		return err
-	}
-
-	for i := len(dirEntries) - 1; i >= 0; i-- {
-		dirEntry := dirEntries[i]
-
-		if dirEntry.IsDir() || filepath.Ext(dirEntry.Name()) != ".ht" {
-			continue
-		}
-
-		hashtreeFilename := filepath.Join(s.pathHashTree(), dirEntry.Name())
-
-		if s.hashtree != nil {
-			err := os.Remove(hashtreeFilename)
-			s.index.logger.
-				WithField("action", "async_replication").
-				WithField("class_name", s.class.Class).
-				WithField("shard_name", s.name).
-				Warnf("deleting older hashtree file %q: %v", hashtreeFilename, err)
-			continue
-		}
-
-		f, err := os.OpenFile(hashtreeFilename, os.O_RDONLY, os.ModePerm)
-		if err != nil {
-			s.index.logger.
-				WithField("action", "async_replication").
-				WithField("class_name", s.class.Class).
-				WithField("shard_name", s.name).
-				Warnf("reading hashtree file %q: %v", hashtreeFilename, err)
-			continue
-		}
-
-		// attempt to load hashtree from file
-		var ht hashtree.AggregatedHashTree
-
-		if partitioningEnabled {
-			ht, err = hashtree.DeserializeCompactHashTree(bufio.NewReader(f))
-		} else {
-			ht, err = hashtree.DeserializeMultiSegmentHashTree(bufio.NewReader(f))
-		}
-		if err != nil {
-			s.index.logger.
-				WithField("action", "async_replication").
-				WithField("class_name", s.class.Class).
-				WithField("shard_name", s.name).
-				Warnf("reading hashtree file %q: %v", hashtreeFilename, err)
-		} else {
-			s.hashtree = ht
-		}
-
-		err = f.Close()
-		if err != nil {
-			return err
-		}
-
-		err = os.Remove(hashtreeFilename)
-		if err != nil {
-			return err
-		}
-	}
-
-	if s.hashtree != nil {
-		s.hashtreeInitialized.Store(true)
-		s.index.logger.
-			WithField("action", "async_replication").
-			WithField("class_name", s.class.Class).
-			WithField("shard_name", s.name).
-			Info("hashtree successfully initialized")
-
-		s.initHashBeater()
-		return nil
-	}
-
-	var ht hashtree.AggregatedHashTree
-
-	// TODO (jeroiraz): for simplificy sake a compact hashtree is always used
-	// the multi-segment hashtree is an optimized implementation but it still requires
-	// further evaluation
-	/*if partitioningEnabled {
-		ht, err = s.buildCompactHashTree()
-	} else {
-		ht, err = s.buildMultiSegmentHashTree(ctx)
-	}*/
-	ht, err = s.buildCompactHashTree()
-	if err != nil {
-		return err
-	}
-
-	s.hashtree = ht
-
-	// sync hashtree with current object states
-
-	enterrors.GoWrapper(func() {
-		prevContextEvaluation := time.Now()
-
-		objCount := 0
-
-		err := bucket.IterateObjects(ctx, func(object *storobj.Object) error {
-			if time.Since(prevContextEvaluation) > time.Second {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-
-				prevContextEvaluation = time.Now()
-
-				s.index.logger.
-					WithField("action", "async_replication").
-					WithField("class_name", s.class.Class).
-					WithField("shard_name", s.name).
-					WithField("object_count", objCount).
-					Infof("hashtree initialization is progress...")
-			}
-
-			uuid, err := uuid.MustParse(object.ID().String()).MarshalBinary()
-			if err != nil {
-				return err
-			}
-
-			err = s.upsertObjectHashTree(object, uuid, objectInsertStatus{})
-			if err != nil {
-				return err
-			}
-
-			objCount++
-
-			return nil
-		})
-		if err != nil {
-			s.index.logger.
-				WithField("action", "async_replication").
-				WithField("class_name", s.class.Class).
-				WithField("shard_name", s.name).
-				Errorf("iterating objects during hashtree initialization: %v", err)
-			return
-		}
-
-		s.hashtreeInitialized.Store(true)
-
-		s.index.logger.
-			WithField("action", "async_replication").
-			WithField("class_name", s.class.Class).
-			WithField("shard_name", s.name).
-			Info("hashtree successfully initialized")
-
-		s.initHashBeater()
-	}, s.index.logger)
-
-	return nil
-}
-
-func (s *Shard) UpdateAsyncReplication(ctx context.Context, enabled bool) error {
-	s.hashtreeRWMux.Lock()
-	defer s.hashtreeRWMux.Unlock()
-
-	if enabled {
-		if s.hashtree == nil {
-			err := s.initHashTree(ctx)
-			if err != nil {
-				return errors.Wrapf(err, "hashtree initialization on shard %q", s.ID())
-			}
-
-			return nil
-		}
-
-		if s.hashBeaterCtx == nil || s.hashBeaterCtx.Err() != nil {
-			s.hashBeaterCtx, s.hashBeaterCancelFunc = context.WithCancel(context.Background())
-			s.initHashBeater()
-		}
-
-		return nil
-	}
-
-	if s.hashtree == nil {
-		return nil
-	}
-
-	s.stopHashBeater()
-
-	return nil
-}
-
-func (s *Shard) buildCompactHashTree() (hashtree.AggregatedHashTree, error) {
-	return hashtree.NewCompactHashTree(math.MaxUint64, 16)
-}
-
-/*
-func (s *Shard) shardState(ctx context.Context) (*sharding.State, error) {
-	// when a class was just created, the shard state may not be already updated
-	// specially when an incoming request is trigering the shard creation or loading
-	// ideally the shard state obtained should already include the current shard
-	// the shard state is obtained by calling CopyShardingState, currently it's not
-	// waiting for it to be fully up to date thus the need of this approach
-	for {
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
-
-		shardState := s.index.shardState()
-
-		_, ok := shardState.Physical[s.name]
-		if ok {
-			return shardState, nil
-		}
-
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-func (s *Shard) buildMultiSegmentHashTree(ctx context.Context) (hashtree.AggregatedHashTree, error) {
-	shardState, err := s.shardState(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	virtualNodes := make([]sharding.Virtual, len(shardState.Virtual))
-	copy(virtualNodes, shardState.Virtual)
-
-	sort.SliceStable(virtualNodes, func(a, b int) bool {
-		return virtualNodes[a].Upper < virtualNodes[b].Upper
-	})
-
-	virtualNodesPos := make(map[string]int, len(virtualNodes))
-	for i, v := range virtualNodes {
-		virtualNodesPos[v.Name] = i
-	}
-
-	physical := shardState.Physical[s.name]
-
-	segments := make([]hashtree.Segment, len(physical.OwnsVirtual))
-
-	for i, v := range physical.OwnsVirtual {
-		var segmentStart uint64
-		var segmentSize uint64
-
-		vi := virtualNodesPos[v]
-
-		if vi == 0 {
-			segmentStart = virtualNodes[len(virtualNodes)-1].Upper
-			segmentSize = virtualNodes[0].Upper + (math.MaxUint64 - segmentStart)
-		} else {
-			segmentStart = virtualNodes[vi-1].Upper
-			segmentSize = virtualNodes[vi].Upper - segmentStart
-		}
-
-		segments[i] = hashtree.NewSegment(segmentStart, segmentSize)
-	}
-
-	return hashtree.NewMultiSegmentHashTree(segments, 16)
-}
-*/
-
-func (s *Shard) closeHashTree() error {
-	var b [8]byte
-	binary.BigEndian.PutUint64(b[:], uint64(time.Now().UnixNano()))
-
-	hashtreeFilename := filepath.Join(s.pathHashTree(), fmt.Sprintf("hashtree-%x.ht", string(b[:])))
-
-	f, err := os.OpenFile(hashtreeFilename, os.O_CREATE|os.O_WRONLY|os.O_APPEND, os.ModePerm)
-	if err != nil {
-		return fmt.Errorf("storing hashtree in %q: %w", hashtreeFilename, err)
-	}
-	defer f.Close()
-
-	w := bufio.NewWriter(f)
-
-	_, err = s.hashtree.Serialize(w)
-	if err != nil {
-		return fmt.Errorf("storing hashtree in %q: %w", hashtreeFilename, err)
-	}
-
-	err = w.Flush()
-	if err != nil {
-		return fmt.Errorf("storing hashtree in %q: %w", hashtreeFilename, err)
-	}
-
-	err = f.Sync()
-	if err != nil {
-		return fmt.Errorf("storing hashtree in %q: %w", hashtreeFilename, err)
-	}
-
-	s.hashtree = nil
-	s.hashtreeInitialized.Store(false)
-
-	return nil
-}
-
-func (s *Shard) HashTreeLevel(ctx context.Context, level int, discriminant *hashtree.Bitset) (digests []hashtree.Digest, err error) {
-	s.hashtreeRWMux.RLock()
-	defer s.hashtreeRWMux.RUnlock()
-
-	if !s.hashtreeInitialized.Load() {
-		return nil, fmt.Errorf("hashtree not initialized on shard %q", s.ID())
-	}
-
-	// TODO (jeroiraz): reusable pool of digests slices
-	digests = make([]hashtree.Digest, hashtree.LeavesCount(level+1))
-
-	n, err := s.hashtree.Level(level, discriminant, digests)
-	if err != nil {
-		return nil, err
-	}
-
-	return digests[:n], nil
-}
-
-func (s *Shard) memtableDirtyConfig() lsmkv.BucketOption {
-	return lsmkv.WithDirtyThreshold(
-		time.Duration(s.index.Config.MemtablesFlushDirtyAfter) * time.Second)
-}
-
-func (s *Shard) dynamicMemtableSizing() lsmkv.BucketOption {
-	return lsmkv.WithDynamicMemtableSizing(
-		s.index.Config.MemtablesInitialSizeMB,
-		s.index.Config.MemtablesMaxSizeMB,
-		s.index.Config.MemtablesMinActiveSeconds,
-		s.index.Config.MemtablesMaxActiveSeconds,
-	)
-}
-
-func (s *Shard) segmentCleanupConfig() lsmkv.BucketOption {
-	return lsmkv.WithSegmentsCleanupInterval(
-		time.Duration(s.index.Config.SegmentsCleanupIntervalSeconds) * time.Second)
+// uuidToIdLockPoolId computes a lock pool id for a given uuid. The lock pool
+// is used to synchronize access to the same uuid. The pool size is fixed and
+// defined by IdLockPoolSize.
+// The function uses the XOR of the two halves of the UUID to ensure a good
+// distribution of UUIDs to lock pool ids. This helps to minimize lock
+// contention when multiple goroutines are accessing different UUIDs.
+// The result is then taken modulo the pool size to ensure it fits within the
+// bounds of the lock pool array.
+func (s *Shard) uuidToIdLockPoolId(uuidBytes []byte) uint {
+	lo := binary.LittleEndian.Uint64(uuidBytes[:8])
+	hi := binary.LittleEndian.Uint64(uuidBytes[8:16])
+
+	return uint((lo ^ hi) % IdLockPoolSize)
 }
 
 func (s *Shard) UpdateVectorIndexConfig(ctx context.Context, updated schemaConfig.VectorIndexConfig) error {
@@ -627,13 +344,19 @@ func (s *Shard) UpdateVectorIndexConfig(ctx context.Context, updated schemaConfi
 		return err
 	}
 
-	err := s.SetStatusReadonly("UpdateVectorIndexConfig")
+	reason := "UpdateVectorIndexConfig"
+	err := s.SetStatusReadonly(reason)
 	if err != nil {
 		return fmt.Errorf("attempt to mark read-only: %w", err)
 	}
 
-	return s.VectorIndex().UpdateUserConfig(updated, func() {
-		s.UpdateStatus(storagestate.StatusReady.String())
+	index, ok := s.GetVectorIndex("")
+	if !ok {
+		return fmt.Errorf("vector index does not exist")
+	}
+
+	return index.UpdateUserConfig(updated, func() {
+		s.UpdateStatus(storagestate.StatusReady.String(), reason)
 	})
 }
 
@@ -641,22 +364,42 @@ func (s *Shard) UpdateVectorIndexConfigs(ctx context.Context, updated map[string
 	if err := s.isReadOnly(); err != nil {
 		return err
 	}
-	if err := s.SetStatusReadonly("UpdateVectorIndexConfig"); err != nil {
+
+	if err := newCompressedVectorsMigrator(s.index.logger).doUpdate(s, updated); err != nil {
+		s.index.logger.WithField("action", "update_vector_index_configs").
+			Errorf("failed to migrate vectors compressed folder: %v", err)
+	}
+
+	i := 0
+	targetVecs := make([]string, len(updated))
+	for targetVec := range updated {
+		targetVecs[i] = targetVec
+		i++
+	}
+	reason := fmt.Sprintf("UpdateVectorIndexConfigs: %v", targetVecs)
+	if err := s.SetStatusReadonly(reason); err != nil {
 		return fmt.Errorf("attempt to mark read-only: %w", err)
 	}
 
 	wg := new(sync.WaitGroup)
 	var err error
-	for targetName, targetCfg := range updated {
-		wg.Add(1)
-		if err = s.VectorIndexForName(targetName).UpdateUserConfig(targetCfg, wg.Done); err != nil {
-			break
+	for targetVector, targetCfg := range updated {
+		if index, ok := s.GetVectorIndex(targetVector); ok {
+			wg.Add(1)
+			if err = index.UpdateUserConfig(targetCfg, wg.Done); err != nil {
+				break
+			}
+		} else {
+			// dont lazy load segments on config update
+			if err = s.initTargetVector(ctx, targetVector, targetCfg, false); err != nil {
+				return fmt.Errorf("creating new vector index: %w", err)
+			}
 		}
 	}
 
 	f := func() {
 		wg.Wait()
-		s.UpdateStatus(storagestate.StatusReady.String())
+		s.UpdateStatus(storagestate.StatusReady.String(), reason)
 	}
 	enterrors.GoWrapper(f, s.index.logger)
 
@@ -664,24 +407,61 @@ func (s *Shard) UpdateVectorIndexConfigs(ctx context.Context, updated map[string
 }
 
 // ObjectCount returns the exact count at any moment
-func (s *Shard) ObjectCount() int {
+func (s *Shard) ObjectCount(ctx context.Context) (int, error) {
 	b := s.store.Bucket(helpers.ObjectsBucketLSM)
 	if b == nil {
-		return 0
+		return 0, errors.New("object bucket does not exist")
 	}
 
-	return b.Count()
+	return b.Count(ctx)
 }
 
 // ObjectCountAsync returns the eventually consistent "async" count which is
 // much cheaper to obtain
-func (s *Shard) ObjectCountAsync() int {
+func (s *Shard) ObjectCountAsync(_ context.Context) (int64, error) {
 	b := s.store.Bucket(helpers.ObjectsBucketLSM)
 	if b == nil {
-		return 0
+		// we return no error, because we could have shards without the objects bucket
+		// the error is needed to satisfy the interface for lazy loaded shards possible errors
+		return 0, nil
 	}
 
-	return b.CountAsync()
+	return int64(b.CountAsync()), nil
+}
+
+func (s *Shard) ObjectStorageSize(ctx context.Context) (int64, error) {
+	metrics, err := shardusage.CalculateUnloadedObjectsMetrics(s.index.logger, s.index.path(), s.name, false)
+	if err != nil {
+		return 0, err
+	}
+	return metrics.StorageBytes, nil
+}
+
+// VectorStorageSize calculates the total storage size of all vector indexes in the shard
+func (s *Shard) VectorStorageSize(ctx context.Context, lsmPath string, directories []string) (int64, int64, error) {
+	vectorSize, err := shardusage.CalculateUnloadedVectorsMetrics(lsmPath, directories)
+	if err != nil {
+		return 0, 0, err
+	}
+
+	uncompressedSize := int64(0)
+	if err := s.ForEachVectorIndex(func(targetVector string, index VectorIndex) error {
+		// Get dimensions and object count from the dimensions bucket for this specific target vector
+		dimensionality, err := s.calcTargetVectorDimensions(ctx, targetVector)
+		if err != nil {
+			return err
+		}
+		if dimensionality.Count == 0 || dimensionality.Dimensions == 0 {
+			return nil
+		}
+
+		uncompressedSize += int64(dimensionality.Count) * int64(dimensionality.Dimensions) * 4
+		return nil
+	}); err != nil {
+		return 0, 0, err
+	}
+
+	return vectorSize, uncompressedSize, nil
 }
 
 func (s *Shard) isFallbackToSearchable() bool {
@@ -704,8 +484,12 @@ func shardPath(indexPath, shardName string) string {
 	return path.Join(indexPath, shardName)
 }
 
+func shardPathLSM(indexPath, shardName string) string {
+	return path.Join(indexPath, shardName, "lsm")
+}
+
 func bucketKeyPropertyLength(length int) ([]byte, error) {
-	return inverted.LexicographicallySortableInt64(int64(length))
+	return entinverted.LexicographicallySortableInt64(int64(length))
 }
 
 func bucketKeyPropertyNull(isNull bool) ([]byte, error) {
@@ -715,6 +499,15 @@ func bucketKeyPropertyNull(isNull bool) ([]byte, error) {
 	return []byte{uint8(filters.InternalNotNullState)}, nil
 }
 
-func (s *Shard) Activity() int32 {
-	return s.activityTracker.Load()
+// Activity score for read and write
+func (s *Shard) Activity() (int32, int32) {
+	return s.activityTrackerRead.Load(), s.activityTrackerWrite.Load()
+}
+
+func (s *Shard) registerAddToPropertyValueIndex(callback onAddToPropertyValueIndex) {
+	s.callbacksAddToPropertyValueIndex = append(s.callbacksAddToPropertyValueIndex, callback)
+}
+
+func (s *Shard) registerDeleteFromPropertyValueIndex(callback onDeleteFromPropertyValueIndex) {
+	s.callbacksRemoveFromPropertyValueIndex = append(s.callbacksRemoveFromPropertyValueIndex, callback)
 }

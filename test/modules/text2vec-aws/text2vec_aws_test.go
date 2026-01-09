@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,20 +14,14 @@ package tests
 import (
 	"testing"
 
-	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
-	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/test/helper"
 	"github.com/weaviate/weaviate/test/helper/sample-schema/companies"
 )
 
-func testText2VecAWS(host, region string) func(t *testing.T) {
+func testText2VecAWS(rest, grpc, region string) func(t *testing.T) {
 	return func(t *testing.T) {
-		helper.SetupClient(host)
-		// Data
-		data := companies.Companies
+		helper.SetupClient(rest)
 		className := "VectorizerTest"
-		class := companies.BaseClass(className)
 		tests := []struct {
 			name  string
 			model string
@@ -51,42 +45,29 @@ func testText2VecAWS(host, region string) func(t *testing.T) {
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
-				// Define class
-				class.VectorConfig = map[string]models.VectorConfig{
-					"description": {
-						Vectorizer: map[string]interface{}{
-							"text2vec-aws": map[string]interface{}{
-								"properties":         []interface{}{"description"},
-								"vectorizeClassName": false,
-								"service":            "bedrock",
-								"region":             region,
-								"model":              tt.model,
-							},
-						},
-						VectorIndexType: "flat",
+				descriptionVectorizer := map[string]any{
+					"text2vec-aws": map[string]any{
+						"properties":         []any{"description"},
+						"vectorizeClassName": false,
+						"service":            "bedrock",
+						"region":             region,
+						"model":              tt.model,
 					},
 				}
-				// create schema
-				helper.CreateClass(t, class)
-				defer helper.DeleteClass(t, class.Class)
-				// create objects
-				t.Run("create objects", func(t *testing.T) {
-					companies.InsertObjects(t, host, class.Class)
+				emptyVectorizer := map[string]any{
+					"text2vec-aws": map[string]any{
+						"properties":         []any{"empty"},
+						"vectorizeClassName": false,
+						"service":            "bedrock",
+						"region":             region,
+						"model":              tt.model,
+					},
+				}
+				t.Run("search", func(t *testing.T) {
+					companies.TestSuite(t, rest, grpc, className, descriptionVectorizer)
 				})
-				t.Run("check objects existence", func(t *testing.T) {
-					for _, company := range data {
-						t.Run(company.ID.String(), func(t *testing.T) {
-							obj, err := helper.GetObject(t, class.Class, company.ID, "vector")
-							require.NoError(t, err)
-							require.NotNil(t, obj)
-							require.Len(t, obj.Vectors, 1)
-							assert.True(t, len(obj.Vectors["description"]) > 0)
-						})
-					}
-				})
-				// vector search
-				t.Run("perform vector search", func(t *testing.T) {
-					companies.PerformVectorSearchTest(t, host, class.Class)
+				t.Run("empty values", func(t *testing.T) {
+					companies.TestSuiteWithEmptyValues(t, rest, grpc, className, descriptionVectorizer, emptyVectorizer)
 				})
 			})
 		}

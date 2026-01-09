@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -22,8 +22,6 @@ import (
 type (
 	// LoadLegacySchema returns the legacy schema
 	LoadLegacySchema func() (map[string]types.ClassState, error)
-	// SaveLegacySchema saves the RAFT schema representation to the legacy storage
-	SaveLegacySchema func(map[string]types.ClassState) error
 )
 
 // Indexer interface updates both the collection and its indices in the filesystem.
@@ -35,9 +33,13 @@ type Indexer interface {
 	AddProperty(class string, req api.AddPropertyRequest) error
 	AddTenants(class string, req *api.AddTenantsRequest) error
 	UpdateTenants(class string, req *api.UpdateTenantsRequest) error
-	DeleteTenants(class string, req *api.DeleteTenantsRequest) error
+	DeleteTenants(class string, tenants []*models.Tenant) error
 	UpdateTenantsProcess(class string, req *api.TenantProcessRequest) error
 	UpdateShardStatus(*api.UpdateShardStatusRequest) error
+	AddReplicaToShard(class, shard, targetNode string) error
+	DeleteReplicaFromShard(class, shard, targetNode string) error
+	LoadShard(class, shard string)     // is a no-op
+	ShutdownShard(class, shard string) // is a no-op
 	GetShardsStatus(class, tenant string) (models.ShardStatusList, error)
 	UpdateIndex(api.UpdateClassRequest) error
 

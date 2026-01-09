@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -12,15 +12,17 @@
 package db
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"math"
-	"os"
+	"sync/atomic"
 
 	"github.com/pkg/errors"
 	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
 	"github.com/weaviate/weaviate/adapters/repos/db/inverted"
 	"github.com/weaviate/weaviate/adapters/repos/db/lsmkv"
+	"github.com/weaviate/weaviate/entities/errorcompounder"
 )
 
 func (s *Shard) extendInvertedIndicesLSM(props []inverted.Property, nilProps []inverted.NilProperty,
@@ -90,7 +92,7 @@ func (s *Shard) addToPropertyValueIndex(docID uint64, property inverted.Property
 		}
 		propLen := float32(0)
 
-		if os.Getenv("COMPUTE_PROPLENGTH_WITH_DUPS") == "true" {
+		if bucketValue.Strategy() == lsmkv.StrategyInverted {
 			// Iterating over all items to calculate the property length, which is the sum of all term frequencies
 			for _, item := range property.Items {
 				propLen += item.TermFrequency
@@ -121,6 +123,10 @@ func (s *Shard) addToPropertyValueIndex(docID uint64, property inverted.Property
 				return errors.Wrapf(err, "failed adding to prop '%s' value bucket", property.Name)
 			}
 		}
+	}
+
+	if err := s.onAddToPropertyValueIndex(docID, &property); err != nil {
+		return err
 	}
 
 	return nil
@@ -179,7 +185,7 @@ func (s *Shard) pairPropertyWithFrequency(docID uint64, freq, propLen float32) l
 }
 
 func (s *Shard) addToPropertyMapBucket(bucket *lsmkv.Bucket, pair lsmkv.MapPair, key []byte) error {
-	lsmkv.MustBeExpectedStrategy(bucket.Strategy(), lsmkv.StrategyMapCollection)
+	lsmkv.MustBeExpectedStrategy(bucket.Strategy(), lsmkv.StrategyMapCollection, lsmkv.StrategyInverted)
 
 	return bucket.MapSet(key, pair)
 }
@@ -261,62 +267,55 @@ func (s *Shard) subtractPropLengths(props []inverted.Property) error {
 	return nil
 }
 
-func (s *Shard) extendDimensionTrackerLSM(
-	dimLength int, docID uint64,
-) error {
-	return s.addToDimensionBucket(dimLength, docID, "", false)
+var uniqueCounter atomic.Uint64
+
+// GenerateUniqueString generates a random string of the specified length
+func GenerateUniqueString(length int) (string, error) {
+	uniqueCounter.Add(1)
+	return fmt.Sprintf("%v", uniqueCounter.Load()), nil
 }
 
-func (s *Shard) extendDimensionTrackerForVecLSM(
-	dimLength int, docID uint64, vecName string,
-) error {
-	if vecName == "" {
-		return fmt.Errorf("vector name can not be empty")
+// Empty the dimensions bucket, quickly and efficiently
+func (s *Shard) resetDimensionsLSM(ctx context.Context) error {
+	// Load the current one, or an empty one if it doesn't exist
+	err := s.createDimensionsBucket(context.Background(), helpers.DimensionsBucketLSM)
+	if err != nil {
+		return fmt.Errorf("create dimensions bucket: %w", err)
 	}
-	return s.addToDimensionBucket(dimLength, docID, vecName, false)
-}
 
-// Key (dimensionality) | Value Doc IDs
-// 128 | 1,2,4,5,17
-// 128 | 1,2,4,5,17, Tombstone 4,
-
-func (s *Shard) removeDimensionsLSM(
-	dimLength int, docID uint64,
-) error {
-	return s.addToDimensionBucket(dimLength, docID, "", true)
-}
-
-func (s *Shard) removeDimensionsForVecLSM(
-	dimLength int, docID uint64, vecName string,
-) error {
-	if vecName == "" {
-		return fmt.Errorf("vector name can not be empty")
-	}
-	return s.addToDimensionBucket(dimLength, docID, vecName, true)
-}
-
-func (s *Shard) addToDimensionBucket(
-	dimLength int, docID uint64, vecName string, tombstone bool,
-) error {
+	// Fetch the actual bucket
 	b := s.store.Bucket(helpers.DimensionsBucketLSM)
 	if b == nil {
-		return errors.Errorf("no bucket dimensions")
+		return errors.Errorf("resetDimensionsLSM: no bucket dimensions")
 	}
 
-	tv := []byte(vecName)
-	// 8 bytes for doc id (map key)
-	// 4 bytes for dim count (row key)
-	// len(vecName) bytes for vector name (prefix of row key)
-	buf := make([]byte, 12+len(tv))
-	binary.LittleEndian.PutUint64(buf[:8], docID)
-	binary.LittleEndian.PutUint32(buf[8+len(tv):], uint32(dimLength))
-	copy(buf[8:], tv)
+	// Create random bucket name
+	name, err := GenerateUniqueString(32)
+	if err != nil {
+		return errors.Wrap(err, "generate unique bucket name")
+	}
 
-	return b.MapSet(buf[8:], lsmkv.MapPair{
-		Key:       buf[:8],
-		Value:     []byte{},
-		Tombstone: tombstone,
-	})
+	// Create a new bucket with the unique name
+	err = s.createDimensionsBucket(context.Background(), name)
+	if err != nil {
+		return errors.Wrap(err, "create temporary dimensions bucket")
+	}
+
+	// Replace the old bucket with the new one
+	err = s.store.ReplaceBuckets(context.Background(), helpers.DimensionsBucketLSM, name)
+	if err != nil {
+		return errors.Wrap(err, "replace dimensions bucket")
+	}
+
+	return nil
+}
+
+func (s *Shard) onAddToPropertyValueIndex(docID uint64, property *inverted.Property) error {
+	ec := errorcompounder.New()
+	for i := range s.callbacksAddToPropertyValueIndex {
+		ec.Add(s.callbacksAddToPropertyValueIndex[i](s, docID, property))
+	}
+	return ec.ToError()
 }
 
 func isMetaCountProperty(property inverted.Property) bool {

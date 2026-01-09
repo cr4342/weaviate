@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -83,10 +83,10 @@ func NewTenantsGetOneOK() *TenantsGetOneOK {
 /*
 TenantsGetOneOK describes a response with status code 200, with default header values.
 
-load the tenant given the specified class
+Successfully retrieved tenant details.
 */
 type TenantsGetOneOK struct {
-	Payload *models.TenantResponse
+	Payload *models.Tenant
 }
 
 // IsSuccess returns true when this tenants get one o k response has a 2xx status code
@@ -127,13 +127,13 @@ func (o *TenantsGetOneOK) String() string {
 	return fmt.Sprintf("[GET /schema/{className}/tenants/{tenantName}][%d] tenantsGetOneOK  %+v", 200, o.Payload)
 }
 
-func (o *TenantsGetOneOK) GetPayload() *models.TenantResponse {
+func (o *TenantsGetOneOK) GetPayload() *models.Tenant {
 	return o.Payload
 }
 
 func (o *TenantsGetOneOK) readResponse(response runtime.ClientResponse, consumer runtime.Consumer, formats strfmt.Registry) error {
 
-	o.Payload = new(models.TenantResponse)
+	o.Payload = new(models.Tenant)
 
 	// response payload
 	if err := consumer.Consume(response.Body(), o.Payload); err != nil && err != io.EOF {
@@ -275,7 +275,7 @@ func NewTenantsGetOneNotFound() *TenantsGetOneNotFound {
 /*
 TenantsGetOneNotFound describes a response with status code 404, with default header values.
 
-Tenant not found
+Tenant or collection not found.
 */
 type TenantsGetOneNotFound struct {
 }
@@ -331,7 +331,7 @@ func NewTenantsGetOneUnprocessableEntity() *TenantsGetOneUnprocessableEntity {
 /*
 TenantsGetOneUnprocessableEntity describes a response with status code 422, with default header values.
 
-Invalid tenant or class
+Invalid request.
 */
 type TenantsGetOneUnprocessableEntity struct {
 	Payload *models.ErrorResponse
@@ -399,7 +399,7 @@ func NewTenantsGetOneInternalServerError() *TenantsGetOneInternalServerError {
 /*
 TenantsGetOneInternalServerError describes a response with status code 500, with default header values.
 
-An error has occurred while trying to fulfill the request. Most likely the ErrorResponse will contain more information about the error.
+An error occurred while retrieving the tenant. Check the ErrorResponse for details.
 */
 type TenantsGetOneInternalServerError struct {
 	Payload *models.ErrorResponse

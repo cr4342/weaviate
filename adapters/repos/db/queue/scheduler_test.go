@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -14,13 +14,18 @@ package queue
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"os"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/require"
+	"github.com/weaviate/weaviate/adapters/repos/db/vector/common"
+	enterrors "github.com/weaviate/weaviate/entities/errors"
 )
 
 func TestScheduler(t *testing.T) {
@@ -213,6 +218,227 @@ func TestScheduler(t *testing.T) {
 		err = q.Close()
 		require.NoError(t, err)
 	})
+
+	t.Run("invalid tasks", func(t *testing.T) {
+		s := makeScheduler(t, 1)
+		s.ScheduleInterval = 200 * time.Millisecond
+		s.RetryInterval = 100 * time.Millisecond
+		s.Start()
+
+		called := make(map[uint64]int)
+
+		started := make(chan struct{})
+		e := mockTaskDecoder{
+			execFn: func(ctx context.Context, t *mockTask) error {
+				if t.key == 0 {
+					close(started)
+				}
+
+				called[t.key]++
+				if t.key == 3 {
+					return errors.New("invalid task")
+				}
+
+				return nil
+			},
+		}
+
+		q := makeQueue(t, s, &e)
+
+		var batch []uint64
+		for i := 0; i < 30; i++ {
+			batch = append(batch, uint64(i))
+		}
+		pushMany(t, q, 1, batch...)
+
+		s.Schedule(t.Context())
+		<-started
+		s.Wait(q.ID())
+		for i := 0; i < 30; i++ {
+			require.Equal(t, 1, called[uint64(i)], "task %d should have been executed once", i)
+		}
+
+		err := q.Close()
+		require.NoError(t, err)
+	})
+
+	t.Run("transient error", func(t *testing.T) {
+		s := makeScheduler(t, 1)
+		s.ScheduleInterval = 200 * time.Millisecond
+		s.RetryInterval = 100 * time.Millisecond
+		s.Start()
+
+		called := make(map[uint64]int)
+
+		started := make(chan struct{})
+		e := mockTaskDecoder{
+			execFn: func(ctx context.Context, t *mockTask) error {
+				if t.key == 0 {
+					close(started)
+				}
+
+				called[t.key]++
+				if t.key == 3 && called[t.key] < 3 {
+					return enterrors.NewNotEnoughMemory("transient OOM")
+				}
+
+				return nil
+			},
+		}
+
+		q := makeQueue(t, s, &e)
+
+		var batch []uint64
+		for i := 0; i < 30; i++ {
+			batch = append(batch, uint64(i))
+		}
+		pushMany(t, q, 1, batch...)
+
+		s.Schedule(t.Context())
+		<-started
+		s.Wait(q.ID())
+
+		for i := 0; i < 30; i++ {
+			if i == 3 {
+				require.Equal(t, 3, called[uint64(i)])
+				continue
+			}
+
+			require.Equal(t, 1, called[uint64(i)], "task %d should have been executed once", i)
+		}
+
+		err := q.Close()
+		require.NoError(t, err)
+	})
+
+	t.Run("permanent error", func(t *testing.T) {
+		s := makeScheduler(t, 1)
+		s.ScheduleInterval = 200 * time.Millisecond
+		s.RetryInterval = 100 * time.Millisecond
+		s.Start()
+
+		called := make(map[uint64]int)
+
+		started := make(chan struct{})
+		e := mockTaskDecoder{
+			execFn: func(ctx context.Context, t *mockTask) error {
+				if t.key == 0 {
+					close(started)
+				}
+
+				called[t.key]++
+				if t.key == 3 {
+					return common.ErrWrongDimensions
+				}
+
+				return nil
+			},
+		}
+
+		q := makeQueue(t, s, &e)
+
+		var batch []uint64
+		for i := 0; i < 30; i++ {
+			batch = append(batch, uint64(i))
+		}
+		pushMany(t, q, 1, batch...)
+
+		s.Schedule(t.Context())
+		<-started
+		s.Wait(q.ID())
+
+		for i := 0; i < 30; i++ {
+			require.Equal(t, 1, called[uint64(i)], "task %d should have been executed once", i)
+		}
+
+		err := q.Close()
+		require.NoError(t, err)
+	})
+
+	t.Run("should use any available worker", func(t *testing.T) {
+		s := makeScheduler(t, 3 /* workers */)
+		s.Start()
+
+		ch1, e1 := streamExecutor()
+		q1 := makeQueue(t, s, e1)
+		q1.w.maxSize = 1000 // about 75 records per chunk
+		ch2, e2 := streamExecutor()
+		q2 := makeQueue(t, s, e2)
+		q2.w.maxSize = 1000
+
+		// q1 uses only one worker
+		for range 100 {
+			pushMany(t, q1, 1, 1, 1, 1) // 1 partition
+		}
+		// q2 uses all
+		for range 100 {
+			pushMany(t, q2, 1, 3, 4, 5) // 3 partitions
+		}
+
+		// do not read from ch1 yet to simulate a busy worker.
+
+		// instead read from ch2 first.
+		res := make([]uint64, 300)
+		for i := range 300 {
+			res[i] = <-ch2
+		}
+		slices.Sort(res)
+		for i, v := range res {
+			if i < 100 {
+				require.EqualValues(t, 3, v)
+			} else if i < 200 {
+				require.EqualValues(t, 4, v)
+			} else {
+				require.EqualValues(t, 5, v)
+			}
+		}
+
+		// now read from ch1
+		for range 300 {
+			require.EqualValues(t, 1, <-ch1)
+		}
+
+		err := q1.Close()
+		require.NoError(t, err)
+		err = q2.Close()
+		require.NoError(t, err)
+	})
+
+	t.Run("notify scheduler when batch is done", func(t *testing.T) {
+		s := makeScheduler(t, 3 /* workers */)
+		s.ScheduleInterval = 10 * time.Minute // use a long interval to ensure we rely on the done notification
+		s.Start()
+
+		ch, e := streamExecutor()
+		q := makeQueue(t, s, e)
+		q.w.maxSize = 100 // about 8 records per chunk
+		q.staleTimeout = 0
+
+		for i := range 100 {
+			pushMany(t, q, 1, uint64(i))
+		}
+
+		s.triggerSchedule()
+
+		tm := time.After(30 * time.Second)
+		values := make([]uint64, 0, 100)
+		for range 100 {
+			select {
+			case v := <-ch:
+				values = append(values, v)
+			case <-tm:
+				t.Fatal("timeout waiting for tasks to be processed")
+			}
+		}
+
+		slices.Sort(values)
+		for i, v := range values {
+			require.EqualValues(t, i, v)
+		}
+
+		err := q.Close()
+		require.NoError(t, err)
+	})
 }
 
 func makeScheduler(t testing.TB, workers ...int) *Scheduler {
@@ -230,18 +456,20 @@ func makeScheduler(t testing.TB, workers ...int) *Scheduler {
 		Logger:           logger,
 		Workers:          w,
 		ScheduleInterval: 50 * time.Millisecond,
+		RetryInterval:    100 * time.Millisecond,
 	})
 }
 
-func makeQueueSize(t *testing.T, s *Scheduler, decoder TaskDecoder, chunkSize uint64) *DiskQueue {
+var queueIDCounter atomic.Int32
+
+func makeQueueWith(t *testing.T, s *Scheduler, decoder TaskDecoder, chunkSize uint64, dir string) *DiskQueue {
 	t.Helper()
 
 	logger := logrus.New()
 	logger.SetLevel(logrus.DebugLevel)
 
-	dir := t.TempDir()
 	q, err := NewDiskQueue(DiskQueueOptions{
-		ID:           "test_queue",
+		ID:           fmt.Sprintf("test_queue_%d", queueIDCounter.Add(1)),
 		Scheduler:    s,
 		Logger:       newTestLogger(),
 		Dir:          dir,
@@ -257,6 +485,10 @@ func makeQueueSize(t *testing.T, s *Scheduler, decoder TaskDecoder, chunkSize ui
 	s.RegisterQueue(q)
 
 	return q
+}
+
+func makeQueueSize(t *testing.T, s *Scheduler, decoder TaskDecoder, chunkSize uint64) *DiskQueue {
+	return makeQueueWith(t, s, decoder, chunkSize, t.TempDir())
 }
 
 func makeQueue(t *testing.T, s *Scheduler, decoder TaskDecoder) *DiskQueue {

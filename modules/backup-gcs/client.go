@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -12,6 +12,7 @@
 package modstggcs
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -24,12 +25,13 @@ import (
 	"cloud.google.com/go/storage"
 	"github.com/googleapis/gax-go/v2"
 	"github.com/pkg/errors"
-	"github.com/weaviate/weaviate/entities/backup"
-	ubak "github.com/weaviate/weaviate/usecases/backup"
-	"github.com/weaviate/weaviate/usecases/monitoring"
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/iterator"
 	"google.golang.org/api/option"
+
+	"github.com/weaviate/weaviate/entities/backup"
+	ubak "github.com/weaviate/weaviate/usecases/backup"
+	"github.com/weaviate/weaviate/usecases/monitoring"
 )
 
 type gcsClient struct {
@@ -89,12 +91,15 @@ func (g *gcsClient) getObject(ctx context.Context, bucket *storage.BucketHandle,
 		return nil, errors.Wrapf(err, "new reader: %v", objectName)
 	}
 	defer reader.Close()
-	// Read file contents
-	content, err := io.ReadAll(reader)
+
+	// Read file contents using io.Copy for better memory management
+	var buf bytes.Buffer
+	_, err = io.Copy(&buf, reader)
 	if err != nil {
 		return nil, errors.Wrapf(err, "read object: %v", objectName)
 	}
 
+	content := buf.Bytes()
 	metric, err := monitoring.GetMetrics().BackupRestoreDataTransferred.GetMetricWithLabelValues(Name, "class")
 	if err == nil {
 		metric.Add(float64(len(content)))
@@ -118,12 +123,14 @@ func (g *gcsClient) AllBackups(ctx context.Context) ([]*backup.DistributedBackup
 	if err != nil {
 		return nil, fmt.Errorf("find bucket: %w", err)
 	}
-	if bucket == nil {
-		return nil, nil
-	}
 
-	iter := bucket.Objects(ctx, &storage.Query{Prefix: g.config.BackupPath, MatchGlob: "*json"})
+	iter := bucket.Objects(ctx, &storage.Query{Prefix: g.config.BackupPath, MatchGlob: "**/" + ubak.GlobalBackupFile})
 	for {
+		// Check context before each iteration
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
 		next, err := iter.Next()
 		if errors.Is(err, iterator.Done) {
 			break
@@ -131,17 +138,21 @@ func (g *gcsClient) AllBackups(ctx context.Context) ([]*backup.DistributedBackup
 		if err != nil {
 			return nil, fmt.Errorf("get next object: %w", err)
 		}
-		if strings.Contains(next.Name, ubak.GlobalBackupFile) {
-			contents, err := g.getObject(ctx, bucket, next.Name)
-			if err != nil {
-				return nil, fmt.Errorf("read object %q: %w", next.Name, err)
-			}
-			var desc backup.DistributedBackupDescriptor
-			if err := json.Unmarshal(contents, &desc); err != nil {
-				return nil, fmt.Errorf("unmarshal object %q: %w", next.Name, err)
-			}
-			meta = append(meta, &desc)
+
+		// mostly needed for testing on the emulator
+		if !strings.HasSuffix(next.Name, ubak.GlobalBackupFile) {
+			continue
 		}
+
+		contents, err := g.getObject(ctx, bucket, next.Name)
+		if err != nil {
+			return nil, fmt.Errorf("read object %q: %w", next.Name, err)
+		}
+		var desc backup.DistributedBackupDescriptor
+		if err := json.Unmarshal(contents, &desc); err != nil {
+			return nil, fmt.Errorf("unmarshal object %q: %w", next.Name, err)
+		}
+		meta = append(meta, &desc)
 	}
 
 	return meta, nil
@@ -316,15 +327,15 @@ func (g *gcsClient) Write(ctx context.Context, backupID, key, overrideBucket, ov
 	writer.ContentType = "application/octet-stream"
 	writer.Metadata = map[string]string{"backup-id": backupID}
 
-	// if we return early make sure writer is closed
-	defer func() {
-		writer.Close()
-	}()
-
 	// copy
 	written, err := io.Copy(writer, r)
 	if err != nil {
+		writer.Close() // ignore error here as copy already failed
 		return 0, fmt.Errorf("io.copy for gcs write %q: %w", path, err)
+	}
+
+	if err := writer.Close(); err != nil {
+		return 0, fmt.Errorf("close writer for gcs write %q: %w", path, err)
 	}
 
 	if metric, err := monitoring.GetMetrics().BackupStoreDataTransferred.
@@ -350,7 +361,7 @@ func (g *gcsClient) Read(ctx context.Context, backupID, key, overrideBucket, ove
 	path := g.makeObjectName(overridePath, []string{backupID, key})
 	rc, err := bucket.Object(path).NewReader(ctx)
 	if err != nil {
-		err = fmt.Errorf("create reader %s: %v", path, err)
+		err = fmt.Errorf("create reader %s: %w", path, err)
 		if errors.Is(err, storage.ErrObjectNotExist) {
 			err = backup.NewErrNotFound(err)
 		}

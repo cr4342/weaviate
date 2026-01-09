@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -29,13 +29,12 @@ import (
 func Test_Traverser_Aggregate(t *testing.T) {
 	principal := &models.Principal{}
 	logger, _ := test.NewNullLogger()
-	locks := &fakeLocks{}
 	authorizer := mocks.NewMockAuthorizer()
 	vectorRepo := &fakeVectorRepo{}
 	explorer := &fakeExplorer{}
 	schemaGetter := &fakeSchemaGetter{aggregateTestSchema}
 
-	traverser := NewTraverser(&config.WeaviateConfig{}, locks, logger, authorizer,
+	traverser := NewTraverser(&config.WeaviateConfig{}, logger, authorizer,
 		vectorRepo, explorer, schemaGetter, nil, nil, -1)
 
 	t.Run("with aggregation only", func(t *testing.T) {
@@ -329,7 +328,6 @@ func Test_Traverser_Aggregate(t *testing.T) {
 		res, err := traverser.Aggregate(context.Background(), principal, &params)
 		require.Nil(t, err)
 		assert.Equal(t, &agg, res)
-		t.Logf("res: %+v", res)
 	})
 }
 

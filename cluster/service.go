@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -13,17 +13,34 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/cenkalti/backoff/v4"
 	"github.com/hashicorp/raft"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/sirupsen/logrus"
+
 	"github.com/weaviate/weaviate/cluster/bootstrap"
+	"github.com/weaviate/weaviate/cluster/fsm"
+	"github.com/weaviate/weaviate/cluster/replication"
+	"github.com/weaviate/weaviate/cluster/replication/metrics"
 	"github.com/weaviate/weaviate/cluster/resolver"
 	"github.com/weaviate/weaviate/cluster/rpc"
 	"github.com/weaviate/weaviate/cluster/schema"
 	enterrors "github.com/weaviate/weaviate/entities/errors"
+	"github.com/weaviate/weaviate/usecases/auth/authorization"
+	"github.com/weaviate/weaviate/usecases/monitoring"
+)
+
+const (
+	// TODO: consider exposing these as settings
+	shardReplicationEngineBufferSize = 16
+	fsmOpProducerPollingInterval     = 5 * time.Second
+	replicationEngineShutdownTimeout = 20 * time.Second
+	replicationOperationTimeout      = 24 * time.Hour
+	catchUpInterval                  = 5 * time.Second
 )
 
 // Service class serves as the primary entry point for the Raft layer, managing and coordinating
@@ -31,52 +48,101 @@ import (
 type Service struct {
 	*Raft
 
-	raftAddr string
-	config   *Config
+	replicationEngine *replication.ShardReplicationEngine
+	raftAddr          string
+	config            *Config
 
 	rpcClient *rpc.Client
 	rpcServer *rpc.Server
 	logger    *logrus.Logger
 
 	// closing channels
-	closeBootstrapper chan struct{}
-	closeWaitForDB    chan struct{}
+	cancelReplicationEngine context.CancelFunc
+	closeBootstrapper       chan struct{}
+	closeOnFSMCaughtUp      chan struct{}
+	closeWaitForDB          chan struct{}
 }
 
 // New returns a Service configured with cfg. The service will initialize internals gRPC api & clients to other cluster
 // nodes.
 // Raft store will be initialized and ready to be started. To start the service call Open().
-func New(cfg Config) *Service {
-	rpcListenAddress := fmt.Sprintf("%s:%d", cfg.Host, cfg.RPCPort)
-	// When using FQDN lookup we might want to advertise a different IP than the one we'll be listening on.
-	// This address is then sent to raft peers as the address this node listen on.
-	// This address needs to proxy/forward to that node (think static ip for a service)
-	// This is necessary to ensure that the FQDN ip will be stored in the raft logs.
-	raftAdvertisedAddress := fmt.Sprintf("%s:%d", cfg.Host, cfg.RaftPort)
-	if cfg.EnableFQDNResolver {
-		addr := resolver.NewFQDN(resolver.FQDNConfig{
-			// We don't need to specify more config as we are only using that resolver to resolve a node id to an IP
-			// overriding the default resolver using memberlist.
-			TLD: cfg.FQDNResolverTLD,
-		}).NodeAddress(cfg.NodeID)
-		if addr != "" {
-			raftAdvertisedAddress = addr
-		} else {
-			cfg.Logger.Warnf("raft fqdn lookup configured but unable to resolve node %s to an IP, fallbacking to %s", cfg.NodeID, raftAdvertisedAddress)
-		}
-	}
-	cl := rpc.NewClient(resolver.NewRpc(cfg.IsLocalHost, cfg.RPCPort), cfg.RaftRPCMessageMaxSize, cfg.SentryEnabled, cfg.Logger)
-	fsm := NewFSM(cfg)
-	raft := NewRaft(cfg.NodeSelector, &fsm, cl)
+func New(cfg Config, authZController authorization.Controller, snapshotter fsm.Snapshotter, svrMetrics *monitoring.GRPCServerMetrics) *Service {
+	client := rpc.NewClient(resolver.NewRpc(cfg.IsLocalHost, cfg.RPCPort), cfg.RaftRPCMessageMaxSize, cfg.SentryEnabled, cfg.Logger)
+
+	fsm := NewFSM(cfg, authZController, snapshotter, prometheus.DefaultRegisterer)
+	raft := NewRaft(cfg.NodeSelector, &fsm, client)
+	fsmOpProducer := replication.NewFSMOpProducer(
+		cfg.Logger,
+		fsm.replicationManager.GetReplicationFSM(),
+		fsmOpProducerPollingInterval,
+		cfg.NodeSelector.LocalName(),
+	)
+	replicaCopyOpConsumer := replication.NewCopyOpConsumer(
+		cfg.Logger,
+		raft,
+		cfg.ReplicaCopier,
+		cfg.NodeSelector.LocalName(),
+		&backoff.StopBackOff{},
+		replication.NewOpsCache(),
+		replicationOperationTimeout,
+		cfg.ReplicationEngineMaxWorkers,
+		cfg.ReplicaMovementMinimumAsyncWait,
+		metrics.NewReplicationEngineOpsCallbacks(prometheus.DefaultRegisterer),
+		raft.SchemaReader(),
+	)
+	replicationEngine := replication.NewShardReplicationEngine(
+		cfg.Logger,
+		cfg.NodeSelector.LocalName(),
+		fsmOpProducer,
+		replicaCopyOpConsumer,
+		shardReplicationEngineBufferSize,
+		cfg.ReplicationEngineMaxWorkers,
+		replicationEngineShutdownTimeout,
+		metrics.NewReplicationEngineCallbacks(prometheus.DefaultRegisterer),
+	)
+	svr := rpc.NewServer(&fsm, raft, fmt.Sprintf("%s:%d", cfg.BindAddr, cfg.RPCPort), cfg.RaftRPCMessageMaxSize, cfg.SentryEnabled, svrMetrics, cfg.Logger)
+
 	return &Service{
-		Raft:              raft,
-		raftAddr:          raftAdvertisedAddress,
-		config:            &cfg,
-		rpcClient:         cl,
-		rpcServer:         rpc.NewServer(&fsm, raft, rpcListenAddress, cfg.Logger, cfg.RaftRPCMessageMaxSize, cfg.SentryEnabled),
-		logger:            cfg.Logger,
-		closeBootstrapper: make(chan struct{}),
-		closeWaitForDB:    make(chan struct{}),
+		Raft:               raft,
+		replicationEngine:  replicationEngine,
+		raftAddr:           fmt.Sprintf("%s:%d", cfg.Host, cfg.RaftPort),
+		config:             &cfg,
+		rpcClient:          client,
+		rpcServer:          svr,
+		logger:             cfg.Logger,
+		closeBootstrapper:  make(chan struct{}),
+		closeOnFSMCaughtUp: make(chan struct{}),
+		closeWaitForDB:     make(chan struct{}),
+	}
+}
+
+func (c *Service) onFSMCaughtUp(ctx context.Context) {
+	if !c.config.ReplicaMovementEnabled {
+		return
+	}
+
+	ticker := time.NewTicker(catchUpInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.closeOnFSMCaughtUp:
+			return
+		case <-ticker.C:
+			if c.Raft.store.FSMHasCaughtUp() {
+				c.logger.Infof("Metadata FSM reported caught up, starting replication engine")
+				engineCtx, engineCancel := context.WithCancel(ctx)
+				c.cancelReplicationEngine = engineCancel
+				enterrors.GoWrapper(func() {
+					// The context is cancelled by the engine itself when it is stopped
+					if err := c.replicationEngine.Start(engineCtx); err != nil {
+						if !errors.Is(err, context.Canceled) {
+							c.logger.WithError(err).Error("replication engine failed to start after FSM caught up")
+						}
+					}
+				}, c.logger)
+				return
+			}
+		}
 	}
 }
 
@@ -90,16 +156,6 @@ func (c *Service) Open(ctx context.Context, db schema.Indexer) error {
 
 	if err := c.Raft.Open(ctx, db); err != nil {
 		return fmt.Errorf("open raft store: %w", err)
-	}
-
-	// If FQDN resolver is enabled make sure we're also using it for the bootstrapping process
-	nodeToAddressResolver := c.config.NodeToAddressResolver
-	if c.config.EnableFQDNResolver {
-		nodeToAddressResolver = resolver.NewFQDN(resolver.FQDNConfig{
-			// We don't need to specify more config as we are only using that resolver to resolve a node id to an IP
-			// overriding the default resolver using memberlist.
-			TLD: c.config.FQDNResolverTLD,
-		})
 	}
 
 	hasState, err := raft.HasExistingState(c.Raft.store.logCache, c.Raft.store.logStore, c.Raft.store.snapshotStore)
@@ -117,12 +173,12 @@ func (c *Service) Open(ctx context.Context, db schema.Indexer) error {
 	if hasState {
 		joiner := bootstrap.NewJoiner(c.rpcClient, c.config.NodeID, c.raftAddr, c.config.Voter)
 		err = backoff.Retry(func() error {
-			joinNodes := bootstrap.ResolveRemoteNodes(nodeToAddressResolver, c.config.NodeNameToPortMap)
+			joinNodes := bootstrap.ResolveRemoteNodes(c.config.NodeSelector, c.config.NodeNameToPortMap)
 			_, err := joiner.Do(bootstrapCtx, c.logger, joinNodes)
 			return err
 		}, backoff.WithContext(backoff.NewConstantBackOff(1*time.Second), bootstrapCtx))
 		if err != nil {
-			return fmt.Errorf("could not join raft join list: %w. Weaviate detected this node to have state stored. If the DB is still loading up we will hit this timeout. You can try increasing/setting RAFT_BOOTSTRAP_TIMEOUT env variable to a higher value.", err)
+			return fmt.Errorf("could not join raft join list: %w. Weaviate detected this node to have state stored. If the DB is still loading up we will hit this timeout. You can try increasing/setting RAFT_BOOTSTRAP_TIMEOUT env variable to a higher value", err)
 		}
 	} else {
 		bs := bootstrap.NewBootstrapper(
@@ -130,7 +186,7 @@ func (c *Service) Open(ctx context.Context, db schema.Indexer) error {
 			c.config.NodeID,
 			c.raftAddr,
 			c.config.Voter,
-			nodeToAddressResolver,
+			c.config.NodeSelector,
 			c.Raft.Ready,
 		)
 		if err := bs.Do(
@@ -146,6 +202,9 @@ func (c *Service) Open(ctx context.Context, db schema.Indexer) error {
 		return fmt.Errorf("restore database: %w", err)
 	}
 
+	enterrors.GoWrapper(func() {
+		c.onFSMCaughtUp(ctx)
+	}, c.logger)
 	return nil
 }
 
@@ -155,7 +214,16 @@ func (c *Service) Close(ctx context.Context) error {
 	enterrors.GoWrapper(func() {
 		c.closeBootstrapper <- struct{}{}
 		c.closeWaitForDB <- struct{}{}
+		c.closeOnFSMCaughtUp <- struct{}{}
 	}, c.logger)
+
+	if c.config.ReplicaMovementEnabled {
+		c.logger.Info("closing replication engine ...")
+		if c.cancelReplicationEngine != nil {
+			c.cancelReplicationEngine()
+		}
+		c.replicationEngine.Stop()
+	}
 
 	c.logger.Info("closing raft FSM store ...")
 	if err := c.Raft.Close(ctx); err != nil {

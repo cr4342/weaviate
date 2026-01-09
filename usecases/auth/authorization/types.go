@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -15,7 +15,10 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/weaviate/weaviate/usecases/auth/authentication"
+
 	"github.com/go-openapi/strfmt"
+
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema"
 	"github.com/weaviate/weaviate/entities/verbosity"
@@ -30,16 +33,26 @@ const (
 	UPDATE = "U"
 	// DELETE Represents the action to delete a resource.
 	DELETE = "D"
+
+	ROLE_SCOPE_ALL   = "ALL"
+	ROLE_SCOPE_MATCH = "MATCH"
+
+	USER_AND_GROUP_ASSIGN_AND_REVOKE = "A"
 )
 
 const (
-	UsersDomain   = "users"
-	RolesDomain   = "roles"
-	ClusterDomain = "cluster"
-	NodesDomain   = "nodes"
-	BackupsDomain = "backups"
-	SchemaDomain  = "schema"
-	DataDomain    = "data"
+	GroupsDomain      = "groups"
+	UsersDomain       = "users"
+	RolesDomain       = "roles"
+	ClusterDomain     = "cluster"
+	NodesDomain       = "nodes"
+	BackupsDomain     = "backups"
+	SchemaDomain      = "schema"
+	CollectionsDomain = "collections"
+	TenantsDomain     = "tenants"
+	DataDomain        = "data"
+	ReplicateDomain   = "replicate"
+	AliasesDomain     = "aliases"
 )
 
 var (
@@ -53,16 +66,35 @@ var (
 		Tenant:     All,
 		Object:     All,
 	}
+	AllTenants = &models.PermissionTenants{
+		Collection: All,
+		Tenant:     All,
+	}
 	AllNodes = &models.PermissionNodes{
 		Verbosity:  String(verbosity.OutputVerbose),
 		Collection: All,
 	}
+	AllOIDCGroups = &models.PermissionGroups{
+		Group:     All,
+		GroupType: models.GroupTypeOidc,
+	}
 	AllRoles = &models.PermissionRoles{
-		Role: All,
+		Role:  All,
+		Scope: String(models.PermissionRolesScopeAll),
+	}
+	AllUsers = &models.PermissionUsers{
+		Users: All,
 	}
 	AllCollections = &models.PermissionCollections{
 		Collection: All,
-		Tenant:     All,
+	}
+	AllReplicate = &models.PermissionReplicate{
+		Collection: All,
+		Shard:      All,
+	}
+	AllAliases = &models.PermissionAliases{
+		Collection: All,
+		Alias:      All,
 	}
 
 	ComponentName = "RBAC"
@@ -70,71 +102,128 @@ var (
 	// Note:  if a new action added, don't forget to add it to availableWeaviateActions
 	// to be added to built in roles
 	// any action has to contain of `{verb}_{domain}` verb: CREATE, READ, UPDATE, DELETE domain: roles, users, cluster, collections, data
-	ManageRoles = "manage_roles"
 	ReadRoles   = "read_roles"
-	ManageUsers = "manage_users"
+	CreateRoles = "create_roles"
+	UpdateRoles = "update_roles"
+	DeleteRoles = "delete_roles"
+
 	ReadCluster = "read_cluster"
 	ReadNodes   = "read_nodes"
 
+	AssignAndRevokeGroups = "assign_and_revoke_groups"
+	ReadGroups            = "read_groups"
+
+	AssignAndRevokeUsers = "assign_and_revoke_users"
+	CreateUsers          = "create_users"
+	ReadUsers            = "read_users"
+	UpdateUsers          = "update_users"
+	DeleteUsers          = "delete_users"
+
 	ManageBackups = "manage_backups"
 
-	ManageCollections = "manage_collections"
 	CreateCollections = "create_collections"
 	ReadCollections   = "read_collections"
 	UpdateCollections = "update_collections"
 	DeleteCollections = "delete_collections"
 
-	ManageData = "manage_data"
 	CreateData = "create_data"
 	ReadData   = "read_data"
 	UpdateData = "update_data"
 	DeleteData = "delete_data"
 
+	CreateTenants = "create_tenants"
+	ReadTenants   = "read_tenants"
+	UpdateTenants = "update_tenants"
+	DeleteTenants = "delete_tenants"
+
+	CreateReplicate = "create_replicate"
+	ReadReplicate   = "read_replicate"
+	UpdateReplicate = "update_replicate"
+	DeleteReplicate = "delete_replicate"
+
+	CreateAliases = "create_aliases"
+	ReadAliases   = "read_aliases"
+	UpdateAliases = "update_aliases"
+	DeleteAliases = "delete_aliases"
+
 	availableWeaviateActions = []string{
 		// Roles domain
-		ManageRoles,
+		CreateRoles,
 		ReadRoles,
+		UpdateRoles,
+		DeleteRoles,
 
 		// Backups domain
 		ManageBackups,
 
 		// Users domain
-		ManageUsers,
+		AssignAndRevokeUsers,
+		CreateUsers,
+		ReadUsers,
+		UpdateUsers,
+		DeleteUsers,
 
 		// Cluster domain
 		ReadCluster,
+
+		// Groups domain
+		AssignAndRevokeGroups,
+		ReadGroups,
 
 		// Nodes domain
 		ReadNodes,
 
 		// Collections domain
-		ManageCollections,
 		CreateCollections,
 		ReadCollections,
 		UpdateCollections,
 		DeleteCollections,
 
 		// Data domain
-		ManageData,
 		CreateData,
 		ReadData,
 		UpdateData,
 		DeleteData,
+
+		// Tenant domain
+		CreateTenants,
+		ReadTenants,
+		UpdateTenants,
+		DeleteTenants,
+
+		// Replicate domain
+		CreateReplicate,
+		ReadReplicate,
+		UpdateReplicate,
+		DeleteReplicate,
+
+		// Aliases domain
+		CreateAliases,
+		ReadAliases,
+		UpdateAliases,
+		DeleteAliases,
 	}
 )
 
 var (
-	Viewer       = "viewer"
-	Admin        = "admin"
-	BuiltInRoles = []string{Viewer, Admin}
+	// build-in roles that can be assigned via API
+	Viewer = "viewer"
+	Admin  = "admin"
+	// build-in roles that can be assigned via env vars and cannot be changed via APIS
+	Root         = "root"
+	ReadOnly     = "read-only"
+	BuiltInRoles = []string{Viewer, Admin, Root, ReadOnly}
 
 	// viewer : can view everything , roles, users, schema, data
 	// editor : can create/read/update everything , roles, users, schema, data
 	// Admin : aka basically super Admin or root
 	BuiltInPermissions = map[string][]*models.Permission{
-		Viewer: viewerPermissions(),
-		Admin:  adminPermissions(),
+		Viewer:   viewerPermissions(),
+		Admin:    adminPermissions(),
+		Root:     adminPermissions(),
+		ReadOnly: viewerPermissions(),
 	}
+	EnvVarRoles = []string{ReadOnly, Root}
 )
 
 type Policy struct {
@@ -174,6 +263,31 @@ func Nodes(verbosity string, classes ...string) []string {
 		} else {
 			resources[idx] = nodes(verbosity, classes[idx])
 		}
+	}
+
+	return resources
+}
+
+// Groups generates a list of user resource strings based on the provided group names.
+// If no group names are provided, it returns a default user resource string "groups/*".
+//
+// Parameters:
+//
+//	groups - A variadic parameter representing the group names.
+//
+// Returns:
+//
+//	A slice of strings where each string is a formatted user resource string.
+func Groups(groupType authentication.AuthType, groups ...string) []string {
+	if len(groups) == 0 || (len(groups) == 1 && (groups[0] == "" || groups[0] == "*")) {
+		return []string{
+			fmt.Sprintf("%s/%s/*", GroupsDomain, groupType),
+		}
+	}
+
+	resources := make([]string, len(groups))
+	for idx := range groups {
+		resources[idx] = fmt.Sprintf("%s/%s/%s", GroupsDomain, groupType, groups[idx])
 	}
 
 	return resources
@@ -244,15 +358,39 @@ func CollectionsMetadata(classes ...string) []string {
 	classes = schema.UppercaseClassesNames(classes...)
 
 	if len(classes) == 0 || (len(classes) == 1 && (classes[0] == "" || classes[0] == "*")) {
-		return []string{fmt.Sprintf("%s/collections/*/shards/*", SchemaDomain)}
+		return []string{fmt.Sprintf("%s/collections/*/shards/#", SchemaDomain)}
 	}
 
 	resources := make([]string, len(classes))
 	for idx := range classes {
 		if classes[idx] == "" {
-			resources[idx] = fmt.Sprintf("%s/collections/*/shards/*", SchemaDomain)
+			resources[idx] = fmt.Sprintf("%s/collections/*/shards/#", SchemaDomain)
 		} else {
-			resources[idx] = fmt.Sprintf("%s/collections/%s/shards/*", SchemaDomain, classes[idx])
+			resources[idx] = fmt.Sprintf("%s/collections/%s/shards/#", SchemaDomain, classes[idx])
+		}
+	}
+
+	return resources
+}
+
+func Aliases(class string, aliases ...string) []string {
+	class = schema.UppercaseClassName(class)
+	aliases = schema.UppercaseClassesNames(aliases...)
+
+	if class == "" {
+		class = "*"
+	}
+
+	if len(aliases) == 0 || (len(aliases) == 1 && (aliases[0] == "" || aliases[0] == "*")) {
+		return []string{fmt.Sprintf("%s/collections/%s/aliases/*", AliasesDomain, class)}
+	}
+
+	resources := make([]string, len(aliases))
+	for idx := range aliases {
+		if aliases[idx] == "" {
+			resources[idx] = fmt.Sprintf("%s/collections/%s/aliases/*", AliasesDomain, class)
+		} else {
+			resources[idx] = fmt.Sprintf("%s/collections/%s/aliases/%s", AliasesDomain, class, aliases[idx])
 		}
 	}
 
@@ -285,7 +423,7 @@ func Collections(classes ...string) []string {
 //
 // Parameters:
 //   - class: The class name for the resource. If empty, defaults to "*".
-//   - shards: A variadic list of shard names. If empty, a wildcard is used.
+//   - shards: A variadic list of shard names. If empty, it will replace it with '#' to mark it as collection only check
 //
 // Returns:
 //
@@ -380,6 +518,34 @@ func Backups(classes ...string) []string {
 	return resources
 }
 
+// Replications generates a replication resource string for a given class and shard.
+//
+// Parameters:
+//   - class: The class name for the resource. If empty, defaults to "*".
+//   - shard: The shard name for the resource. If empty, defaults to "*".
+//
+// Returns:
+//
+//	A slice of strings representing the resource paths for the given class and shards.
+func Replications(class, shard string) string {
+	class = schema.UppercaseClassName(class)
+	if class == "" {
+		class = "*"
+	}
+	if shard == "" {
+		shard = "*"
+	}
+	return fmt.Sprintf("%s/collections/%s/shards/%s", ReplicateDomain, class, shard)
+}
+
+// WildcardPath returns the appropriate wildcard path based on the domain and original resource path.
+// The domain is expected to be the first part of the resource path.
+func WildcardPath(resource string) string {
+	parts := strings.Split(resource, "/")
+	parts[len(parts)-1] = "*"
+	return strings.Join(parts, "/")
+}
+
 func String(s string) *string {
 	return &s
 }
@@ -399,6 +565,10 @@ func viewerPermissions() []*models.Permission {
 			Nodes:       AllNodes,
 			Roles:       AllRoles,
 			Collections: AllCollections,
+			Tenants:     AllTenants,
+			Users:       AllUsers,
+			Aliases:     AllAliases,
+			Groups:      AllOIDCGroups,
 		})
 	}
 
@@ -417,8 +587,20 @@ func adminPermissions() []*models.Permission {
 			Nodes:       AllNodes,
 			Roles:       AllRoles,
 			Collections: AllCollections,
+			Tenants:     AllTenants,
+			Users:       AllUsers,
+			Aliases:     AllAliases,
+			Groups:      AllOIDCGroups,
 		})
 	}
 
 	return perms
+}
+
+func VerbWithScope(verb, scope string) string {
+	if strings.Contains(verb, "_") {
+		return verb
+	}
+
+	return fmt.Sprintf("%s_%s", verb, scope)
 }

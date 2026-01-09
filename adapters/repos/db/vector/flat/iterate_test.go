@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -37,9 +37,10 @@ func createTestIndex(t *testing.T) *flat {
 	require.NoError(t, err)
 
 	index, err := New(Config{
-		ID:               uuid.New().String(),
-		DistanceProvider: distancer,
-		RootPath:         dirName,
+		ID:                uuid.New().String(),
+		DistanceProvider:  distancer,
+		RootPath:          dirName,
+		MakeBucketOptions: lsmkv.MakeNoopBucketOptions,
 	}, flatent.UserConfig{
 		PQ: flatent.CompressionUserConfig{
 			Enabled: false,

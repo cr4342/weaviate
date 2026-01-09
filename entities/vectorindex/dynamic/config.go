@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -12,6 +12,7 @@
 package dynamic
 
 import (
+	"errors"
 	"fmt"
 
 	schemaConfig "github.com/weaviate/weaviate/entities/schema/config"
@@ -98,6 +99,10 @@ func ParseAndValidateConfig(input interface{}, isMultiVector bool) (schemaConfig
 			return uc, fmt.Errorf("invalid hnsw configuration")
 		}
 		uc.HnswUC = castedHnswUC
+		if uc.HnswUC.Multivector.Enabled {
+			return uc, fmt.Errorf("multi vector index is not supported for dynamic index")
+		}
+
 	}
 
 	flatConfig, ok := asMap["flat"]
@@ -117,4 +122,28 @@ func ParseAndValidateConfig(input interface{}, isMultiVector bool) (schemaConfig
 	uc.FlatUC = castedFlatUC
 
 	return uc, nil
+}
+
+func ParseDefaultQuantization(vectorIndexConfig schemaConfig.VectorIndexConfig, compression string) (schemaConfig.VectorIndexConfig, error) {
+	config := vectorIndexConfig.(UserConfig)
+	hnswConfig, errHnsw := hnsw.ParseDefaultQuantization(config.HnswUC, compression)
+	flatConfig, errFlat := flat.ParseDefaultQuantization(config.FlatUC, compression)
+
+	config.HnswUC = hnswConfig.(hnsw.UserConfig)
+	config.FlatUC = flatConfig.(flat.UserConfig)
+
+	var errs []error
+
+	if errHnsw != nil {
+		errs = append(errs, fmt.Errorf("error dynamic index: %w", errHnsw))
+	}
+	if errFlat != nil {
+		errs = append(errs, fmt.Errorf("error dynamic index: %w", errFlat))
+	}
+
+	if len(errs) == 0 {
+		return config, nil
+	}
+
+	return config, errors.Join(errs...)
 }

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -18,8 +18,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	wvt "github.com/weaviate/weaviate-go-client/v4/weaviate"
-	"github.com/weaviate/weaviate-go-client/v4/weaviate/graphql"
+	wvt "github.com/weaviate/weaviate-go-client/v5/weaviate"
+	"github.com/weaviate/weaviate-go-client/v5/weaviate/graphql"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema"
 )
@@ -60,7 +60,7 @@ func testAggregate(host string) func(t *testing.T) {
 			VectorConfig: map[string]models.VectorConfig{
 				"first": {
 					Vectorizer: map[string]interface{}{
-						"text2vec-contextionary": map[string]interface{}{
+						"text2vec-model2vec": map[string]interface{}{
 							"vectorizeClassName": false,
 							"properties":         []string{"first"},
 						},
@@ -69,7 +69,7 @@ func testAggregate(host string) func(t *testing.T) {
 				},
 				"second": {
 					Vectorizer: map[string]interface{}{
-						"text2vec-contextionary": map[string]interface{}{
+						"text2vec-model2vec": map[string]interface{}{
 							"vectorizeClassName": false,
 							"properties":         []string{"second"},
 						},

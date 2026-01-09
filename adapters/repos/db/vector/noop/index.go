@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -16,21 +16,27 @@ import (
 	"fmt"
 
 	"github.com/pkg/errors"
+
 	"github.com/weaviate/weaviate/adapters/repos/db/helpers"
 	"github.com/weaviate/weaviate/adapters/repos/db/vector/common"
-
-	"github.com/weaviate/weaviate/adapters/repos/db/vector/hnsw/distancer"
+	"github.com/weaviate/weaviate/adapters/repos/db/vector/compressionhelpers"
 	schemaConfig "github.com/weaviate/weaviate/entities/schema/config"
 	hnswconf "github.com/weaviate/weaviate/entities/vectorindex/hnsw"
 )
 
-type Index struct{}
+type Index struct {
+	AddFn      func(ctx context.Context, id uint64, vector []float32) error
+	AddBatchFn func(ctx context.Context, id []uint64, vector [][]float32) error
+}
 
 func NewIndex() *Index {
 	return &Index{}
 }
 
 func (i *Index) AddBatch(ctx context.Context, id []uint64, vector [][]float32) error {
+	if i.AddBatchFn != nil {
+		return i.AddBatchFn(ctx, id, vector)
+	}
 	// silently ignore
 	return nil
 }
@@ -41,6 +47,9 @@ func (i *Index) AddMultiBatch(ctx context.Context, docIds []uint64, vectors [][]
 }
 
 func (i *Index) Add(ctx context.Context, id uint64, vector []float32) error {
+	if i.AddFn != nil {
+		return i.AddFn(ctx, id, vector)
+	}
 	// silently ignore
 	return nil
 }
@@ -72,6 +81,10 @@ func (i *Index) SearchByVectorDistance(ctx context.Context, vector []float32, di
 	return nil, nil, errors.Errorf("cannot vector-search on a class not vector-indexed")
 }
 
+func (i *Index) SearchByMultiVectorDistance(ctx context.Context, vector [][]float32, dist float32, maxLimit int64, allow helpers.AllowList) ([]uint64, []float32, error) {
+	return nil, nil, errors.Errorf("cannot multi-vector-search on a class not vector-indexed")
+}
+
 func (i *Index) UpdateUserConfig(updated schemaConfig.VectorIndexConfig, callback func()) error {
 	callback()
 	switch t := updated.(type) {
@@ -94,7 +107,7 @@ func (i *Index) GetKeys(id uint64) (uint64, uint64, error) {
 	return 0, 0, errors.Errorf("cannot get keys from a class not vector-indexed")
 }
 
-func (i *Index) Drop(context.Context) error {
+func (i *Index) Drop(context.Context, bool) error {
 	// silently ignore
 	return nil
 }
@@ -123,25 +136,17 @@ func (i *Index) ValidateMultiBeforeInsert(vector [][]float32) error {
 	return nil
 }
 
-func (i *Index) PostStartup() {
+func (i *Index) PostStartup(ctx context.Context) {
 }
 
-func (i *Index) Dump(labels ...string) {
-}
-
-func (i *Index) DistanceBetweenVectors(x, y []float32) (float32, error) {
-	return 0, nil
-}
-
-func (i *Index) ContainsNode(id uint64) bool {
+func (i *Index) ContainsDoc(docID uint64) bool {
 	return false
 }
 
-func (i *Index) Iterate(fn func(id uint64) bool) {}
-
-func (i *Index) DistancerProvider() distancer.Provider {
-	return nil
+func (i *Index) Preload(id uint64, vector []float32) {
 }
+
+func (i *Index) Iterate(fn func(id uint64) bool) {}
 
 func (i *Index) ShouldCompress() (bool, int) {
 	return false, 0
@@ -171,12 +176,20 @@ func (i *Index) QueryVectorDistancer(queryVector []float32) common.QueryVectorDi
 	return common.QueryVectorDistancer{}
 }
 
-func (i *Index) Stats() (common.IndexStats, error) {
-	return &NoopStats{}, errors.New("Stats() is not implemented for noop index")
+func (i *Index) QueryMultiVectorDistancer(queryVector [][]float32) common.QueryVectorDistancer {
+	return common.QueryVectorDistancer{}
 }
 
-type NoopStats struct{}
-
-func (s *NoopStats) IndexType() common.IndexType {
+func (i *Index) Type() common.IndexType {
 	return common.IndexTypeNoop
+}
+
+func (i *Index) VectorStorageSize(_ context.Context) int64 {
+	// Noop index doesn't store vectors in memory, so return 0
+	return 0
+}
+
+func (i *Index) CompressionStats() compressionhelpers.CompressionStats {
+	// Noop index doesn't compress vectors
+	return compressionhelpers.UncompressedStats{}
 }

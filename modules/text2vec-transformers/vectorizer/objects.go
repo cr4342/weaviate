@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -16,7 +16,7 @@ import (
 
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/moduletools"
-	"github.com/weaviate/weaviate/modules/text2vec-transformers/ent"
+	"github.com/weaviate/weaviate/usecases/modulecomponents/clients/transformers"
 	objectsvectorizer "github.com/weaviate/weaviate/usecases/modulecomponents/vectorizer"
 )
 
@@ -34,9 +34,9 @@ func New(client Client) *Vectorizer {
 
 type Client interface {
 	VectorizeObject(ctx context.Context, input string,
-		cfg ent.VectorizationConfig) (*ent.VectorizationResult, error)
+		cfg transformers.VectorizationConfig) (*transformers.VectorizationResult, error)
 	VectorizeQuery(ctx context.Context, input string,
-		cfg ent.VectorizationConfig) (*ent.VectorizationResult, error)
+		cfg transformers.VectorizationConfig) (*transformers.VectorizationResult, error)
 }
 
 // IndexCheck returns whether a property of a class should be indexed
@@ -56,7 +56,11 @@ func (v *Vectorizer) Object(ctx context.Context, object *models.Object, cfg modu
 func (v *Vectorizer) object(ctx context.Context, object *models.Object, cfg moduletools.ClassConfig,
 ) ([]float32, error) {
 	icheck := NewClassSettings(cfg)
-	text := v.objectVectorizer.Texts(ctx, object, icheck)
+	text, isEmpty := v.objectVectorizer.Texts(ctx, object, icheck)
+	if isEmpty {
+		// don't vectorize empty text
+		return nil, nil
+	}
 	res, err := v.client.VectorizeObject(ctx, text, v.getVectorizationConfig(cfg))
 	if err != nil {
 		return nil, err

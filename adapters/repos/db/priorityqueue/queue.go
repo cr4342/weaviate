@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -132,6 +132,25 @@ func (q *Queue[T]) InsertWithValue(id uint64, distance float32, val T) int {
 		Value: val,
 	}
 	return q.insert(item)
+}
+
+// DeleteItem deletes item meeting predicate's conditions
+// TODO aliszka optimize?
+func (q *Queue[T]) DeleteItem(match func(item Item[T]) bool) bool {
+	for i := range q.items {
+		if match(q.items[i]) {
+			if i == 0 {
+				q.Pop()
+			} else {
+				last := q.Len() - 1
+				q.items[i] = q.items[last]
+				q.items = q.items[:last]
+				q.heapify(0)
+			}
+			return true
+		}
+	}
+	return false
 }
 
 func (q *Queue[T]) insert(item Item[T]) int {

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -13,6 +13,7 @@ package lsmkv
 
 import (
 	"bytes"
+	"time"
 
 	"github.com/pkg/errors"
 	"github.com/weaviate/weaviate/entities/lsmkv"
@@ -33,30 +34,50 @@ type innerCursorReplace interface {
 	seek([]byte) ([]byte, []byte, error)
 }
 
+type innerCursorReplaceAllKeys interface {
+	innerCursorReplace
+
+	firstWithAllKeys() (segmentReplaceNode, error)
+	nextWithAllKeys() (segmentReplaceNode, error)
+}
+
 type cursorStateReplace struct {
 	key   []byte
 	value []byte
 	err   error
 }
 
-// Cursor holds a RLock for the flushing state. It needs to be closed using the
-// .Close() methods or otherwise the lock will never be released
+// Cursor allows you to scan over all key-value pairs in the bucket. You can
+// start with the first element using .First() or seek to an arbitrary key
+// using .Seek(key). You have reached the end when no more keys are returned.
+//
+// During the lifetime of the cursor, you have a consistent view of the bucket.
+// It does not hold any locks to do so. It only holds the flushLock during
+// initialization. Nevertheless, it must be closed using the .Close() method,
+// as it holds references to underlying disk segments.
+//
+// There are no references to memtables, as their entire content is copied
+// during init time. This is also a potential limitation of a curors, the
+// initialization can be quite costly if memtables are large.
 func (b *Bucket) Cursor() *CursorReplace {
-	b.flushLock.RLock()
+	MustBeExpectedStrategy(b.strategy, StrategyReplace)
 
-	if b.strategy != StrategyReplace {
-		panic("Cursor() called on strategy other than 'replace'")
-	}
+	cursorOpenedAt := time.Now()
+	b.metrics.IncBucketOpenedCursorsByStrategy(b.strategy)
+	b.metrics.IncBucketOpenCursorsByStrategy(b.strategy)
+
+	b.flushLock.RLock()
+	defer b.flushLock.RUnlock()
 
 	innerCursors, unlockSegmentGroup := b.disk.newCursors()
 
-	// we have a flush-RLock, so we have the guarantee that the flushing state
-	// will not change for the lifetime of the cursor, thus there can only be two
-	// states: either a flushing memtable currently exists - or it doesn't
+	// we hold a flush-lock during initialzation, but we release it before
+	// returning to the caller. However, `*memtable.newCursor` creates a deep
+	// copy of the entire content, so this cursor will remain valid even after we
+	// release the lock
 	if b.flushing != nil {
 		innerCursors = append(innerCursors, b.flushing.newCursor())
 	}
-
 	innerCursors = append(innerCursors, b.active.newCursor())
 
 	return &CursorReplace{
@@ -65,19 +86,80 @@ func (b *Bucket) Cursor() *CursorReplace {
 		innerCursors: innerCursors,
 		unlock: func() {
 			unlockSegmentGroup()
+
+			b.metrics.DecBucketOpenCursorsByStrategy(b.strategy)
+			b.metrics.ObserveBucketCursorDurationByStrategy(b.strategy, time.Since(cursorOpenedAt))
+		},
+	}
+}
+
+// CursorInMemWith returns a cursor which scan over the primary key of entries
+// not yet persisted on disk.
+// Segment creation and compaction will be blocked until the cursor is closed
+func (b *Bucket) CursorInMem() *CursorReplace {
+	MustBeExpectedStrategy(b.strategy, StrategyReplace)
+	b.flushLock.RLock()
+
+	var innerCursors []innerCursorReplace
+
+	// we have a flush-RLock, so we have the guarantee that the flushing state
+	// will not change for the lifetime of the cursor, thus there can only be two
+	// states: either a flushing memtable currently exists - or it doesn't
+	var flushingMemtableCursor innerCursorReplace
+	var releaseFlushingMemtable func()
+
+	if b.flushing != nil {
+		flushingMemtableCursor, releaseFlushingMemtable = b.flushing.newBlockingCursor()
+		innerCursors = append(innerCursors, flushingMemtableCursor)
+	}
+
+	activeMemtableCursor, releaseActiveMemtable := b.active.newBlockingCursor()
+	innerCursors = append(innerCursors, activeMemtableCursor)
+
+	return &CursorReplace{
+		// cursor are in order from oldest to newest, with the memtable cursor
+		// being at the very top
+		innerCursors: innerCursors,
+		unlock: func() {
+			if b.flushing != nil {
+				releaseFlushingMemtable()
+			}
+			releaseActiveMemtable()
 			b.flushLock.RUnlock()
 		},
+	}
+}
+
+// CursorOnDiskWith returns a cursor which scan over the primary key of entries
+// already persisted on disk.
+// New segments can still be created but compaction will be prevented
+// while any cursor remains active
+func (b *Bucket) CursorOnDisk() *CursorReplace {
+	MustBeExpectedStrategy(b.strategy, StrategyReplace)
+
+	innerCursors, unlockSegmentGroup := b.disk.newCursors()
+
+	return &CursorReplace{
+		innerCursors: innerCursors,
+		unlock:       unlockSegmentGroup,
 	}
 }
 
 // CursorWithSecondaryIndex holds a RLock for the flushing state. It needs to be closed using the
 // .Close() methods or otherwise the lock will never be released
 func (b *Bucket) CursorWithSecondaryIndex(pos int) *CursorReplace {
-	b.flushLock.RLock()
+	MustBeExpectedStrategy(b.strategy, StrategyReplace)
 
-	if b.strategy != StrategyReplace {
-		panic("CursorWithSecondaryIndex() called on strategy other than 'replace'")
+	if uint16(pos) >= b.secondaryIndices {
+		panic("CursorWithSecondaryIndex() called on a bucket without enough secondary indexes")
 	}
+
+	cursorOpenedAt := time.Now()
+	b.metrics.IncBucketOpenedCursorsByStrategy(b.strategy)
+	b.metrics.IncBucketOpenCursorsByStrategy(b.strategy)
+
+	b.flushLock.RLock()
+	defer b.flushLock.RUnlock()
 
 	innerCursors, unlockSegmentGroup := b.disk.newCursorsWithSecondaryIndex(pos)
 
@@ -87,7 +169,6 @@ func (b *Bucket) CursorWithSecondaryIndex(pos int) *CursorReplace {
 	if b.flushing != nil {
 		innerCursors = append(innerCursors, b.flushing.newCursorWithSecondaryIndex(pos))
 	}
-
 	innerCursors = append(innerCursors, b.active.newCursorWithSecondaryIndex(pos))
 
 	return &CursorReplace{
@@ -96,7 +177,9 @@ func (b *Bucket) CursorWithSecondaryIndex(pos int) *CursorReplace {
 		innerCursors: innerCursors,
 		unlock: func() {
 			unlockSegmentGroup()
-			b.flushLock.RUnlock()
+
+			b.metrics.DecBucketOpenCursorsByStrategy(b.strategy)
+			b.metrics.ObserveBucketCursorDurationByStrategy(b.strategy, time.Since(cursorOpenedAt))
 		},
 	}
 }
@@ -132,21 +215,31 @@ func (c *CursorReplace) seekAll(target []byte) {
 }
 
 func (c *CursorReplace) serveCurrentStateAndAdvance() ([]byte, []byte) {
-	id, err := c.cursorWithLowestKey()
-	if err != nil {
-		if errors.Is(err, lsmkv.NotFound) {
-			return nil, nil
+	for {
+		id, err := c.cursorWithLowestKey()
+		if err != nil {
+			if errors.Is(err, lsmkv.NotFound) {
+				return nil, nil
+			}
 		}
-	}
 
-	// check if this is a duplicate key before checking for the remaining errors,
-	// as cases such as 'entities.Deleted' can be better handled inside
-	// mergeDuplicatesInCurrentStateAndAdvance where we can be sure to act on
-	// segments in the correct order
-	if ids, ok := c.haveDuplicatesInState(id); ok {
-		return c.mergeDuplicatesInCurrentStateAndAdvance(ids)
-	} else {
-		return c.mergeDuplicatesInCurrentStateAndAdvance([]int{id})
+		ids, _ := c.haveDuplicatesInState(id)
+
+		c.copyStateIntoServeCache(ids[len(ids)-1])
+
+		// with a replace strategy only the highest will be returned, but still all
+		// need to be advanced - or we would just encounter them again in the next
+		// round
+		for _, id := range ids {
+			c.advanceInner(id)
+		}
+
+		if errors.Is(c.serveCache.err, lsmkv.Deleted) {
+			// element was deleted, proceed with next round
+			continue
+		}
+
+		return c.serveCache.key, c.serveCache.value
 	}
 }
 
@@ -167,26 +260,6 @@ func (c *CursorReplace) haveDuplicatesInState(idWithLowestKey int) ([]int, bool)
 	}
 
 	return c.reusableIDList, len(c.reusableIDList) > 1
-}
-
-// if there are no duplicates present it will still work as returning the
-// latest result is the same as returning the only result
-func (c *CursorReplace) mergeDuplicatesInCurrentStateAndAdvance(ids []int) ([]byte, []byte) {
-	c.copyStateIntoServeCache(ids[len(ids)-1])
-
-	// with a replace strategy only the highest will be returned, but still all
-	// need to be advanced - or we would just encounter them again in the next
-	// round
-	for _, id := range ids {
-		c.advanceInner(id)
-	}
-
-	if errors.Is(c.serveCache.err, lsmkv.Deleted) {
-		// element was deleted, proceed with next round
-		return c.Next()
-	}
-
-	return c.serveCache.key, c.serveCache.value
 }
 
 func (c *CursorReplace) copyStateIntoServeCache(pos int) {

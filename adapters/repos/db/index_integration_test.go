@@ -4,13 +4,12 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
 
 //go:build integrationTest
-// +build integrationTest
 
 package db
 
@@ -27,24 +26,36 @@ import (
 	"github.com/go-openapi/strfmt"
 	"github.com/sirupsen/logrus/hooks/test"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+
 	"github.com/weaviate/weaviate/adapters/repos/db/indexcheckpoint"
 	"github.com/weaviate/weaviate/adapters/repos/db/inverted"
 	"github.com/weaviate/weaviate/adapters/repos/db/queue"
+	"github.com/weaviate/weaviate/adapters/repos/db/roaringset"
+	resolver "github.com/weaviate/weaviate/adapters/repos/db/sharding"
+	routerTypes "github.com/weaviate/weaviate/cluster/router/types"
 	"github.com/weaviate/weaviate/entities/additional"
 	"github.com/weaviate/weaviate/entities/models"
+	"github.com/weaviate/weaviate/entities/replication"
 	"github.com/weaviate/weaviate/entities/schema"
 	schemaConfig "github.com/weaviate/weaviate/entities/schema/config"
 	"github.com/weaviate/weaviate/entities/storagestate"
 	"github.com/weaviate/weaviate/entities/storobj"
 	"github.com/weaviate/weaviate/entities/vectorindex/flat"
 	"github.com/weaviate/weaviate/entities/vectorindex/hnsw"
+	"github.com/weaviate/weaviate/usecases/config"
+	"github.com/weaviate/weaviate/usecases/memwatch"
+	"github.com/weaviate/weaviate/usecases/monitoring"
+	schemaUC "github.com/weaviate/weaviate/usecases/schema"
+	"github.com/weaviate/weaviate/usecases/sharding"
 )
 
 func TestIndex_DropIndex(t *testing.T) {
 	dirName := t.TempDir()
-	class := &models.Class{Class: "deletetest"}
-	index := emptyIdx(t, dirName, class)
+	shardState := singleShardState()
+	class := &models.Class{Class: "deletetest", MultiTenancyConfig: &models.MultiTenancyConfig{Enabled: shardState.PartitioningEnabled}}
+	index := emptyIdx(t, dirName, class, shardState)
 
 	indexFilesBeforeDelete, err := getIndexFilenames(dirName, class.Class)
 	require.Nil(t, err)
@@ -55,14 +66,15 @@ func TestIndex_DropIndex(t *testing.T) {
 	indexFilesAfterDelete, err := getIndexFilenames(dirName, class.Class)
 	require.Nil(t, err)
 
-	assert.Equal(t, 5, len(indexFilesBeforeDelete))
+	assert.Equal(t, 6, len(indexFilesBeforeDelete))
 	assert.Equal(t, 0, len(indexFilesAfterDelete))
 }
 
 func TestIndex_DropEmptyAndRecreateEmptyIndex(t *testing.T) {
 	dirName := t.TempDir()
-	class := &models.Class{Class: "deletetest"}
-	index := emptyIdx(t, dirName, class)
+	shardState := singleShardState()
+	class := &models.Class{Class: "deletetest", MultiTenancyConfig: &models.MultiTenancyConfig{Enabled: shardState.PartitioningEnabled}}
+	index := emptyIdx(t, dirName, class, shardState)
 
 	indexFilesBeforeDelete, err := getIndexFilenames(dirName, class.Class)
 	require.Nil(t, err)
@@ -74,14 +86,14 @@ func TestIndex_DropEmptyAndRecreateEmptyIndex(t *testing.T) {
 	indexFilesAfterDelete, err := getIndexFilenames(dirName, class.Class)
 	require.Nil(t, err)
 
-	index = emptyIdx(t, dirName, class)
+	index = emptyIdx(t, dirName, class, shardState)
 
 	indexFilesAfterRecreate, err := getIndexFilenames(dirName, class.Class)
 	require.Nil(t, err)
 
-	assert.Equal(t, 5, len(indexFilesBeforeDelete))
+	assert.Equal(t, 6, len(indexFilesBeforeDelete))
 	assert.Equal(t, 0, len(indexFilesAfterDelete))
-	assert.Equal(t, 5, len(indexFilesAfterRecreate))
+	assert.Equal(t, 6, len(indexFilesAfterRecreate))
 
 	err = index.drop()
 	require.Nil(t, err)
@@ -90,6 +102,7 @@ func TestIndex_DropEmptyAndRecreateEmptyIndex(t *testing.T) {
 func TestIndex_DropWithDataAndRecreateWithDataIndex(t *testing.T) {
 	dirName := t.TempDir()
 	logger, _ := test.NewNullLogger()
+	shardState := singleShardState()
 	class := &models.Class{
 		Class: "deletetest",
 		Properties: []*models.Property{
@@ -99,7 +112,12 @@ func TestIndex_DropWithDataAndRecreateWithDataIndex(t *testing.T) {
 				Tokenization: models.PropertyTokenizationWhitespace,
 			},
 		},
-		InvertedIndexConfig: &models.InvertedIndexConfig{},
+		InvertedIndexConfig: &models.InvertedIndexConfig{
+			UsingBlockMaxWAND: config.DefaultUsingBlockMaxWAND,
+		},
+		MultiTenancyConfig: &models.MultiTenancyConfig{
+			Enabled: shardState.PartitioningEnabled,
+		},
 	}
 	fakeSchema := schema.Schema{
 		Objects: &models.Schema{
@@ -109,20 +127,45 @@ func TestIndex_DropWithDataAndRecreateWithDataIndex(t *testing.T) {
 		},
 	}
 	// create index with data
-	shardState := singleShardState()
 	scheduler := queue.NewScheduler(queue.SchedulerOptions{
 		Logger:  logger,
 		Workers: 1,
 	})
+	shardName := ""
+	nodeName := ""
+	for _, physical := range shardState.Physical {
+		shardName = physical.Name
+		nodeName = physical.BelongsToNodes[0]
+		break
+	}
+	mockSchemaReader := schemaUC.NewMockSchemaReader(t)
+	mockSchemaReader.EXPECT().Read(class.Class, mock.Anything, mock.Anything).
+		RunAndReturn(func(className string, retryIfClassNotFound bool, readerFunc func(*models.Class, *sharding.State) error) error {
+			return readerFunc(class, shardState)
+		}).Maybe()
+	router := routerTypes.NewMockRouter(t)
+	router.EXPECT().GetWriteReplicasLocation(class.Class, mock.Anything, shardName).Return(
+		routerTypes.WriteReplicaSet{
+			Replicas:           []routerTypes.Replica{{NodeName: nodeName, ShardName: shardName, HostAddr: "10.12.135.43"}},
+			AdditionalReplicas: nil,
+		}, nil).Maybe()
+	router.EXPECT().GetReadReplicasLocation(class.Class, mock.Anything, shardName).Return(
+		routerTypes.ReadReplicaSet{
+			Replicas: []routerTypes.Replica{{NodeName: nodeName, ShardName: shardName, HostAddr: "10.12.135.43"}},
+		}, nil).Maybe()
 
+	schemaGetter := &fakeSchemaGetter{
+		schema: fakeSchema, shardState: shardState,
+	}
+	shardResolver := resolver.NewShardResolver(class.Class, class.MultiTenancyConfig.Enabled, schemaGetter)
 	index, err := NewIndex(testCtx(), IndexConfig{
 		RootPath:          dirName,
 		ClassName:         schema.ClassName(class.Class),
-		ReplicationFactor: NewAtomicInt64(1),
-	}, shardState, inverted.ConfigFromModel(class.InvertedIndexConfig),
-		hnsw.NewDefaultUserConfig(), nil, &fakeSchemaGetter{
-			schema: fakeSchema, shardState: shardState,
-		}, nil, logger, nil, nil, nil, nil, class, nil, scheduler, nil, nil)
+		ReplicationFactor: 1,
+		ShardLoadLimiter:  NewShardLoadLimiter(monitoring.NoopRegisterer, 1),
+	}, inverted.ConfigFromModel(class.InvertedIndexConfig),
+		hnsw.NewDefaultUserConfig(), nil, router, shardResolver, schemaGetter, mockSchemaReader, nil, logger, nil, nil, nil, &replication.GlobalConfig{}, nil, class, nil, scheduler, nil, memwatch.NewDummyMonitor(),
+		NewShardReindexerV3Noop(), roaringset.NewBitmapBufPoolNoop(), false)
 	require.Nil(t, err)
 
 	productsIds := []strfmt.UUID{
@@ -150,7 +193,7 @@ func TestIndex_DropWithDataAndRecreateWithDataIndex(t *testing.T) {
 		}
 
 		err := index.putObject(context.TODO(), storobj.FromObject(
-			&product, []float32{0.1, 0.2, 0.01, 0.2}, nil), nil, 0)
+			&product, []float32{0.1, 0.2, 0.01, 0.2}, nil, nil), nil, product.Tenant, 0)
 		require.Nil(t, err)
 	}
 
@@ -171,17 +214,15 @@ func TestIndex_DropWithDataAndRecreateWithDataIndex(t *testing.T) {
 
 	indexFilesAfterDelete, err := getIndexFilenames(dirName, class.Class)
 	require.Nil(t, err)
-
 	// recreate the index
 	index, err = NewIndex(testCtx(), IndexConfig{
 		RootPath:          dirName,
 		ClassName:         schema.ClassName(class.Class),
-		ReplicationFactor: NewAtomicInt64(1),
-	}, shardState, inverted.ConfigFromModel(class.InvertedIndexConfig),
-		hnsw.NewDefaultUserConfig(), nil, &fakeSchemaGetter{
-			schema:     fakeSchema,
-			shardState: shardState,
-		}, nil, logger, nil, nil, nil, nil, class, nil, scheduler, nil, nil)
+		ReplicationFactor: 1,
+		ShardLoadLimiter:  NewShardLoadLimiter(monitoring.NoopRegisterer, 1),
+	}, inverted.ConfigFromModel(class.InvertedIndexConfig),
+		hnsw.NewDefaultUserConfig(), nil, router, shardResolver, schemaGetter, mockSchemaReader, nil, logger, nil, nil, nil, &replication.GlobalConfig{}, nil, class, nil, scheduler, nil, memwatch.NewDummyMonitor(),
+		NewShardReindexerV3Noop(), roaringset.NewBitmapBufPoolNoop(), false)
 	require.Nil(t, err)
 
 	err = index.addProperty(context.TODO(), &models.Property{
@@ -211,7 +252,7 @@ func TestIndex_DropWithDataAndRecreateWithDataIndex(t *testing.T) {
 		}
 
 		err := index.putObject(context.TODO(), storobj.FromObject(
-			&thing, []float32{0.1, 0.2, 0.01, 0.2}, nil), nil, 0)
+			&thing, []float32{0.1, 0.2, 0.01, 0.2}, nil, nil), nil, thing.Tenant, 0)
 		require.Nil(t, err)
 	}
 
@@ -224,19 +265,19 @@ func TestIndex_DropWithDataAndRecreateWithDataIndex(t *testing.T) {
 	require.Nil(t, err)
 
 	// update the index vectorIndexUserConfig
-	beforeVectorConfig, ok := index.vectorIndexUserConfig.(hnsw.UserConfig)
+	beforeVectorConfig, ok := index.GetVectorIndexConfig("").(hnsw.UserConfig)
 	require.Equal(t, -1, beforeVectorConfig.EF)
 	require.True(t, ok)
 	beforeVectorConfig.EF = 99
 	err = index.updateVectorIndexConfig(context.TODO(), beforeVectorConfig)
 	require.Nil(t, err)
-	afterVectorConfig, ok := index.vectorIndexUserConfig.(hnsw.UserConfig)
+	afterVectorConfig, ok := index.GetVectorIndexConfig("").(hnsw.UserConfig)
 	require.True(t, ok)
 	require.Equal(t, 99, afterVectorConfig.EF)
 
-	assert.Equal(t, 5, len(indexFilesBeforeDelete))
+	assert.Equal(t, 6, len(indexFilesBeforeDelete))
 	assert.Equal(t, 0, len(indexFilesAfterDelete))
-	assert.Equal(t, 5, len(indexFilesAfterRecreate))
+	assert.Equal(t, 6, len(indexFilesAfterRecreate))
 	assert.Equal(t, indexFilesBeforeDelete, indexFilesAfterRecreate)
 	assert.NotNil(t, beforeDeleteObj1)
 	assert.NotNil(t, beforeDeleteObj2)
@@ -246,12 +287,55 @@ func TestIndex_DropWithDataAndRecreateWithDataIndex(t *testing.T) {
 	assert.NotNil(t, afterRecreateAndInsertObj2)
 }
 
+func TestIndex_AddNewVectorIndex(t *testing.T) {
+	var (
+		ctx          = testCtx()
+		initialClass = &models.Class{Class: "ClassName"}
+		shard, index = testShard(t, ctx, initialClass.Class)
+	)
+
+	_, ok := shard.GetVectorIndex("new_index")
+	require.False(t, ok)
+
+	require.NoError(t, index.updateVectorIndexConfigs(ctx, map[string]schemaConfig.VectorIndexConfig{
+		"new_index": hnsw.UserConfig{
+			Distance: "cosine",
+		},
+	}))
+
+	vectorIndex, ok := shard.GetVectorIndex("new_index")
+	require.True(t, ok)
+	require.NotNil(t, vectorIndex)
+}
+
 func TestIndex_DropReadOnlyEmptyIndex(t *testing.T) {
 	ctx := testCtx()
 	class := &models.Class{Class: "deletetest"}
 	shard, index := testShard(t, ctx, class.Class)
 
-	err := index.updateShardStatus(ctx, shard.Name(), storagestate.StatusReadOnly.String(), 0)
+	tenantName := ""
+	if index.partitioningEnabled {
+		tenantName = shard.Name()
+	}
+
+	err := index.updateShardStatus(ctx, tenantName, shard.Name(), storagestate.StatusReadOnly.String(), 0)
+	require.Nil(t, err)
+
+	err = index.drop()
+	require.Nil(t, err)
+}
+
+func TestIndex_DropReadOnlyEmptyIndex_MultiTenant(t *testing.T) {
+	ctx := testCtx()
+	class := &models.Class{Class: "deletetest"}
+	shard, index := testShardMultiTenant(t, ctx, class.Class)
+
+	tenantName := ""
+	if index.partitioningEnabled {
+		tenantName = shard.Name()
+	}
+
+	err := index.updateShardStatus(ctx, tenantName, shard.Name(), storagestate.StatusReadOnly.String(), 0)
 	require.Nil(t, err)
 
 	err = index.drop()
@@ -262,6 +346,7 @@ func TestIndex_DropReadOnlyIndexWithData(t *testing.T) {
 	ctx := testCtx()
 	dirName := t.TempDir()
 	logger, _ := test.NewNullLogger()
+	shardState := singleShardState()
 	class := &models.Class{
 		Class: "deletetest",
 		Properties: []*models.Property{
@@ -271,7 +356,12 @@ func TestIndex_DropReadOnlyIndexWithData(t *testing.T) {
 				Tokenization: models.PropertyTokenizationWhitespace,
 			},
 		},
-		InvertedIndexConfig: &models.InvertedIndexConfig{},
+		InvertedIndexConfig: &models.InvertedIndexConfig{
+			UsingBlockMaxWAND: config.DefaultUsingBlockMaxWAND,
+		},
+		MultiTenancyConfig: &models.MultiTenancyConfig{
+			Enabled: shardState.PartitioningEnabled,
+		},
 	}
 	fakeSchema := schema.Schema{
 		Objects: &models.Schema{
@@ -281,19 +371,44 @@ func TestIndex_DropReadOnlyIndexWithData(t *testing.T) {
 		},
 	}
 
-	shardState := singleShardState()
 	scheduler := queue.NewScheduler(queue.SchedulerOptions{
 		Logger:  logger,
 		Workers: 1,
 	})
+	shardName := ""
+	nodeName := ""
+	for _, physical := range shardState.Physical {
+		shardName = physical.Name
+		nodeName = physical.BelongsToNodes[0]
+		break
+	}
+	mockSchemaReader := schemaUC.NewMockSchemaReader(t)
+	mockSchemaReader.EXPECT().Read(class.Class, mock.Anything, mock.Anything).
+		RunAndReturn(func(className string, retryIfClassNotFound bool, readerFunc func(*models.Class, *sharding.State) error) error {
+			return readerFunc(class, shardState)
+		}).Maybe()
+	router := routerTypes.NewMockRouter(t)
+	router.EXPECT().GetWriteReplicasLocation(class.Class, mock.Anything, shardName).Return(
+		routerTypes.WriteReplicaSet{
+			Replicas:           []routerTypes.Replica{{NodeName: nodeName, ShardName: shardName, HostAddr: "10.12.135.43"}},
+			AdditionalReplicas: nil,
+		}, nil).Maybe()
+	router.EXPECT().GetReadReplicasLocation(class.Class, mock.Anything, shardName).Return(
+		routerTypes.ReadReplicaSet{
+			Replicas: []routerTypes.Replica{{NodeName: nodeName, ShardName: shardName, HostAddr: "10.12.135.43"}},
+		}, nil).Maybe()
+	schemaGetter := &fakeSchemaGetter{
+		schema: fakeSchema, shardState: shardState,
+	}
+	shardResolver := resolver.NewShardResolver(class.Class, class.MultiTenancyConfig.Enabled, schemaGetter)
 	index, err := NewIndex(ctx, IndexConfig{
 		RootPath:          dirName,
 		ClassName:         schema.ClassName(class.Class),
-		ReplicationFactor: NewAtomicInt64(1),
-	}, shardState, inverted.ConfigFromModel(class.InvertedIndexConfig),
-		hnsw.NewDefaultUserConfig(), nil, &fakeSchemaGetter{
-			schema: fakeSchema, shardState: shardState,
-		}, nil, logger, nil, nil, nil, nil, class, nil, scheduler, nil, nil)
+		ReplicationFactor: 1,
+		ShardLoadLimiter:  NewShardLoadLimiter(monitoring.NoopRegisterer, 1),
+	}, inverted.ConfigFromModel(class.InvertedIndexConfig),
+		hnsw.NewDefaultUserConfig(), nil, router, shardResolver, schemaGetter, mockSchemaReader, nil, logger, nil, nil, nil, &replication.GlobalConfig{}, nil, class, nil, scheduler, nil, memwatch.NewDummyMonitor(),
+		NewShardReindexerV3Noop(), roaringset.NewBitmapBufPoolNoop(), false)
 	require.Nil(t, err)
 
 	productsIds := []strfmt.UUID{
@@ -321,13 +436,13 @@ func TestIndex_DropReadOnlyIndexWithData(t *testing.T) {
 		}
 
 		err := index.putObject(ctx, storobj.FromObject(
-			&product, []float32{0.1, 0.2, 0.01, 0.2}, nil), nil, 0)
+			&product, []float32{0.1, 0.2, 0.01, 0.2}, nil, nil), nil, product.Tenant, 0)
 		require.Nil(t, err)
 	}
 
 	// set all shards to readonly
 	index.ForEachShard(func(name string, shard ShardLike) error {
-		err = shard.UpdateStatus(storagestate.StatusReadOnly.String())
+		err = shard.UpdateStatus(storagestate.StatusReadOnly.String(), "test readonly")
 		require.Nil(t, err)
 		return nil
 	})
@@ -337,10 +452,9 @@ func TestIndex_DropReadOnlyIndexWithData(t *testing.T) {
 }
 
 func TestIndex_DropUnloadedShard(t *testing.T) {
-	t.Setenv("ASYNC_INDEXING", "true")
-
 	dirName := t.TempDir()
 	logger, _ := test.NewNullLogger()
+	shardState := singleShardState()
 	class := &models.Class{
 		Class: "deletetest",
 		Properties: []*models.Property{
@@ -350,7 +464,12 @@ func TestIndex_DropUnloadedShard(t *testing.T) {
 				Tokenization: models.PropertyTokenizationWhitespace,
 			},
 		},
-		InvertedIndexConfig: &models.InvertedIndexConfig{},
+		InvertedIndexConfig: &models.InvertedIndexConfig{
+			UsingBlockMaxWAND: config.DefaultUsingBlockMaxWAND,
+		},
+		MultiTenancyConfig: &models.MultiTenancyConfig{
+			Enabled: shardState.PartitioningEnabled,
+		},
 	}
 	fakeSchema := schema.Schema{
 		Objects: &models.Schema{
@@ -366,18 +485,26 @@ func TestIndex_DropUnloadedShard(t *testing.T) {
 	defer cpFile.Close()
 
 	// create index
-	shardState := singleShardState()
 	scheduler := queue.NewScheduler(queue.SchedulerOptions{
 		Logger:  logger,
 		Workers: 1,
 	})
+	mockSchemaReader := schemaUC.NewMockSchemaReader(t)
+	mockSchemaReader.EXPECT().Read(class.Class, mock.Anything, mock.Anything).
+		RunAndReturn(func(className string, retryIfClassNotFound bool, readerFunc func(*models.Class, *sharding.State) error) error {
+			return readerFunc(class, shardState)
+		}).Maybe()
+	router := routerTypes.NewMockRouter(t)
+	schemaGetter := &fakeSchemaGetter{
+		schema: fakeSchema, shardState: shardState,
+	}
+	shardResolver := resolver.NewShardResolver(class.Class, class.MultiTenancyConfig.Enabled, schemaGetter)
 	index, err := NewIndex(testCtx(), IndexConfig{
 		RootPath:  dirName,
 		ClassName: schema.ClassName(class.Class),
-	}, shardState, inverted.ConfigFromModel(class.InvertedIndexConfig),
-		hnsw.NewDefaultUserConfig(), nil, &fakeSchemaGetter{
-			schema: fakeSchema, shardState: shardState,
-		}, nil, logger, nil, nil, nil, nil, class, nil, scheduler, cpFile, nil)
+	}, inverted.ConfigFromModel(class.InvertedIndexConfig),
+		hnsw.NewDefaultUserConfig(), nil, router, shardResolver, schemaGetter, mockSchemaReader, nil, logger, nil, nil, nil, &replication.GlobalConfig{}, nil, class, nil, scheduler, cpFile, memwatch.NewDummyMonitor(),
+		NewShardReindexerV3Noop(), roaringset.NewBitmapBufPoolNoop(), true)
 	require.Nil(t, err)
 
 	// at this point the shard is not loaded yet.
@@ -408,10 +535,9 @@ func TestIndex_DropUnloadedShard(t *testing.T) {
 }
 
 func TestIndex_DropLoadedShard(t *testing.T) {
-	t.Setenv("ASYNC_INDEXING", "true")
-
 	dirName := t.TempDir()
 	logger, _ := test.NewNullLogger()
+	shardState := singleShardState()
 	class := &models.Class{
 		Class: "deletetest",
 		Properties: []*models.Property{
@@ -421,7 +547,12 @@ func TestIndex_DropLoadedShard(t *testing.T) {
 				Tokenization: models.PropertyTokenizationWhitespace,
 			},
 		},
-		InvertedIndexConfig: &models.InvertedIndexConfig{},
+		InvertedIndexConfig: &models.InvertedIndexConfig{
+			UsingBlockMaxWAND: config.DefaultUsingBlockMaxWAND,
+		},
+		MultiTenancyConfig: &models.MultiTenancyConfig{
+			Enabled: shardState.PartitioningEnabled,
+		},
 	}
 	fakeSchema := schema.Schema{
 		Objects: &models.Schema{
@@ -436,19 +567,45 @@ func TestIndex_DropLoadedShard(t *testing.T) {
 	defer cpFile.Close()
 
 	// create index
-	shardState := singleShardState()
 	scheduler := queue.NewScheduler(queue.SchedulerOptions{
 		Logger:  logger,
 		Workers: 1,
 	})
+	shardName := ""
+	nodeName := ""
+	for _, physical := range shardState.Physical {
+		shardName = physical.Name
+		nodeName = physical.BelongsToNodes[0]
+		break
+	}
+	mockSchemaReader := schemaUC.NewMockSchemaReader(t)
+	mockSchemaReader.EXPECT().Read(class.Class, mock.Anything, mock.Anything).
+		RunAndReturn(func(className string, retryIfClassNotFound bool, readerFunc func(*models.Class, *sharding.State) error) error {
+			return readerFunc(class, shardState)
+		}).Maybe()
+	router := routerTypes.NewMockRouter(t)
+	router.EXPECT().GetWriteReplicasLocation(class.Class, mock.Anything, shardName).Return(
+		routerTypes.WriteReplicaSet{
+			Replicas:           []routerTypes.Replica{{NodeName: nodeName, ShardName: shardName, HostAddr: "10.12.135.43"}},
+			AdditionalReplicas: nil,
+		}, nil).Maybe()
+	router.EXPECT().GetReadReplicasLocation(class.Class, mock.Anything, shardName).Return(
+		routerTypes.ReadReplicaSet{
+			Replicas: []routerTypes.Replica{{NodeName: nodeName, ShardName: shardName, HostAddr: "10.12.135.43"}},
+		}, nil).Maybe()
+	schemaGetter := &fakeSchemaGetter{
+		schema: fakeSchema, shardState: shardState,
+	}
+	shardResolver := resolver.NewShardResolver(class.Class, class.MultiTenancyConfig.Enabled, schemaGetter)
 	index, err := NewIndex(testCtx(), IndexConfig{
-		RootPath:          dirName,
-		ClassName:         schema.ClassName(class.Class),
-		ReplicationFactor: NewAtomicInt64(1),
-	}, shardState, inverted.ConfigFromModel(class.InvertedIndexConfig),
-		hnsw.NewDefaultUserConfig(), nil, &fakeSchemaGetter{
-			schema: fakeSchema, shardState: shardState,
-		}, nil, logger, nil, nil, nil, nil, class, nil, scheduler, cpFile, nil)
+		RootPath:                dirName,
+		ClassName:               schema.ClassName(class.Class),
+		ReplicationFactor:       1,
+		ShardLoadLimiter:        NewShardLoadLimiter(monitoring.NoopRegisterer, 1),
+		AsyncReplicationEnabled: true,
+	}, inverted.ConfigFromModel(class.InvertedIndexConfig),
+		hnsw.NewDefaultUserConfig(), nil, router, shardResolver, schemaGetter, mockSchemaReader, nil, logger, nil, nil, nil, &replication.GlobalConfig{}, nil, class, nil, scheduler, cpFile, memwatch.NewDummyMonitor(),
+		NewShardReindexerV3Noop(), roaringset.NewBitmapBufPoolNoop(), false)
 	require.Nil(t, err)
 
 	// force the index to load the shard
@@ -477,7 +634,7 @@ func TestIndex_DropLoadedShard(t *testing.T) {
 		}
 
 		err := index.putObject(context.TODO(), storobj.FromObject(
-			&product, []float32{0.1, 0.2, 0.01, 0.2}, nil), nil, 0)
+			&product, []float32{0.1, 0.2, 0.01, 0.2}, nil, nil), nil, product.Tenant, 0)
 		require.Nil(t, err)
 	}
 
@@ -490,36 +647,34 @@ func TestIndex_DropLoadedShard(t *testing.T) {
 	require.Nil(t, err)
 }
 
-func emptyIdx(t *testing.T, rootDir string, class *models.Class) *Index {
+func emptyIdx(t *testing.T, rootDir string, class *models.Class, shardState *sharding.State) *Index {
 	logger, _ := test.NewNullLogger()
-	shardState := singleShardState()
 	scheduler := queue.NewScheduler(queue.SchedulerOptions{
 		Logger:  logger,
 		Workers: 1,
 	})
 
+	mockSchemaReader := schemaUC.NewMockSchemaReader(t)
+	mockSchemaReader.EXPECT().Read(class.Class, mock.Anything, mock.Anything).
+		RunAndReturn(func(className string, retryIfClassNotFound bool, readerFunc func(*models.Class, *sharding.State) error) error {
+			return readerFunc(class, shardState)
+		}).Maybe()
+	router := routerTypes.NewMockRouter(t)
+	schemaGetter := &fakeSchemaGetter{
+		shardState: shardState,
+	}
+	shardResolver := resolver.NewShardResolver(class.Class, class.MultiTenancyConfig.Enabled, schemaGetter)
 	idx, err := NewIndex(testCtx(), IndexConfig{
 		RootPath:              rootDir,
 		ClassName:             schema.ClassName(class.Class),
 		DisableLazyLoadShards: true,
-		ReplicationFactor:     NewAtomicInt64(1),
-	}, shardState, inverted.ConfigFromModel(invertedConfig()),
-		hnsw.NewDefaultUserConfig(), nil, &fakeSchemaGetter{
-			shardState: shardState,
-		}, nil, logger, nil, nil, nil, nil, class, nil, scheduler, nil, nil)
+		ReplicationFactor:     1,
+		ShardLoadLimiter:      NewShardLoadLimiter(monitoring.NoopRegisterer, 1),
+	}, inverted.ConfigFromModel(invertedConfig()),
+		hnsw.NewDefaultUserConfig(), nil, router, shardResolver, schemaGetter, mockSchemaReader, nil, logger, nil, nil, nil, &replication.GlobalConfig{}, nil, class, nil, scheduler, nil, memwatch.NewDummyMonitor(),
+		NewShardReindexerV3Noop(), roaringset.NewBitmapBufPoolNoop(), false)
 	require.Nil(t, err)
 	return idx
-}
-
-func invertedConfig() *models.InvertedIndexConfig {
-	return &models.InvertedIndexConfig{
-		CleanupIntervalSeconds: 60,
-		Stopwords: &models.StopwordConfig{
-			Preset: "none",
-		},
-		IndexNullState:      true,
-		IndexPropertyLength: true,
-	}
 }
 
 func getIndexFilenames(rootDir, indexName string) ([]string, error) {
@@ -546,12 +701,11 @@ func getIndexFilenames(rootDir, indexName string) ([]string, error) {
 }
 
 func TestIndex_DebugResetVectorIndex(t *testing.T) {
-	t.Setenv("ASYNC_INDEXING", "true")
 	t.Setenv("ASYNC_INDEXING_STALE_TIMEOUT", "100ms")
 
 	ctx := context.Background()
 	class := &models.Class{Class: "reindextest"}
-	shard, index := testShardWithSettings(t, ctx, &models.Class{Class: class.Class}, hnsw.UserConfig{}, false, true /* withCheckpoints */)
+	shard, index := testShardWithSettings(t, ctx, &models.Class{Class: class.Class}, hnsw.UserConfig{}, false, true, true)
 
 	// unknown shard
 	err := index.DebugResetVectorIndex(ctx, "unknown", "")
@@ -566,6 +720,7 @@ func TestIndex_DebugResetVectorIndex(t *testing.T) {
 	var objs []*storobj.Object
 	for i := 0; i < amount; i++ {
 		obj := testObject("reindextest")
+		obj.Vector = randVector(3)
 		objs = append(objs, obj)
 	}
 
@@ -574,20 +729,22 @@ func TestIndex_DebugResetVectorIndex(t *testing.T) {
 		require.Nil(t, err)
 	}
 
+	vidx, q := getVectorIndexAndQueue(t, shard, "")
+
 	// wait until the queue is empty
 	for i := 0; i < 10; i++ {
 		time.Sleep(500 * time.Millisecond)
-		if shard.Queue().Size() == 0 {
+		if q.Size() == 0 {
 			break
 		}
 	}
 
 	// wait for the in-flight indexing to finish
-	shard.Queue().Wait()
+	q.Wait()
 
 	// make sure the new index contains all the objects
 	for _, obj := range objs {
-		if !shard.VectorIndex().ContainsNode(obj.DocID) {
+		if !vidx.ContainsDoc(obj.DocID) {
 			t.Fatalf("node %d should be in the vector index", obj.DocID)
 		}
 	}
@@ -598,17 +755,17 @@ func TestIndex_DebugResetVectorIndex(t *testing.T) {
 	// wait until the queue is empty
 	for i := 0; i < 10; i++ {
 		time.Sleep(500 * time.Millisecond)
-		if shard.Queue().Size() == 0 {
+		if q.Size() == 0 {
 			break
 		}
 	}
 
 	// wait for the in-flight indexing to finish
-	shard.Queue().Wait()
+	q.Wait()
 
 	// make sure the new index contains all the objects
 	for _, obj := range objs {
-		if !shard.VectorIndex().ContainsNode(obj.DocID) {
+		if !vidx.ContainsDoc(obj.DocID) {
 			t.Fatalf("node %d should be in the vector index", obj.DocID)
 		}
 	}
@@ -618,7 +775,6 @@ func TestIndex_DebugResetVectorIndex(t *testing.T) {
 }
 
 func TestIndex_DebugResetVectorIndexTargetVector(t *testing.T) {
-	t.Setenv("ASYNC_INDEXING", "true")
 	t.Setenv("ASYNC_INDEXING_STALE_TIMEOUT", "100ms")
 
 	ctx := context.Background()
@@ -627,8 +783,9 @@ func TestIndex_DebugResetVectorIndexTargetVector(t *testing.T) {
 		t,
 		ctx,
 		&models.Class{Class: class.Class},
-		hnsw.UserConfig{},
+		nil,
 		false,
+		true,
 		true,
 		func(i *Index) {
 			i.vectorIndexUserConfigs = make(map[string]schemaConfig.VectorIndexConfig)
@@ -664,7 +821,8 @@ func TestIndex_DebugResetVectorIndexTargetVector(t *testing.T) {
 		require.Nil(t, err)
 	}
 
-	q := shard.Queues()["foo"]
+	vidx, q := getVectorIndexAndQueue(t, shard, "foo")
+
 	// wait until the queue is empty
 	for i := 0; i < 10; i++ {
 		time.Sleep(500 * time.Millisecond)
@@ -677,9 +835,8 @@ func TestIndex_DebugResetVectorIndexTargetVector(t *testing.T) {
 	q.Wait()
 
 	// make sure the new index contains all the objects
-	vidx := shard.VectorIndexes()["foo"]
 	for _, obj := range objs {
-		if !vidx.ContainsNode(obj.DocID) {
+		if !vidx.ContainsDoc(obj.DocID) {
 			t.Fatalf("node %d should be in the vector index", obj.DocID)
 		}
 	}
@@ -687,7 +844,6 @@ func TestIndex_DebugResetVectorIndexTargetVector(t *testing.T) {
 	err = index.DebugResetVectorIndex(ctx, shard.Name(), "foo")
 	require.Nil(t, err)
 
-	q = shard.Queues()["foo"]
 	// wait until the queue is empty
 	for i := 0; i < 10; i++ {
 		time.Sleep(500 * time.Millisecond)
@@ -700,9 +856,8 @@ func TestIndex_DebugResetVectorIndexTargetVector(t *testing.T) {
 	q.Wait()
 
 	// make sure the new index contains all the objects
-	vidx = shard.VectorIndexes()["foo"]
 	for _, obj := range objs {
-		if !vidx.ContainsNode(obj.DocID) {
+		if !vidx.ContainsDoc(obj.DocID) {
 			t.Fatalf("node %d should be in the vector index", obj.DocID)
 		}
 	}
@@ -712,7 +867,6 @@ func TestIndex_DebugResetVectorIndexTargetVector(t *testing.T) {
 }
 
 func TestIndex_DebugResetVectorIndexPQ(t *testing.T) {
-	t.Setenv("ASYNC_INDEXING", "true")
 	t.Setenv("ASYNC_INDEXING_STALE_TIMEOUT", "100ms")
 
 	ctx := context.Background()
@@ -730,6 +884,7 @@ func TestIndex_DebugResetVectorIndexPQ(t *testing.T) {
 		&models.Class{Class: "reindextest"},
 		cfg,
 		false,
+		true,
 		true,
 	)
 
@@ -755,20 +910,22 @@ func TestIndex_DebugResetVectorIndexPQ(t *testing.T) {
 		require.Nil(t, err)
 	}
 
+	vidx, q := getVectorIndexAndQueue(t, shard, "")
+
 	// wait until the queue is empty
 	for i := 0; i < 10; i++ {
 		time.Sleep(500 * time.Millisecond)
-		if shard.Queue().Size() == 0 {
+		if q.Size() == 0 {
 			break
 		}
 	}
 
-	shard.Queue().Wait()
+	q.Wait()
 
 	// wait until the index is compressed
 	for i := 0; i < 10; i++ {
 		time.Sleep(500 * time.Millisecond)
-		if shard.VectorIndex().Compressed() {
+		if vidx.Compressed() {
 			break
 		}
 	}
@@ -779,25 +936,25 @@ func TestIndex_DebugResetVectorIndexPQ(t *testing.T) {
 	// wait until the queue is empty
 	for i := 0; i < 10; i++ {
 		time.Sleep(500 * time.Millisecond)
-		if shard.Queue().Size() == 0 {
+		if q.Size() == 0 {
 			break
 		}
 	}
 
 	// wait for the in-flight indexing to finish
-	shard.Queue().Wait()
+	q.Wait()
 
 	// wait until the index is compressed
 	for i := 0; i < 10; i++ {
 		time.Sleep(500 * time.Millisecond)
-		if shard.VectorIndex().Compressed() {
+		if vidx.Compressed() {
 			break
 		}
 	}
 
 	// make sure the new index contains all the objects
 	for _, obj := range objs {
-		if !shard.VectorIndex().ContainsNode(obj.DocID) {
+		if !vidx.ContainsDoc(obj.DocID) {
 			t.Fatalf("node %d should be in the vector index", obj.DocID)
 		}
 	}
@@ -807,7 +964,6 @@ func TestIndex_DebugResetVectorIndexPQ(t *testing.T) {
 }
 
 func TestIndex_DebugResetVectorIndexFlat(t *testing.T) {
-	t.Setenv("ASYNC_INDEXING", "true")
 	t.Setenv("ASYNC_INDEX_INTERVAL", "100ms")
 
 	ctx := context.Background()
@@ -818,6 +974,7 @@ func TestIndex_DebugResetVectorIndexFlat(t *testing.T) {
 		&models.Class{Class: class.Class, VectorIndexType: "flat"},
 		flat.UserConfig{},
 		false,
+		true,
 		true,
 	)
 
@@ -838,8 +995,6 @@ func randVector(dim int) []float32 {
 }
 
 func TestIndex_ConvertQueue(t *testing.T) {
-	t.Setenv("ASYNC_INDEXING", "true")
-
 	ctx := context.Background()
 	class := &models.Class{Class: "preloadtest"}
 	shard, index := testShardWithSettings(
@@ -848,6 +1003,7 @@ func TestIndex_ConvertQueue(t *testing.T) {
 		&models.Class{Class: class.Class},
 		hnsw.UserConfig{},
 		false,
+		true,
 		true,
 	)
 	amount := 1000
@@ -865,8 +1021,8 @@ func TestIndex_ConvertQueue(t *testing.T) {
 	}
 
 	// reset the queue
-	q := shard.Queue()
-	q.ResetWith(shard.VectorIndex())
+	vidx, q := getVectorIndexAndQueue(t, shard, "")
+	q.ResetWith(vidx)
 	q.Resume()
 
 	err := shard.ConvertQueue("")
@@ -885,7 +1041,7 @@ func TestIndex_ConvertQueue(t *testing.T) {
 
 	// make sure the index contains all the objects
 	for _, obj := range objs {
-		if !shard.VectorIndex().ContainsNode(obj.DocID) {
+		if !vidx.ContainsDoc(obj.DocID) {
 			t.Fatalf("node %d should be in the vector index", obj.DocID)
 		}
 	}
@@ -895,8 +1051,6 @@ func TestIndex_ConvertQueue(t *testing.T) {
 }
 
 func TestIndex_ConvertQueueTargetVector(t *testing.T) {
-	t.Setenv("ASYNC_INDEXING", "true")
-
 	ctx := context.Background()
 	class := &models.Class{Class: "preloadtest"}
 	shard, index := testShardWithSettings(
@@ -905,6 +1059,7 @@ func TestIndex_ConvertQueueTargetVector(t *testing.T) {
 		&models.Class{Class: class.Class},
 		hnsw.UserConfig{},
 		false,
+		true,
 		true,
 		func(i *Index) {
 			i.vectorIndexUserConfigs = make(map[string]schemaConfig.VectorIndexConfig)
@@ -927,8 +1082,7 @@ func TestIndex_ConvertQueueTargetVector(t *testing.T) {
 		require.Nil(t, err)
 	}
 
-	q := shard.Queues()["foo"]
-	vectorIndex := shard.VectorIndexes()["foo"]
+	vectorIndex, q := getVectorIndexAndQueue(t, shard, "foo")
 
 	// reset the queue
 	q.Pause()
@@ -951,7 +1105,7 @@ func TestIndex_ConvertQueueTargetVector(t *testing.T) {
 
 	// make sure the index contains all the objects
 	for _, obj := range objs {
-		if !vectorIndex.ContainsNode(obj.DocID) {
+		if !vectorIndex.ContainsDoc(obj.DocID) {
 			t.Fatalf("node %d should be in the vector index", obj.DocID)
 		}
 	}

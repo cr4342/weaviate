@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -16,33 +16,32 @@ import (
 
 	"github.com/go-openapi/strfmt"
 	"github.com/pkg/errors"
+	"github.com/weaviate/weaviate/entities/dto"
 	"github.com/weaviate/weaviate/entities/modulecapabilities"
 	"github.com/weaviate/weaviate/entities/moduletools"
 	"github.com/weaviate/weaviate/entities/schema/crossref"
-	"github.com/weaviate/weaviate/entities/types"
 	libvectorizer "github.com/weaviate/weaviate/usecases/vectorizer"
 )
 
-type Searcher[T types.Embedding] struct {
-	vectorizer vectorizer[T]
-	movements  *movements[T]
+type Searcher[T dto.Embedding] struct {
+	vectorForParams *vectorForParams[T]
 }
 
-func NewSearcher[T types.Embedding](vectorizer vectorizer[T]) *Searcher[T] {
-	return &Searcher[T]{vectorizer, newMovements[T]()}
+func NewSearcher[T dto.Embedding](vectorizer vectorizer[T]) *Searcher[T] {
+	return &Searcher[T]{vectorForParams: &vectorForParams[T]{vectorizer, newMovements[T]()}}
 }
 
-type vectorizer[T types.Embedding] interface {
+type vectorizer[T dto.Embedding] interface {
 	Texts(ctx context.Context, input []string, cfg moduletools.ClassConfig) (T, error)
 }
 
 func (s *Searcher[T]) VectorSearches() map[string]modulecapabilities.VectorForParams[T] {
 	vectorSearches := map[string]modulecapabilities.VectorForParams[T]{}
-	vectorSearches["nearText"] = &vectorForParams[T]{s.vectorizer, s.movements}
+	vectorSearches["nearText"] = s.vectorForParams.VectorForParams
 	return vectorSearches
 }
 
-type vectorForParams[T types.Embedding] struct {
+type vectorForParams[T dto.Embedding] struct {
 	vectorizer vectorizer[T]
 	movements  *movements[T]
 }
@@ -127,7 +126,7 @@ func (s *vectorForParams[T]) vectorFromValuesAndObjects(ctx context.Context,
 				id = ref.TargetID
 			}
 
-			vector, _, err := findVectorFn.FindVector(ctx, className, id, tenant, cfg.TargetVector())
+			vector, _, err := findVectorFn(ctx, className, id, tenant, cfg.TargetVector())
 			if err != nil {
 				return nil, err
 			}

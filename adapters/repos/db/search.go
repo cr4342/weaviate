@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -17,14 +17,18 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 
-	enterrors "github.com/weaviate/weaviate/entities/errors"
+	"github.com/sirupsen/logrus"
+	"github.com/weaviate/weaviate/entities/models"
 
 	"github.com/pkg/errors"
+
 	"github.com/weaviate/weaviate/adapters/repos/db/refcache"
 	"github.com/weaviate/weaviate/entities/additional"
 	"github.com/weaviate/weaviate/entities/aggregation"
 	"github.com/weaviate/weaviate/entities/dto"
+	enterrors "github.com/weaviate/weaviate/entities/errors"
 	"github.com/weaviate/weaviate/entities/filters"
 	"github.com/weaviate/weaviate/entities/schema"
 	"github.com/weaviate/weaviate/entities/search"
@@ -36,14 +40,25 @@ import (
 )
 
 func (db *DB) Aggregate(ctx context.Context,
-	params aggregation.Params, modules *modules.Provider,
+	params aggregation.Params,
+	modules *modules.Provider,
 ) (*aggregation.Result, error) {
+	start := time.Now()
+	defer func() {
+		took := time.Since(start)
+		db.logger.WithFields(logrus.Fields{
+			"action": "aggregate_query_completed",
+			"took":   took,
+			"params": params,
+		}).Debugf("aggregate query completed in %s", took)
+	}()
+
 	idx := db.GetIndex(params.ClassName)
 	if idx == nil {
 		return nil, fmt.Errorf("tried to browse non-existing index for %s", params.ClassName)
 	}
 
-	return idx.aggregate(ctx, params, modules)
+	return idx.aggregate(ctx, nil, params, modules, params.Tenant)
 }
 
 func (db *DB) GetQueryMaximumResults() int {
@@ -56,6 +71,16 @@ func (db *DB) GetQueryMaximumResults() int {
 // Class ClassSearch method fit this need. Later on, other use cases presented the need
 // for the raw storage objects, such as hybrid search.
 func (db *DB) SparseObjectSearch(ctx context.Context, params dto.GetParams) ([]*storobj.Object, []float32, error) {
+	start := time.Now()
+	defer func() {
+		took := time.Since(start)
+		db.logger.WithFields(logrus.Fields{
+			"action": "sparse_object_search_completed",
+			"took":   took,
+			"params": params,
+		}).Debugf("sparse object search query completed in %s", took)
+	}()
+
 	idx := db.GetIndex(schema.ClassName(params.ClassName))
 	if idx == nil {
 		return nil, nil, fmt.Errorf("tried to browse non-existing index for %s", params.ClassName)
@@ -88,6 +113,16 @@ func (db *DB) SparseObjectSearch(ctx context.Context, params dto.GetParams) ([]*
 }
 
 func (db *DB) Search(ctx context.Context, params dto.GetParams) ([]search.Result, error) {
+	start := time.Now()
+	defer func() {
+		took := time.Since(start)
+		db.logger.WithFields(logrus.Fields{
+			"action": "search_completed",
+			"took":   took,
+			"params": params,
+		}).Debugf("search query completed in %s", took)
+	}()
+
 	if params.Pagination == nil {
 		return nil, fmt.Errorf("invalid params, pagination object is nil")
 	}
@@ -104,9 +139,19 @@ func (db *DB) Search(ctx context.Context, params dto.GetParams) ([]search.Result
 }
 
 func (db *DB) VectorSearch(ctx context.Context,
-	params dto.GetParams, targetVectors []string, searchVectors [][]float32,
+	params dto.GetParams, targetVectors []string, searchVectors []models.Vector,
 ) ([]search.Result, error) {
-	if len(searchVectors) == 0 || len(searchVectors) == 1 && len(searchVectors[0]) == 0 {
+	start := time.Now()
+	defer func() {
+		took := time.Since(start)
+		db.logger.WithFields(logrus.Fields{
+			"action":        "vector_search_completed",
+			"took":          took,
+			"params":        params,
+			"targetVectors": targetVectors,
+		}).Debugf("vector search query completed in %s", took)
+	}()
+	if len(searchVectors) == 0 || len(searchVectors) == 1 && isEmptyVector(searchVectors[0]) {
 		results, err := db.Search(ctx, params)
 		return results, err
 	}
@@ -139,6 +184,13 @@ func (db *DB) VectorSearch(ctx context.Context,
 		params.Properties, params.GroupBy, params.AdditionalProperties, params.Tenant)
 }
 
+func isEmptyVector(searchVector models.Vector) bool {
+	if isVectorEmpty, err := dto.IsVectorEmpty(searchVector); err == nil {
+		return isVectorEmpty
+	}
+	return false
+}
+
 func extractDistanceFromParams(params dto.GetParams) float32 {
 	certainty := traverser.ExtractCertaintyFromParams(params)
 	if certainty != 0 {
@@ -149,9 +201,18 @@ func extractDistanceFromParams(params dto.GetParams) float32 {
 	return float32(dist)
 }
 
-func (db *DB) CrossClassVectorSearch(ctx context.Context, vector []float32, targetVector string, offset, limit int,
+func (db *DB) CrossClassVectorSearch(ctx context.Context, vector models.Vector, targetVector string, offset, limit int,
 	filters *filters.LocalFilter,
 ) ([]search.Result, error) {
+	start := time.Now()
+	defer func() {
+		took := time.Since(start)
+		db.logger.WithFields(logrus.Fields{
+			"action":       "cross_class_vector_search_completed",
+			"took":         took,
+			"targetVector": targetVector,
+		}).Debugf("cross class vector search query completed in %s", took)
+	}()
 	var found search.Results
 
 	wg := &sync.WaitGroup{}
@@ -166,7 +227,7 @@ func (db *DB) CrossClassVectorSearch(ctx context.Context, vector []float32, targ
 		f := func() {
 			defer wg.Done()
 
-			objs, dist, err := index.objectVectorSearch(ctx, [][]float32{vector}, []string{targetVector},
+			objs, dist, err := index.objectVectorSearch(ctx, []models.Vector{vector}, []string{targetVector},
 				0, totalLimit, filters, nil, nil,
 				additional.Properties{}, nil, "", nil, nil)
 			if err != nil {
@@ -208,6 +269,15 @@ func (db *DB) CrossClassVectorSearch(ctx context.Context, vector []float32, targ
 
 // Query a specific class
 func (db *DB) Query(ctx context.Context, q *objects.QueryInput) (search.Results, *objects.Error) {
+	start := time.Now()
+	defer func() {
+		took := time.Since(start)
+		db.logger.WithFields(logrus.Fields{
+			"action": "query_completed",
+			"took":   took,
+			"params": q,
+		}).Debugf("query completed in %s", took)
+	}()
 	totalLimit := q.Offset + q.Limit
 	if totalLimit == 0 {
 		return nil, nil
@@ -229,8 +299,8 @@ func (db *DB) Query(ctx context.Context, q *objects.QueryInput) (search.Results,
 	res, _, err := idx.objectSearch(ctx, totalLimit, q.Filters,
 		nil, q.Sort, q.Cursor, q.Additional, nil, q.Tenant, 0, nil)
 	if err != nil {
-		switch err.(type) {
-		case objects.ErrMultiTenancy:
+		switch {
+		case errors.As(err, &objects.ErrMultiTenancy{}):
 			return nil, &objects.Error{Msg: "search index " + idx.ID(), Code: objects.StatusUnprocessableEntity, Err: err}
 		default:
 			return nil, &objects.Error{Msg: "search index " + idx.ID(), Code: objects.StatusInternalServerError, Err: err}
@@ -245,6 +315,18 @@ func (db *DB) ObjectSearch(ctx context.Context, offset, limit int,
 	filters *filters.LocalFilter, sort []filters.Sort,
 	additional additional.Properties, tenant string,
 ) (search.Results, error) {
+	start := time.Now()
+	defer func() {
+		took := time.Since(start)
+		db.logger.WithFields(logrus.Fields{
+			"action":  "object_search_completed",
+			"took":    took,
+			"offset":  offset,
+			"limit":   limit,
+			"filters": filters,
+			"sort":    sort,
+		}).Debugf("object search completed in %s", took)
+	}()
 	return db.objectSearch(ctx, offset, limit, filters, sort, additional, tenant)
 }
 
@@ -317,6 +399,16 @@ func (db *DB) ResolveReferences(ctx context.Context, objs search.Results,
 	props search.SelectProperties, groupBy *searchparams.GroupBy,
 	addl additional.Properties, tenant string,
 ) (search.Results, error) {
+	start := time.Now()
+	defer func() {
+		took := time.Since(start)
+		db.logger.WithFields(logrus.Fields{
+			"action": "resolve_references_completed",
+			"took":   took,
+			"len":    len(objs),
+			"props":  props,
+		}).Debugf("resolve references completed in %s", took)
+	}()
 	if addl.NoProps {
 		// If we have no props, there also can't be refs among them, so we can skip
 		// the refcache resolver

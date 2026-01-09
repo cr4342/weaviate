@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -28,7 +28,7 @@ import (
 
 // return value map[int]error gives the error for the index as it received it
 func (s *Shard) AddReferencesBatch(ctx context.Context, refs objects.BatchReferences) []error {
-	s.activityTracker.Add(1)
+	s.activityTrackerWrite.Add(1)
 	if err := s.isReadOnly(); err != nil {
 		return []error{err}
 	}
@@ -130,13 +130,6 @@ func (b *referencesBatcher) storeSingleBatchInLSM(ctx context.Context, batch obj
 		if err != nil {
 			errLock.Lock()
 			errs[i] = err
-			errLock.Unlock()
-			continue
-		}
-
-		if err := b.shard.mayUpsertObjectHashTree(res.next, idBytes, res.status); err != nil {
-			errLock.Lock()
-			errs[i] = fmt.Errorf("object merge in hashtree: %w", err)
 			errLock.Unlock()
 			continue
 		}
@@ -282,7 +275,7 @@ func (b *referencesBatcher) analyzeRef(obj *storobj.Object, ref objects.BatchRef
 		refs = parsed
 	}
 
-	a := inverted.NewAnalyzer(nil)
+	a := inverted.NewAnalyzer(nil, "")
 
 	countItems, err := a.RefCount(refs)
 	if err != nil {
@@ -333,21 +326,14 @@ func (b *referencesBatcher) flushWALs(ctx context.Context) {
 		}
 	}
 
-	if b.shard.hasTargetVectors() {
-		for targetVector, queue := range b.shard.Queues() {
-			if err := queue.Flush(); err != nil {
-				for i := range b.refs {
-					b.setErrorAtIndex(fmt.Errorf("target vector %s: %w", targetVector, err), i)
-				}
-			}
-		}
-	} else {
-		if err := b.shard.Queue().Flush(); err != nil {
+	_ = b.shard.ForEachVectorQueue(func(targetVector string, queue *VectorIndexQueue) error {
+		if err := queue.Flush(); err != nil {
 			for i := range b.refs {
-				b.setErrorAtIndex(err, i)
+				b.setErrorAtIndex(fmt.Errorf("target vector %s: %w", targetVector, err), i)
 			}
 		}
-	}
+		return nil
+	})
 }
 
 func (b *referencesBatcher) getSchemaPropsByName() (map[string]*models.Property, error) {

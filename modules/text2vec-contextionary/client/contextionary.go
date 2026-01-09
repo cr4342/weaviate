@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -19,15 +19,16 @@ import (
 
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
+
 	pb "github.com/weaviate/contextionary/contextionary"
 	"github.com/weaviate/weaviate/entities/models"
 	txt2vecmodels "github.com/weaviate/weaviate/modules/text2vec-contextionary/additional/models"
 	"github.com/weaviate/weaviate/modules/text2vec-contextionary/vectorizer"
 	"github.com/weaviate/weaviate/usecases/traverser"
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/status"
 )
 
 const ModelUncontactable = "module uncontactable"
@@ -44,7 +45,7 @@ func NewClient(uri string, logger logrus.FieldLogger) (*Client, error) {
 		grpc.WithTransportCredentials(insecure.NewCredentials()),
 		grpc.WithDefaultCallOptions(grpc.MaxCallRecvMsgSize(1024*1024*48)))
 	if err != nil {
-		return nil, fmt.Errorf("couldn't connect to remote contextionary gRPC server: %s", err)
+		return nil, fmt.Errorf("couldn't connect to remote contextionary gRPC server: %w", err)
 	}
 
 	client := pb.NewContextionaryClient(conn)
@@ -155,7 +156,7 @@ func (c *Client) VectorForWord(ctx context.Context, word string) ([]float32, err
 	res, err := c.grpcClient.VectorForWord(ctx, &pb.Word{Word: word})
 	if err != nil {
 		logConnectionRefused(c.logger, err)
-		return nil, fmt.Errorf("could not get vector from remote: %v", err)
+		return nil, fmt.Errorf("could not get vector from remote: %w", err)
 	}
 	v, _, _ := vectorFromProto(res)
 	return v, nil
@@ -263,7 +264,7 @@ func (c *Client) VectorForCorpi(ctx context.Context, corpi []string, overridesMa
 		}
 		st, ok := status.FromError(err)
 		if !ok || st.Code() != codes.InvalidArgument {
-			return nil, nil, fmt.Errorf("could not get vector from remote: %v", err)
+			return nil, nil, fmt.Errorf("could not get vector from remote: %w", err)
 		}
 
 		return nil, nil, vectorizer.NewErrNoUsableWordsf("%s", st.Message())
@@ -285,7 +286,7 @@ func (c *Client) NearestWordsByVector(ctx context.Context, vector []float32, n i
 	})
 	if err != nil {
 		logConnectionRefused(c.logger, err)
-		return nil, nil, fmt.Errorf("could not get nearest words by vector: %v", err)
+		return nil, nil, fmt.Errorf("could not get nearest words by vector: %w", err)
 	}
 
 	return res.Words, res.Distances, nil
@@ -322,9 +323,11 @@ func (c *Client) WaitForStartupAndValidateVersion(startupCtx context.Context,
 
 		time.Sleep(interval)
 
-		ctx, cancel := context.WithTimeout(startupCtx, 2*time.Second)
-		defer cancel()
-		v, err := c.version(ctx)
+		v, err := func() (string, error) {
+			ctx, cancel := context.WithTimeout(startupCtx, 2*time.Second)
+			defer cancel()
+			return c.version(ctx)
+		}()
 		if err != nil {
 			c.logger.WithField("action", "startup_check_contextionary").WithError(err).
 				Warnf("could not connect to contextionary at startup, trying again in 1 sec")

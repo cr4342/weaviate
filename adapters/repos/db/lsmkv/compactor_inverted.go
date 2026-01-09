@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -12,16 +12,25 @@
 package lsmkv
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/binary"
 	"encoding/gob"
+	"fmt"
 	"io"
 	"maps"
+	"math"
+
+	"github.com/weaviate/weaviate/usecases/memwatch"
 
 	"github.com/pkg/errors"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/weaviate/sroar"
+	"github.com/weaviate/weaviate/adapters/repos/db/compactor"
+	"github.com/weaviate/weaviate/adapters/repos/db/inverted/terms"
 	"github.com/weaviate/weaviate/adapters/repos/db/lsmkv/segmentindex"
+	"github.com/weaviate/weaviate/adapters/repos/db/lsmkv/varenc"
+	"github.com/weaviate/weaviate/entities/diskio"
+	"github.com/weaviate/weaviate/usecases/monitoring"
 )
 
 type compactorInverted struct {
@@ -39,7 +48,8 @@ type compactorInverted struct {
 	cleanupTombstones bool
 
 	w    io.WriteSeeker
-	bufw *bufio.Writer
+	bufw compactor.Writer
+	mw   *compactor.MemoryWriter
 
 	scratchSpacePath string
 
@@ -52,22 +62,53 @@ type compactorInverted struct {
 	propertyLengthsToClean map[uint64]uint32
 
 	invertedHeader *segmentindex.HeaderInverted
+
+	docIdEncoder varenc.VarEncEncoder[uint64]
+	tfEncoder    varenc.VarEncEncoder[uint64]
+
+	allocChecker memwatch.AllocChecker
+
+	k1, b, avgPropLen float64
+
+	enableChecksumValidation bool
+
+	segmentFile    *segmentindex.SegmentFile
+	maxNewFileSize int64
 }
 
 func newCompactorInverted(w io.WriteSeeker,
 	c1, c2 *segmentCursorInvertedReusable, level, secondaryIndexCount uint16,
 	scratchSpacePath string, cleanupTombstones bool,
+	k1, b, avgPropLen float64, maxNewFileSize int64,
+	allocChecker memwatch.AllocChecker, enableChecksumValidation bool,
 ) *compactorInverted {
+	observeWrite := monitoring.GetMetrics().FileIOWrites.With(prometheus.Labels{
+		"operation": "compaction",
+		"strategy":  StrategyInverted,
+	})
+	writeCB := func(written int64) {
+		observeWrite.Observe(float64(written))
+	}
+	meteredW := diskio.NewMeteredWriter(w, writeCB)
+	writer, mw := compactor.NewWriter(meteredW, maxNewFileSize)
+
 	return &compactorInverted{
-		c1:                  c1,
-		c2:                  c2,
-		w:                   w,
-		bufw:                bufio.NewWriterSize(w, 256*1024),
-		currentLevel:        level,
-		cleanupTombstones:   cleanupTombstones,
-		secondaryIndexCount: secondaryIndexCount,
-		scratchSpacePath:    scratchSpacePath,
-		offset:              0,
+		c1:                       c1,
+		c2:                       c2,
+		w:                        meteredW,
+		bufw:                     writer,
+		mw:                       mw,
+		currentLevel:             level,
+		cleanupTombstones:        cleanupTombstones,
+		secondaryIndexCount:      secondaryIndexCount,
+		scratchSpacePath:         scratchSpacePath,
+		offset:                   0,
+		k1:                       k1,
+		b:                        b,
+		avgPropLen:               avgPropLen,
+		enableChecksumValidation: enableChecksumValidation,
+		maxNewFileSize:           maxNewFileSize,
+		allocChecker:             allocChecker,
 	}
 }
 
@@ -78,22 +119,27 @@ func (c *compactorInverted) do() error {
 		return errors.Wrap(err, "init")
 	}
 
-	c.tombstonesToWrite, err = c.c1.segment.GetTombstones()
+	c.segmentFile = segmentindex.NewSegmentFile(
+		segmentindex.WithBufferedWriter(c.bufw),
+		segmentindex.WithChecksumsDisabled(!c.enableChecksumValidation),
+	)
+
+	c.tombstonesToWrite, err = c.c1.segment.ReadOnlyTombstones()
 	if err != nil {
 		return errors.Wrap(err, "get tombstones")
 	}
 
-	c.tombstonesToClean, err = c.c2.segment.GetTombstones()
+	c.tombstonesToClean, err = c.c2.segment.ReadOnlyTombstones()
 	if err != nil {
 		return errors.Wrap(err, "get tombstones")
 	}
 
-	propertyLengthsToWrite, err := c.c1.segment.GetPropertyLengths()
+	propertyLengthsToWrite, err := c.c1.segment.getPropertyLengths()
 	if err != nil {
 		return errors.Wrap(err, "get property lengths")
 	}
 
-	propertyLengthsToClean, err := c.c2.segment.GetPropertyLengths()
+	propertyLengthsToClean, err := c.c2.segment.getPropertyLengths()
 	if err != nil {
 		return errors.Wrap(err, "get property lengths")
 	}
@@ -105,6 +151,8 @@ func (c *compactorInverted) do() error {
 	maps.Copy(c.propertyLengthsToClean, propertyLengthsToClean)
 
 	tombstones := c.computeTombstonesAndPropLengths()
+
+	keysOffset := segmentindex.HeaderSize + segmentindex.SegmentInvertedDefaultHeaderSize + len(c.c1.segment.invertedHeader.DataFields)
 
 	kis, err := c.writeKeys()
 	if err != nil {
@@ -128,16 +176,24 @@ func (c *compactorInverted) do() error {
 	}
 
 	// flush buffered, so we can safely seek on underlying writer
-	if err := c.bufw.Flush(); err != nil {
-		return errors.Wrap(err, "flush buffered")
+	if c.mw == nil {
+		if err := c.bufw.Flush(); err != nil {
+			return fmt.Errorf("flush buffered: %w", err)
+		}
 	}
-	if err := c.writeHeader(c.currentLevel, 0, c.secondaryIndexCount,
-		treeOffset); err != nil {
+
+	c.invertedHeader.KeysOffset = uint64(keysOffset)
+	c.invertedHeader.TombstoneOffset = uint64(tombstoneOffset)
+	c.invertedHeader.PropertyLengthsOffset = uint64(propertyLengthsOffset)
+
+	version := segmentindex.ChooseHeaderVersion(c.enableChecksumValidation)
+	if err := compactor.WriteHeaders(c.mw, c.w, c.bufw, c.segmentFile, c.currentLevel, version,
+		c.secondaryIndexCount, treeOffset, segmentindex.StrategyInverted, c.invertedHeader); err != nil {
 		return errors.Wrap(err, "write header")
 	}
 
-	if err := c.writeInvertedHeader(tombstoneOffset, propertyLengthsOffset); err != nil {
-		return errors.Wrap(err, "write keys length")
+	if _, err := c.segmentFile.WriteChecksum(); err != nil {
+		return fmt.Errorf("write compactorMap segment checksum: %w", err)
 	}
 
 	return nil
@@ -160,17 +216,23 @@ func (c *compactorInverted) init() error {
 	if _, err := c.bufw.Write(make([]byte, segmentindex.SegmentInvertedDefaultHeaderSize+len(c.c1.segment.invertedHeader.DataFields))); err != nil {
 		return errors.Wrap(err, "write empty inverted header")
 	}
+
 	c.offset = segmentindex.HeaderSize + segmentindex.SegmentInvertedDefaultHeaderSize + len(c.c1.segment.invertedHeader.DataFields)
 
 	c.invertedHeader = &segmentindex.HeaderInverted{
+		Version:               0,
 		KeysOffset:            uint64(c.offset),
 		TombstoneOffset:       0,
 		PropertyLengthsOffset: 0,
-		Version:               0,
 		BlockSize:             uint8(segmentindex.SegmentInvertedDefaultBlockSize),
 		DataFieldCount:        uint8(len(c.c1.segment.invertedHeader.DataFields)),
 		DataFields:            c.c1.segment.invertedHeader.DataFields,
 	}
+
+	c.docIdEncoder = varenc.GetVarEncEncoder64(c.invertedHeader.DataFields[0])
+	c.docIdEncoder.Init(terms.BLOCK_SIZE)
+	c.tfEncoder = varenc.GetVarEncEncoder64(c.invertedHeader.DataFields[1])
+	c.tfEncoder.Init(terms.BLOCK_SIZE)
 
 	return nil
 }
@@ -178,28 +240,37 @@ func (c *compactorInverted) init() error {
 func (c *compactorInverted) writeTombstones(tombstones *sroar.Bitmap) (int, error) {
 	tombstonesBuffer := make([]byte, 0)
 
-	if tombstones != nil && tombstones.GetCardinality() > 0 {
+	if tombstones != nil && !tombstones.IsEmpty() {
 		tombstonesBuffer = tombstones.ToBuffer()
 	}
 
 	buf := make([]byte, 8)
 	binary.LittleEndian.PutUint64(buf, uint64(len(tombstonesBuffer)))
-	if _, err := c.bufw.Write(buf); err != nil {
+	if _, err := c.segmentFile.BodyWriter().Write(buf); err != nil {
 		return 0, err
 	}
 
-	if _, err := c.bufw.Write(tombstonesBuffer); err != nil {
+	if _, err := c.segmentFile.BodyWriter().Write(tombstonesBuffer); err != nil {
 		return 0, err
 	}
 	c.offset += len(tombstonesBuffer) + 8
 	return len(tombstonesBuffer) + 8, nil
 }
 
-func (c *compactorInverted) combinePropertyLengths() (uint64, uint64) {
+func (c *compactorInverted) combinePropertyLengths() (uint64, float64) {
 	count := c.c1.segment.invertedData.avgPropertyLengthsCount + c.c2.segment.invertedData.avgPropertyLengthsCount
-	sum := c.c1.segment.invertedData.avgPropertyLengthsSum + c.c2.segment.invertedData.avgPropertyLengthsSum
+	average := 0.0
+	if !math.IsNaN(c.c1.segment.invertedData.avgPropertyLengthsAvg) && !math.IsInf(c.c1.segment.invertedData.avgPropertyLengthsAvg, 0) && c.c1.segment.invertedData.avgPropertyLengthsCount > 0 {
+		average += c.c1.segment.invertedData.avgPropertyLengthsAvg * (float64(c.c1.segment.invertedData.avgPropertyLengthsCount) / float64(count))
+	}
+	if !math.IsNaN(c.c2.segment.invertedData.avgPropertyLengthsAvg) && !math.IsInf(c.c2.segment.invertedData.avgPropertyLengthsAvg, 0) && c.c2.segment.invertedData.avgPropertyLengthsCount > 0 {
+		average += c.c2.segment.invertedData.avgPropertyLengthsAvg * (float64(c.c2.segment.invertedData.avgPropertyLengthsCount) / float64(count))
+	}
 
-	return count, sum
+	if count == 0 {
+		return 0, 0
+	}
+	return count, average
 }
 
 func (c *compactorInverted) writePropertyLengths(propLengths map[uint64]uint32) (int, error) {
@@ -213,26 +284,26 @@ func (c *compactorInverted) writePropertyLengths(propLengths map[uint64]uint32) 
 		return 0, err
 	}
 
-	count, sum := c.combinePropertyLengths()
+	count, average := c.combinePropertyLengths()
 
 	buf := make([]byte, 8)
 
-	binary.LittleEndian.PutUint64(buf, sum)
-	if _, err := c.bufw.Write(buf); err != nil {
+	binary.LittleEndian.PutUint64(buf, math.Float64bits(average))
+	if _, err := c.segmentFile.BodyWriter().Write(buf); err != nil {
 		return 0, err
 	}
 
 	binary.LittleEndian.PutUint64(buf, count)
-	if _, err := c.bufw.Write(buf); err != nil {
+	if _, err := c.segmentFile.BodyWriter().Write(buf); err != nil {
 		return 0, err
 	}
 
 	binary.LittleEndian.PutUint64(buf, uint64(b.Len()))
-	if _, err := c.bufw.Write(buf); err != nil {
+	if _, err := c.segmentFile.BodyWriter().Write(buf); err != nil {
 		return 0, err
 	}
 
-	if _, err := c.bufw.Write(b.Bytes()); err != nil {
+	if _, err := c.segmentFile.BodyWriter().Write(b.Bytes()); err != nil {
 		return 0, err
 	}
 	c.offset += b.Len() + 8 + 8 + 8
@@ -254,11 +325,7 @@ func (c *compactorInverted) writeKeys() ([]segmentindex.Key, error) {
 		}
 		if bytes.Equal(key1, key2) {
 
-			value1Clean, skip := c.cleanupValues(value1)
-			if skip {
-				key1, value1, _ = c.c1.next()
-				continue
-			}
+			value1Clean, _ := c.cleanupValues(value1)
 
 			sim.reset([][]MapPair{value1Clean, value2})
 			mergedPairs, err := sim.
@@ -267,15 +334,21 @@ func (c *compactorInverted) writeKeys() ([]segmentindex.Key, error) {
 				return nil, err
 			}
 
-			if values, skip := c.cleanupValues(mergedPairs); !skip {
-				ki, err := c.writeIndividualNode(c.offset, key2, values, c.propertyLengthsToWrite)
-				if err != nil {
-					return nil, errors.Wrap(err, "write individual node (equal keys)")
-				}
-
-				c.offset = ki.ValueEnd
-				kis = append(kis, ki)
+			if len(mergedPairs) == 0 {
+				// skip key if no values left
+				key1, value1, _ = c.c1.next()
+				key2, value2, _ = c.c2.next()
+				continue
 			}
+
+			ki, err := c.writeIndividualNode(c.offset, key2, mergedPairs, c.propertyLengthsToWrite)
+			if err != nil {
+				return nil, errors.Wrap(err, "write individual node (equal keys)")
+			}
+
+			c.offset = ki.ValueEnd
+			kis = append(kis, ki)
+
 			// advance both!
 			key1, value1, _ = c.c1.next()
 			key2, value2, _ = c.c2.next()
@@ -332,7 +405,7 @@ func (c *compactorInverted) writeIndividualNode(offset int, key []byte,
 		primaryKey:  keyCopy,
 		offset:      offset,
 		propLengths: propertyLengths,
-	}.KeyIndexAndWriteTo(c.bufw)
+	}.KeyIndexAndWriteTo(c.segmentFile.BodyWriter(), c.docIdEncoder, c.tfEncoder, c.k1, c.b, c.avgPropLen)
 }
 
 func (c *compactorInverted) writeIndices(keys []segmentindex.Key) error {
@@ -340,53 +413,15 @@ func (c *compactorInverted) writeIndices(keys []segmentindex.Key) error {
 		Keys:                keys,
 		SecondaryIndexCount: c.secondaryIndexCount,
 		ScratchSpacePath:    c.scratchSpacePath,
+		ObserveWrite: monitoring.GetMetrics().FileIOWrites.With(prometheus.Labels{
+			"strategy":  StrategyInverted,
+			"operation": "writeIndices",
+		}),
+		AllocChecker: c.allocChecker,
 	}
 
-	_, err := indices.WriteTo(c.bufw)
+	_, err := indices.WriteTo(c.segmentFile.BodyWriter(), uint64(c.maxNewFileSize))
 	return err
-}
-
-// writeHeader assumes that everything has been written to the underlying
-// writer and it is now safe to seek to the beginning and override the initial
-// header
-func (c *compactorInverted) writeHeader(level, version, secondaryIndices uint16,
-	startOfIndex uint64,
-) error {
-	if _, err := c.w.Seek(0, io.SeekStart); err != nil {
-		return errors.Wrap(err, "seek to beginning to write header")
-	}
-
-	h := &segmentindex.Header{
-		Level:            level,
-		Version:          version,
-		SecondaryIndices: secondaryIndices,
-		Strategy:         segmentindex.StrategyInverted,
-		IndexStart:       startOfIndex,
-	}
-
-	if _, err := h.WriteTo(c.w); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-// writeInvertedHeader assumes that everything has been written to the underlying
-// writer and it is now safe to seek to the beginning and override the initial
-// header
-func (c *compactorInverted) writeInvertedHeader(tombstoneOffset, propertyLengthsOffset int) error {
-	if _, err := c.w.Seek(16, io.SeekStart); err != nil {
-		return errors.Wrap(err, "seek to beginning to write inverted header")
-	}
-
-	c.invertedHeader.TombstoneOffset = uint64(tombstoneOffset)
-	c.invertedHeader.PropertyLengthsOffset = uint64(propertyLengthsOffset)
-
-	if _, err := c.invertedHeader.WriteTo(c.w); err != nil {
-		return err
-	}
-
-	return nil
 }
 
 // Removes values with tombstone set from input slice. Output slice may be smaller than input one.

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -15,23 +15,33 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	enterrors "github.com/weaviate/weaviate/entities/errors"
-	"github.com/weaviate/weaviate/entities/storobj"
-
 	"github.com/cenkalti/backoff/v4"
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
+
 	"github.com/weaviate/weaviate/adapters/repos/db/indexcheckpoint"
 	"github.com/weaviate/weaviate/adapters/repos/db/queue"
+	"github.com/weaviate/weaviate/adapters/repos/db/roaringset"
+	clusterReplication "github.com/weaviate/weaviate/cluster/replication"
+	"github.com/weaviate/weaviate/cluster/replication/types"
+	usagetypes "github.com/weaviate/weaviate/cluster/usage/types"
 	"github.com/weaviate/weaviate/cluster/utils"
+	"github.com/weaviate/weaviate/entities/backup"
+	enterrors "github.com/weaviate/weaviate/entities/errors"
 	"github.com/weaviate/weaviate/entities/replication"
 	"github.com/weaviate/weaviate/entities/schema"
+	"github.com/weaviate/weaviate/entities/storobj"
+	"github.com/weaviate/weaviate/usecases/cluster"
 	"github.com/weaviate/weaviate/usecases/config"
+	configRuntime "github.com/weaviate/weaviate/usecases/config/runtime"
 	"github.com/weaviate/weaviate/usecases/memwatch"
 	"github.com/weaviate/weaviate/usecases/monitoring"
 	"github.com/weaviate/weaviate/usecases/replica"
@@ -41,12 +51,13 @@ import (
 
 type DB struct {
 	logger            logrus.FieldLogger
+	localNodeName     string
 	schemaGetter      schemaUC.SchemaGetter
 	config            Config
 	indices           map[string]*Index
 	remoteIndex       sharding.RemoteIndexClient
 	replicaClient     replica.Client
-	nodeResolver      nodeResolver
+	nodeResolver      cluster.NodeResolver
 	remoteNode        *sharding.RemoteNode
 	promMetrics       *monitoring.PrometheusMetrics
 	indexCheckpoints  *indexcheckpoint.Checkpoints
@@ -88,6 +99,18 @@ type DB struct {
 	// in the case of metrics grouping we need to observe some metrics
 	// node-centric, rather than shard-centric
 	metricsObserver *nodeWideMetricsObserver
+
+	shardLoadLimiter ShardLoadLimiter
+
+	reindexer      ShardReindexerV3
+	nodeSelector   cluster.NodeSelector
+	schemaReader   schemaUC.SchemaReader
+	replicationFSM types.ReplicationFSMReader
+
+	bitmapBufPool      roaringset.BitmapBufPool
+	bitmapBufPoolClose func()
+
+	AsyncIndexingEnabled bool
 }
 
 func (db *DB) GetSchemaGetter() schemaUC.SchemaGetter {
@@ -128,85 +151,163 @@ func (db *DB) WaitForStartup(ctx context.Context) error {
 
 func (db *DB) StartupComplete() bool { return db.startupComplete.Load() }
 
-func New(logger logrus.FieldLogger, config Config,
-	remoteIndex sharding.RemoteIndexClient, nodeResolver nodeResolver,
+// IndexGetter interface defines the methods that the service uses from db.IndexGetter
+// This allows for better testability by using interfaces instead of concrete types
+type IndexGetter interface {
+	GetIndexLike(className schema.ClassName) IndexLike
+}
+
+// IndexLike interface defines the methods that the service uses from db.Index
+// This allows for better testability by using interfaces instead of concrete types
+type IndexLike interface {
+	ForEachShard(f func(name string, shard ShardLike) error) error
+	CalculateUnloadedObjectsMetrics(ctx context.Context, tenantName string) (usagetypes.ObjectUsage, error)
+	CalculateUnloadedVectorsMetrics(ctx context.Context, tenantName string) (int64, error)
+}
+
+func New(logger logrus.FieldLogger, localNodeName string, config Config,
+	remoteIndex sharding.RemoteIndexClient, nodeResolver cluster.NodeResolver,
 	remoteNodesClient sharding.RemoteNodeClient, replicaClient replica.Client,
 	promMetrics *monitoring.PrometheusMetrics, memMonitor *memwatch.Monitor,
+	nodeSelector cluster.NodeSelector, schemaReader schemaUC.SchemaReader, replicationFSM types.ReplicationFSMReader,
 ) (*DB, error) {
 	if memMonitor == nil {
 		memMonitor = memwatch.NewDummyMonitor()
 	}
+	metricsRegisterer := monitoring.NoopRegisterer
+	if promMetrics != nil && promMetrics.Registerer != nil {
+		metricsRegisterer = promMetrics.Registerer
+	}
+
+	// delete any leftover indices that were kept for backup purposes. This should only happen after a crash.
+	// Dont return errors here for missing files etc, as we just want to do a best-effort cleanup.
+	dir, err := os.ReadDir(config.RootPath)
+	if err == nil {
+		for _, entry := range dir {
+			if !entry.IsDir() {
+				continue
+			}
+			name := entry.Name()
+			if strings.HasPrefix(name, backup.DeleteMarker) {
+				if err := os.RemoveAll(filepath.Join(config.RootPath, name)); err != nil {
+					return nil, err
+				}
+				logger.WithFields(logrus.Fields{
+					"action":     "startup",
+					"directory":  name,
+					"index_path": filepath.Join(config.RootPath, name),
+					"index":      name[len(backup.DeleteMarker):],
+				}).Info("removed partially deleted index directory: " + name + "Did Weaviate crash?")
+			}
+		}
+	}
+
 	db := &DB{
-		logger:              logger,
-		config:              config,
-		indices:             map[string]*Index{},
-		remoteIndex:         remoteIndex,
-		nodeResolver:        nodeResolver,
-		remoteNode:          sharding.NewRemoteNode(nodeResolver, remoteNodesClient),
-		replicaClient:       replicaClient,
-		promMetrics:         promMetrics,
-		shutdown:            make(chan struct{}),
-		maxNumberGoroutines: int(math.Round(config.MaxImportGoroutinesFactor * float64(runtime.GOMAXPROCS(0)))),
-		resourceScanState:   newResourceScanState(),
-		memMonitor:          memMonitor,
+		logger:               logger,
+		localNodeName:        localNodeName,
+		config:               config,
+		indices:              map[string]*Index{},
+		remoteIndex:          remoteIndex,
+		nodeResolver:         nodeResolver,
+		remoteNode:           sharding.NewRemoteNode(nodeResolver, remoteNodesClient),
+		replicaClient:        replicaClient,
+		promMetrics:          promMetrics,
+		shutdown:             make(chan struct{}),
+		maxNumberGoroutines:  int(math.Round(config.MaxImportGoroutinesFactor * float64(runtime.GOMAXPROCS(0)))),
+		resourceScanState:    newResourceScanState(),
+		memMonitor:           memMonitor,
+		shardLoadLimiter:     NewShardLoadLimiter(metricsRegisterer, config.MaximumConcurrentShardLoads),
+		reindexer:            NewShardReindexerV3Noop(),
+		nodeSelector:         nodeSelector,
+		schemaReader:         schemaReader,
+		replicationFSM:       replicationFSM,
+		bitmapBufPool:        roaringset.NewBitmapBufPoolNoop(),
+		bitmapBufPoolClose:   func() {},
+		AsyncIndexingEnabled: config.AsyncIndexingEnabled,
 	}
 
 	if db.maxNumberGoroutines == 0 {
 		return db, errors.New("no workers to add batch-jobs configured.")
 	}
-	if !asyncEnabled() {
+
+	// scheduler used by async indexing and hfresh background queues
+	db.shutDownWg.Add(1)
+	db.scheduler = queue.NewScheduler(queue.SchedulerOptions{
+		Logger:  logger,
+		OnClose: db.shutDownWg.Done,
+	})
+	db.scheduler.Start()
+
+	if !db.AsyncIndexingEnabled {
 		db.jobQueueCh = make(chan job, 100000)
 		db.shutDownWg.Add(db.maxNumberGoroutines)
 		for i := 0; i < db.maxNumberGoroutines; i++ {
 			i := i
 			enterrors.GoWrapper(func() { db.batchWorker(i == 0) }, db.logger)
 		}
-		// since queues are created regardless of the async setting, we need to
-		// create a scheduler anyway, but there is no need to start it
-		db.scheduler = queue.NewScheduler(queue.SchedulerOptions{
-			Logger: logger,
-		})
-	} else {
-		logger.Info("async indexing enabled")
-
-		db.shutDownWg.Add(1)
-		db.scheduler = queue.NewScheduler(queue.SchedulerOptions{
-			Logger:  logger,
-			OnClose: db.shutDownWg.Done,
-		})
-
-		db.scheduler.Start()
 	}
 
 	return db, nil
 }
 
 type Config struct {
-	RootPath                       string
-	QueryLimit                     int64
-	QueryMaximumResults            int64
-	QueryNestedRefLimit            int64
-	ResourceUsage                  config.ResourceUsage
-	MaxImportGoroutinesFactor      float64
-	MemtablesFlushDirtyAfter       int
-	MemtablesInitialSizeMB         int
-	MemtablesMaxSizeMB             int
-	MemtablesMinActiveSeconds      int
-	MemtablesMaxActiveSeconds      int
-	SegmentsCleanupIntervalSeconds int
-	SeparateObjectsCompactions     bool
-	MaxSegmentSize                 int64
-	HNSWMaxLogSize                 int64
-	HNSWWaitForCachePrefill        bool
-	HNSWFlatSearchConcurrency      int
-	VisitedListPoolMaxSize         int
-	TrackVectorDimensions          bool
-	ServerVersion                  string
-	GitHash                        string
-	AvoidMMap                      bool
-	DisableLazyLoadShards          bool
-	ForceFullReplicasSearch        bool
-	Replication                    replication.GlobalConfig
+	RootPath                            string
+	QueryLimit                          int64
+	QueryMaximumResults                 int64
+	QueryHybridMaximumResults           int64
+	QueryNestedRefLimit                 int64
+	ResourceUsage                       config.ResourceUsage
+	MaxImportGoroutinesFactor           float64
+	LazySegmentsDisabled                bool
+	SegmentInfoIntoFileNameEnabled      bool
+	WriteMetadataFilesEnabled           bool
+	MemtablesFlushDirtyAfter            int
+	MemtablesInitialSizeMB              int
+	MemtablesMaxSizeMB                  int
+	MemtablesMinActiveSeconds           int
+	MemtablesMaxActiveSeconds           int
+	MinMMapSize                         int64
+	MaxReuseWalSize                     int64
+	SegmentsCleanupIntervalSeconds      int
+	SeparateObjectsCompactions          bool
+	MaxSegmentSize                      int64
+	TrackVectorDimensions               bool
+	TrackVectorDimensionsInterval       time.Duration
+	UsageEnabled                        bool
+	ServerVersion                       string
+	GitHash                             string
+	AvoidMMap                           bool
+	DisableLazyLoadShards               bool
+	ForceFullReplicasSearch             bool
+	TransferInactivityTimeout           time.Duration
+	LSMEnableSegmentsChecksumValidation bool
+	Replication                         replication.GlobalConfig
+	MaximumConcurrentShardLoads         int
+	CycleManagerRoutinesFactor          int
+	IndexRangeableInMemory              bool
+
+	HNSWMaxLogSize                               int64
+	HNSWDisableSnapshots                         bool
+	HNSWSnapshotIntervalSeconds                  int
+	HNSWSnapshotOnStartup                        bool
+	HNSWSnapshotMinDeltaCommitlogsNumber         int
+	HNSWSnapshotMinDeltaCommitlogsSizePercentage int
+	HNSWWaitForCachePrefill                      bool
+	HNSWFlatSearchConcurrency                    int
+	HNSWAcornFilterRatio                         float64
+	HNSWGeoIndexEF                               int
+	VisitedListPoolMaxSize                       int
+
+	TenantActivityReadLogLevel  *configRuntime.DynamicValue[string]
+	TenantActivityWriteLogLevel *configRuntime.DynamicValue[string]
+	QuerySlowLogEnabled         *configRuntime.DynamicValue[bool]
+	QuerySlowLogThreshold       *configRuntime.DynamicValue[time.Duration]
+	InvertedSorterDisabled      *configRuntime.DynamicValue[bool]
+	MaintenanceModeEnabled      func() bool
+	AsyncIndexingEnabled        bool
+
+	HFreshEnabled   bool
+	OperationalMode *configRuntime.DynamicValue[string]
 }
 
 // GetIndex returns the index if it exists or nil if it doesn't
@@ -292,8 +393,9 @@ func (db *DB) DeleteIndex(className schema.ClassName) error {
 
 func (db *DB) Shutdown(ctx context.Context) error {
 	db.shutdown <- struct{}{}
+	db.bitmapBufPoolClose()
 
-	if !asyncEnabled() {
+	if !db.AsyncIndexingEnabled {
 		// shut down the workers that add objects to
 		for i := 0; i < db.maxNumberGoroutines; i++ {
 			db.jobQueueCh <- job{
@@ -302,12 +404,10 @@ func (db *DB) Shutdown(ctx context.Context) error {
 		}
 	}
 
-	if asyncEnabled() {
-		// shut down the async workers
-		err := db.scheduler.Close()
-		if err != nil {
-			return errors.Wrap(err, "close scheduler")
-		}
+	// shut down the async workers
+	err := db.scheduler.Close()
+	if err != nil {
+		return errors.Wrap(err, "close scheduler")
 	}
 
 	if db.metricsObserver != nil {
@@ -324,7 +424,7 @@ func (db *DB) Shutdown(ctx context.Context) error {
 
 	db.shutDownWg.Wait() // wait until job queue shutdown is completed
 
-	if asyncEnabled() {
+	if db.AsyncIndexingEnabled {
 		db.indexCheckpoints.Close()
 	}
 
@@ -347,8 +447,11 @@ func (db *DB) batchWorker(first bool) {
 			db.shutDownWg.Done()
 			return
 		}
-		jobToAdd.batcher.storeSingleObjectInAdditionalStorage(jobToAdd.ctx, jobToAdd.object, jobToAdd.status, jobToAdd.index)
-		jobToAdd.batcher.wg.Done()
+		func() {
+			defer jobToAdd.batcher.wg.Done()
+			jobToAdd.batcher.storeSingleObjectInAdditionalStorage(jobToAdd.ctx, jobToAdd.object, jobToAdd.status, jobToAdd.index)
+		}()
+
 		objectCounter += 1
 		if first && time.Now().After(checkTime) { // only have one worker report the rate per second
 			db.ratePerSecond.Store(int64(objectCounter * db.maxNumberGoroutines))
@@ -357,4 +460,27 @@ func (db *DB) batchWorker(first bool) {
 			checkTime = time.Now().Add(time.Second)
 		}
 	}
+}
+
+func (db *DB) WithReindexer(reindexer ShardReindexerV3) *DB {
+	db.reindexer = reindexer
+	return db
+}
+
+func (db *DB) SetNodeSelector(nodeSelector cluster.NodeSelector) {
+	db.nodeSelector = nodeSelector
+}
+
+func (db *DB) SetSchemaReader(schemaReader schemaUC.SchemaReader) {
+	db.schemaReader = schemaReader
+}
+
+func (db *DB) SetReplicationFSM(replicationFsm *clusterReplication.ShardReplicationFSM) {
+	db.replicationFSM = replicationFsm
+}
+
+func (db *DB) WithBitmapBufPool(bufPool roaringset.BitmapBufPool, close func()) *DB {
+	db.bitmapBufPool = bufPool
+	db.bitmapBufPoolClose = close
+	return db
 }

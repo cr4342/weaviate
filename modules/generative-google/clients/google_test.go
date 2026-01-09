@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -35,6 +35,7 @@ func nullLogger() logrus.FieldLogger {
 
 func TestGetAnswer(t *testing.T) {
 	t.Run("when the server has a successful answer ", func(t *testing.T) {
+		prompt := "John"
 		handler := &testAnswerHandler{
 			t: t,
 			answer: generateResponse{
@@ -42,7 +43,7 @@ func TestGetAnswer(t *testing.T) {
 					{
 						Candidates: []candidate{
 							{
-								Content: "John",
+								Content: &prompt,
 							},
 						},
 					},
@@ -57,19 +58,19 @@ func TestGetAnswer(t *testing.T) {
 			apiKey:       "apiKey",
 			httpClient:   &http.Client{},
 			googleApiKey: apikey.NewGoogleApiKey(),
-			buildUrlFn: func(useGenerativeAI bool, apiEndoint, projectID, modelID, region string) string {
+			buildUrlFn: func(useGenerativeAI bool, apiEndpoint, projectID, modelID, region string) string {
 				return server.URL
 			},
 			logger: nullLogger(),
 		}
 
 		params := googleparams.Params{ApiEndpoint: server.URL}
-		textProperties := []map[string]string{{"prop": "My name is john"}}
+		props := []*modulecapabilities.GenerateProperties{{Text: map[string]string{"prop": "My name is john"}}}
 		expected := modulecapabilities.GenerateResponse{
 			Result: ptString("John"),
 		}
 
-		res, err := c.GenerateAllResults(context.Background(), textProperties, "What is my name?", params, false, nil)
+		res, err := c.GenerateAllResults(context.Background(), props, "What is my name?", params, false, nil)
 
 		assert.Nil(t, err)
 		assert.Equal(t, expected, *res)
@@ -90,15 +91,15 @@ func TestGetAnswer(t *testing.T) {
 			apiKey:       "apiKey",
 			httpClient:   &http.Client{},
 			googleApiKey: apikey.NewGoogleApiKey(),
-			buildUrlFn: func(useGenerativeAI bool, apiEndoint, projectID, modelID, region string) string {
+			buildUrlFn: func(useGenerativeAI bool, apiEndpoint, projectID, modelID, region string) string {
 				return server.URL
 			},
 			logger: nullLogger(),
 		}
 
-		textProperties := []map[string]string{{"prop": "My name is john"}}
+		props := []*modulecapabilities.GenerateProperties{{Text: map[string]string{"prop": "My name is john"}}}
 
-		_, err := c.GenerateAllResults(context.Background(), textProperties, "What is my name?", nil, false, nil)
+		_, err := c.GenerateAllResults(context.Background(), props, "What is my name?", nil, false, nil)
 
 		require.NotNil(t, err)
 		assert.EqualError(t, err, "connection to Google failed with status: 500 error: some error from the server")

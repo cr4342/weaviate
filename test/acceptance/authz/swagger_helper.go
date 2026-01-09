@@ -4,17 +4,18 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
 
-package test
+package authz
 
 import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"os"
 	"sort"
 	"strings"
@@ -24,9 +25,9 @@ import (
 	"github.com/go-openapi/spec"
 	"github.com/go-openapi/strfmt"
 	"github.com/google/uuid"
+
 	"github.com/weaviate/weaviate/entities/models"
 	eschema "github.com/weaviate/weaviate/entities/schema"
-	"golang.org/x/exp/rand"
 )
 
 type endpoint struct {
@@ -57,7 +58,7 @@ func newCollector() (*collector, error) {
 func (c *collector) collectEndpoints() ([]endpoint, error) {
 	document, err := loads.Spec("../../../openapi-specs/schema.json")
 	if err != nil {
-		return nil, fmt.Errorf("failed to load Swagger spec: %v", err)
+		return nil, fmt.Errorf("failed to load Swagger spec: %w", err)
 	}
 
 	specDoc := document.Spec()
@@ -77,12 +78,16 @@ func (c *collector) collectEndpoints() ([]endpoint, error) {
 				continue
 			}
 
+			if !strings.Contains(path, "group") || method != "POST" {
+				continue
+			}
+
 			var requestBodyData []byte
 			for _, param := range operation.Parameters {
 				if param.In == "body" && param.Schema != nil {
 					requestBodyData, err = generateValidRequestBody(&param, specDoc.Definitions)
 					if err != nil {
-						return nil, fmt.Errorf("failed to generate request body data: %v", err)
+						return nil, fmt.Errorf("failed to generate request body data: %w", err)
 					}
 				}
 			}
@@ -99,9 +104,12 @@ func (c *collector) collectEndpoints() ([]endpoint, error) {
 		}
 	}
 
+	// NOTE: Sorting is done to keep the endpoints order deterministic,
+	// because the default order returned by swagger apis are random
+	// which can cause trouble say if GET is called after DELETE endpoints.
 	sort.Slice(c.endpoints, func(i, j int) bool {
 		if c.endpoints[i].path == c.endpoints[j].path {
-			return c.endpoints[i].method < c.endpoints[j].method
+			return c.endpoints[i].method > c.endpoints[j].method
 		}
 		return c.endpoints[i].path < c.endpoints[j].path
 	})
@@ -147,6 +155,18 @@ func generateValidRequestBody(param *spec.Parameter, definitions map[string]spec
 }
 
 func generateValidData(schema *spec.Schema, definitions map[string]spec.Schema) ([]byte, error) {
+	// needs to be at the top, because it contains a SingleRef
+	if strings.Contains(schema.Ref.String(), "MultipleRef") {
+		ref := &models.MultipleRef{
+			&models.SingleRef{Beacon: strfmt.URI(fmt.Sprintf("weaviate://localhost/ABC/%s", uuid.New().String()))},
+		}
+		jsonData, err := json.Marshal(ref)
+		if err != nil {
+			return nil, fmt.Errorf("failed to marshal mock data: %w", err)
+		}
+		return jsonData, nil
+	}
+
 	if schema.Ref.String() != "" {
 		ref := schema.Ref.String()
 
@@ -167,7 +187,7 @@ func generateValidData(schema *spec.Schema, definitions map[string]spec.Schema) 
 	switch schema.Type[0] {
 	case "string":
 		if len(schema.Enum) > 0 {
-			mockData = schema.Enum[rand.Intn(len(schema.Enum))]
+			mockData = schema.Enum[len(schema.Enum)-1] // important for authZ groups, where only OIDC is supported
 		} else if schema.Format == "uuid" {
 			mockData = uuid.New().String()
 		} else if schema.Format == "date-time" {
@@ -176,9 +196,9 @@ func generateValidData(schema *spec.Schema, definitions map[string]spec.Schema) 
 			mockData = "ABC"
 		}
 	case "integer":
-		mockData = rand.Intn(100)
+		mockData = rand.IntN(100)
 	case "boolean":
-		mockData = rand.Intn(2) == 0
+		mockData = rand.IntN(2) == 0
 	case "array":
 		var array []interface{}
 		if schema.Items != nil && schema.Items.Schema != nil {
@@ -194,7 +214,7 @@ func generateValidData(schema *spec.Schema, definitions map[string]spec.Schema) 
 				mockData = array
 				jsonData, err := json.Marshal(mockData)
 				if err != nil {
-					return nil, fmt.Errorf("failed to marshal mock data: %v", err)
+					return nil, fmt.Errorf("failed to marshal mock data: %w", err)
 				}
 				return jsonData, nil
 			}
@@ -214,7 +234,7 @@ func generateValidData(schema *spec.Schema, definitions map[string]spec.Schema) 
 				mockData = array
 				jsonData, err := json.Marshal(mockData)
 				if err != nil {
-					return nil, fmt.Errorf("failed to marshal mock data: %v", err)
+					return nil, fmt.Errorf("failed to marshal mock data: %w", err)
 				}
 				return jsonData, nil
 			}
@@ -228,7 +248,7 @@ func generateValidData(schema *spec.Schema, definitions map[string]spec.Schema) 
 				mockData = array
 				jsonData, err := json.Marshal(mockData)
 				if err != nil {
-					return nil, fmt.Errorf("failed to marshal mock data: %v", err)
+					return nil, fmt.Errorf("failed to marshal mock data: %w", err)
 				}
 				return jsonData, nil
 			}
@@ -240,6 +260,18 @@ func generateValidData(schema *spec.Schema, definitions map[string]spec.Schema) 
 					return nil, err
 				}
 				itemSchema = refSchema
+				data, err := generateValidData(itemSchema, definitions)
+				if err != nil {
+					return nil, err
+				}
+				var dd interface{}
+				err = json.Unmarshal(data, &dd)
+				if err != nil {
+					return nil, err
+				}
+				array = append(array, dd)
+			}
+			if itemSchema.Type[0] == "string" {
 				data, err := generateValidData(itemSchema, definitions)
 				if err != nil {
 					return nil, err
@@ -272,7 +304,7 @@ func generateValidData(schema *spec.Schema, definitions map[string]spec.Schema) 
 
 	jsonData, err := json.Marshal(mockData)
 	if err != nil {
-		return nil, fmt.Errorf("failed to marshal mock data: %v", err)
+		return nil, fmt.Errorf("failed to marshal mock data: %w", err)
 	}
 	return jsonData, nil
 }

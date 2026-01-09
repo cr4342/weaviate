@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -28,7 +28,7 @@ import (
 const GetRolesForUserOKCode int = 200
 
 /*
-GetRolesForUserOK Role assigned users
+GetRolesForUserOK Roles assigned to the user.
 
 swagger:response getRolesForUserOK
 */
@@ -76,7 +76,7 @@ func (o *GetRolesForUserOK) WriteResponse(rw http.ResponseWriter, producer runti
 const GetRolesForUserBadRequestCode int = 400
 
 /*
-GetRolesForUserBadRequest Bad request
+GetRolesForUserBadRequest Malformed request.
 
 swagger:response getRolesForUserBadRequest
 */
@@ -191,7 +191,7 @@ func (o *GetRolesForUserForbidden) WriteResponse(rw http.ResponseWriter, produce
 const GetRolesForUserNotFoundCode int = 404
 
 /*
-GetRolesForUserNotFound no role found for user
+GetRolesForUserNotFound No roles found for specified user.
 
 swagger:response getRolesForUserNotFound
 */
@@ -210,6 +210,51 @@ func (o *GetRolesForUserNotFound) WriteResponse(rw http.ResponseWriter, producer
 	rw.Header().Del(runtime.HeaderContentType) //Remove Content-Type on empty responses
 
 	rw.WriteHeader(404)
+}
+
+// GetRolesForUserUnprocessableEntityCode is the HTTP code returned for type GetRolesForUserUnprocessableEntity
+const GetRolesForUserUnprocessableEntityCode int = 422
+
+/*
+GetRolesForUserUnprocessableEntity The request syntax is correct, but the server couldn't process it due to semantic issues. Please check the values in your request.
+
+swagger:response getRolesForUserUnprocessableEntity
+*/
+type GetRolesForUserUnprocessableEntity struct {
+
+	/*
+	  In: Body
+	*/
+	Payload *models.ErrorResponse `json:"body,omitempty"`
+}
+
+// NewGetRolesForUserUnprocessableEntity creates GetRolesForUserUnprocessableEntity with default headers values
+func NewGetRolesForUserUnprocessableEntity() *GetRolesForUserUnprocessableEntity {
+
+	return &GetRolesForUserUnprocessableEntity{}
+}
+
+// WithPayload adds the payload to the get roles for user unprocessable entity response
+func (o *GetRolesForUserUnprocessableEntity) WithPayload(payload *models.ErrorResponse) *GetRolesForUserUnprocessableEntity {
+	o.Payload = payload
+	return o
+}
+
+// SetPayload sets the payload to the get roles for user unprocessable entity response
+func (o *GetRolesForUserUnprocessableEntity) SetPayload(payload *models.ErrorResponse) {
+	o.Payload = payload
+}
+
+// WriteResponse to the client
+func (o *GetRolesForUserUnprocessableEntity) WriteResponse(rw http.ResponseWriter, producer runtime.Producer) {
+
+	rw.WriteHeader(422)
+	if o.Payload != nil {
+		payload := o.Payload
+		if err := producer.Produce(rw, payload); err != nil {
+			panic(err) // let the recovery middleware deal with this
+		}
+	}
 }
 
 // GetRolesForUserInternalServerErrorCode is the HTTP code returned for type GetRolesForUserInternalServerError

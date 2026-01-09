@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -51,7 +51,9 @@ func TestWriteAheadLogThreshold_Replace(t *testing.T) {
 		cyclemanager.NewCallbackGroupNoop(), flushCallbacks,
 		WithStrategy(StrategyReplace),
 		WithMemtableThreshold(1024*1024*1024),
-		WithWalThreshold(walThreshold))
+		WithWalThreshold(walThreshold),
+		WithMinWalThreshold(0), // small enough to not affect this test
+	)
 	require.Nil(t, err)
 
 	// generate only a small amount of sequential values. this allows
@@ -99,8 +101,8 @@ func TestWriteAheadLogThreshold_Replace(t *testing.T) {
 			}
 
 			bucket.flushLock.RLock()
-			walFile := bucket.active.commitlog.path
-			walSize := bucket.active.commitlog.Size()
+			walFile := bucket.active.commitlogWalPath()
+			walSize := bucket.active.commitlogSize()
 			bucket.flushLock.RUnlock()
 
 			if firstWalFile == "" {
@@ -152,7 +154,9 @@ func TestMemtableThreshold_Replace(t *testing.T) {
 	bucket, err := NewBucketCreator().NewBucket(testCtx(), dirName, "", nullLogger(), nil,
 		cyclemanager.NewCallbackGroupNoop(), flushCallbacks,
 		WithStrategy(StrategyReplace),
-		WithMemtableThreshold(memtableThreshold))
+		WithMemtableThreshold(memtableThreshold),
+		WithMinWalThreshold(0),
+	)
 	require.Nil(t, err)
 
 	t.Run("generate random data", func(t *testing.T) {
@@ -199,7 +203,7 @@ func TestMemtableThreshold_Replace(t *testing.T) {
 			}
 
 			bucket.flushLock.RLock()
-			activePath := bucket.active.path
+			activePath := bucket.active.Path()
 			activeSize := bucket.active.Size()
 			bucket.flushLock.RUnlock()
 
@@ -247,15 +251,16 @@ func TestMemtableFlushesIfDirty(t *testing.T) {
 			WithStrategy(StrategyReplace),
 			WithMemtableThreshold(1e12), // large enough to not affect this test
 			WithWalThreshold(1e12),      // large enough to not affect this test
+			WithMinWalThreshold(0),      // small enough to not affect this test
 			WithDirtyThreshold(10*time.Millisecond),
 		)
 		require.Nil(t, err)
 
 		t.Run("assert no segments exist initially", func(t *testing.T) {
-			bucket.disk.maintenanceLock.RLock()
-			defer bucket.disk.maintenanceLock.RUnlock()
+			segments, release := bucket.disk.getConsistentViewOfSegments()
+			defer release()
 
-			assert.Equal(t, 0, len(bucket.disk.segments))
+			assert.Equal(t, 0, len(segments))
 		})
 
 		t.Run("wait until dirty threshold has passed", func(t *testing.T) {
@@ -265,10 +270,10 @@ func TestMemtableFlushesIfDirty(t *testing.T) {
 		})
 
 		t.Run("assert no segments exist even after passing the dirty threshold", func(t *testing.T) {
-			bucket.disk.maintenanceLock.RLock()
-			defer bucket.disk.maintenanceLock.RUnlock()
+			segments, release := bucket.disk.getConsistentViewOfSegments()
+			defer release()
 
-			assert.Equal(t, 0, len(bucket.disk.segments))
+			assert.Equal(t, 0, len(segments))
 		})
 
 		t.Run("shutdown bucket", func(t *testing.T) {
@@ -291,6 +296,7 @@ func TestMemtableFlushesIfDirty(t *testing.T) {
 			WithStrategy(StrategyReplace),
 			WithMemtableThreshold(1e12), // large enough to not affect this test
 			WithWalThreshold(1e12),      // large enough to not affect this test
+			WithMinWalThreshold(0),      // small enough to not affect this test
 			WithDirtyThreshold(50*time.Millisecond),
 		)
 		require.Nil(t, err)
@@ -300,10 +306,10 @@ func TestMemtableFlushesIfDirty(t *testing.T) {
 		})
 
 		t.Run("assert no segments exist initially", func(t *testing.T) {
-			bucket.disk.maintenanceLock.RLock()
-			defer bucket.disk.maintenanceLock.RUnlock()
+			segments, release := bucket.disk.getConsistentViewOfSegments()
+			defer release()
 
-			assert.Equal(t, 0, len(bucket.disk.segments))
+			assert.Equal(t, 0, len(segments))
 		})
 
 		t.Run("wait until dirty threshold has passed", func(t *testing.T) {
@@ -313,10 +319,10 @@ func TestMemtableFlushesIfDirty(t *testing.T) {
 		})
 
 		t.Run("assert that a flush has occurred (and one segment exists)", func(t *testing.T) {
-			bucket.disk.maintenanceLock.RLock()
-			defer bucket.disk.maintenanceLock.RUnlock()
+			segments, release := bucket.disk.getConsistentViewOfSegments()
+			defer release()
 
-			assert.Equal(t, 1, len(bucket.disk.segments))
+			assert.Equal(t, 1, len(segments))
 		})
 
 		t.Run("shutdown bucket", func(t *testing.T) {
@@ -339,6 +345,7 @@ func TestMemtableFlushesIfDirty(t *testing.T) {
 			WithStrategy(StrategyReplace),
 			WithMemtableThreshold(1e12), // large enough to not affect this test
 			WithWalThreshold(1e12),      // large enough to not affect this test
+			WithMinWalThreshold(0),      // small enough to not affect this test
 			WithDirtyThreshold(50*time.Millisecond),
 		)
 		require.Nil(t, err)
@@ -348,10 +355,10 @@ func TestMemtableFlushesIfDirty(t *testing.T) {
 		})
 
 		t.Run("assert no segments exist initially", func(t *testing.T) {
-			bucket.disk.maintenanceLock.RLock()
-			defer bucket.disk.maintenanceLock.RUnlock()
+			segments, release := bucket.disk.getConsistentViewOfSegments()
+			defer release()
 
-			assert.Equal(t, 0, len(bucket.disk.segments))
+			assert.Equal(t, 0, len(segments))
 		})
 
 		t.Run("keep importing crossing the dirty threshold", func(t *testing.T) {
@@ -368,11 +375,11 @@ func TestMemtableFlushesIfDirty(t *testing.T) {
 		})
 
 		t.Run("assert that flush has occurred in the meantime", func(t *testing.T) {
-			bucket.disk.maintenanceLock.RLock()
-			defer bucket.disk.maintenanceLock.RUnlock()
+			segments, release := bucket.disk.getConsistentViewOfSegments()
+			defer release()
 
 			// at least 2 segments should be created already
-			assert.GreaterOrEqual(t, len(bucket.disk.segments), 2)
+			assert.GreaterOrEqual(t, len(segments), 2)
 		})
 
 		t.Run("shutdown bucket", func(t *testing.T) {

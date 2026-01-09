@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -23,11 +23,14 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/entities/schema"
 	"github.com/weaviate/weaviate/entities/schema/test_utils"
 	"github.com/weaviate/weaviate/entities/search"
+	"github.com/weaviate/weaviate/entities/versioned"
 	"github.com/weaviate/weaviate/usecases/config"
+	"github.com/weaviate/weaviate/usecases/config/runtime"
 	"github.com/weaviate/weaviate/usecases/objects/validation"
 )
 
@@ -41,7 +44,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 
 	autoSchemaEnabledFields := fields{
 		config: config.AutoSchema{
-			Enabled: true,
+			Enabled: runtime.NewDynamicValue(true),
 		},
 	}
 
@@ -56,7 +59,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "fail determining type of nested array (1)",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled:       true,
+					Enabled:       runtime.NewDynamicValue(true),
 					DefaultString: schema.DataTypeText.String(),
 				},
 			},
@@ -69,7 +72,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "fail determining type of nested array (2)",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled:       true,
+					Enabled:       runtime.NewDynamicValue(true),
 					DefaultString: schema.DataTypeText.String(),
 				},
 			},
@@ -82,7 +85,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "fail determining type of mixed elements in array",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled:       true,
+					Enabled:       runtime.NewDynamicValue(true),
 					DefaultString: schema.DataTypeText.String(),
 				},
 			},
@@ -95,7 +98,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "fail determining type of mixed refs and objects (1)",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled: true,
+					Enabled: runtime.NewDynamicValue(true),
 				},
 			},
 			args: args{
@@ -110,7 +113,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "fail determining type of mixed refs and objects (2)",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled: true,
+					Enabled: runtime.NewDynamicValue(true),
 				},
 			},
 			args: args{
@@ -125,7 +128,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine text",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled:       true,
+					Enabled:       runtime.NewDynamicValue(true),
 					DefaultString: schema.DataTypeText.String(),
 				},
 			},
@@ -138,7 +141,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine text (implicit)",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled: true,
+					Enabled: runtime.NewDynamicValue(true),
 				},
 			},
 			args: args{
@@ -150,7 +153,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine date",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled:     true,
+					Enabled:     runtime.NewDynamicValue(true),
 					DefaultDate: "date",
 				},
 			},
@@ -163,7 +166,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine uuid (1)",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled: true,
+					Enabled: runtime.NewDynamicValue(true),
 				},
 			},
 			args: args{
@@ -175,7 +178,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine uuid (2)",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled: true,
+					Enabled: runtime.NewDynamicValue(true),
 				},
 			},
 			args: args{
@@ -187,7 +190,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine int",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled:       true,
+					Enabled:       runtime.NewDynamicValue(true),
 					DefaultNumber: "int",
 				},
 			},
@@ -200,7 +203,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine number",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled:       true,
+					Enabled:       runtime.NewDynamicValue(true),
 					DefaultNumber: "number",
 				},
 			},
@@ -213,7 +216,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine boolean",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled:       true,
+					Enabled:       runtime.NewDynamicValue(true),
 					DefaultNumber: "number",
 				},
 			},
@@ -226,7 +229,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine geoCoordinates",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled: true,
+					Enabled: runtime.NewDynamicValue(true),
 				},
 			},
 			args: args{
@@ -241,7 +244,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine phoneNumber",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled: true,
+					Enabled: runtime.NewDynamicValue(true),
 				},
 			},
 			args: args{
@@ -255,7 +258,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine phoneNumber (2)",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled: true,
+					Enabled: runtime.NewDynamicValue(true),
 				},
 			},
 			args: args{
@@ -270,7 +273,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine cross reference",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled: true,
+					Enabled: runtime.NewDynamicValue(true),
 				},
 			},
 			args: args{
@@ -284,7 +287,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine cross references",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled: true,
+					Enabled: runtime.NewDynamicValue(true),
 				},
 			},
 			args: args{
@@ -299,7 +302,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine text array",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled:       true,
+					Enabled:       runtime.NewDynamicValue(true),
 					DefaultString: schema.DataTypeText.String(),
 				},
 			},
@@ -312,7 +315,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine text array (implicit)",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled: true,
+					Enabled: runtime.NewDynamicValue(true),
 				},
 			},
 			args: args{
@@ -324,7 +327,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine int array",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled:       true,
+					Enabled:       runtime.NewDynamicValue(true),
 					DefaultNumber: "int",
 				},
 			},
@@ -337,7 +340,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine number array",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled:       true,
+					Enabled:       runtime.NewDynamicValue(true),
 					DefaultNumber: "number",
 				},
 			},
@@ -350,7 +353,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine boolean array",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled: true,
+					Enabled: runtime.NewDynamicValue(true),
 				},
 			},
 			args: args{
@@ -362,7 +365,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine date array",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled:     true,
+					Enabled:     runtime.NewDynamicValue(true),
 					DefaultDate: "date",
 				},
 			},
@@ -375,7 +378,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine uuid array (1)",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled: true,
+					Enabled: runtime.NewDynamicValue(true),
 				},
 			},
 			args: args{
@@ -390,7 +393,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine uuid array (2)",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled: true,
+					Enabled: runtime.NewDynamicValue(true),
 				},
 			},
 			args: args{
@@ -405,7 +408,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine mixed string arrays, string first",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled: true,
+					Enabled: runtime.NewDynamicValue(true),
 				},
 			},
 			args: args{
@@ -420,7 +423,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine mixed string/UUID arrays, string later",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled: true,
+					Enabled: runtime.NewDynamicValue(true),
 				},
 			},
 			args: args{
@@ -435,7 +438,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "determine mixed string/date arrays, string later",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled: true,
+					Enabled: runtime.NewDynamicValue(true),
 				},
 			},
 			args: args{
@@ -450,7 +453,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "[deprecated string] determine string",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled:       true,
+					Enabled:       runtime.NewDynamicValue(true),
 					DefaultString: schema.DataTypeString.String(),
 				},
 			},
@@ -463,7 +466,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			name: "[deprecated string] determine string array",
 			fields: fields{
 				config: config.AutoSchema{
-					Enabled:       true,
+					Enabled:       runtime.NewDynamicValue(true),
 					DefaultString: schema.DataTypeString.String(),
 				},
 			},
@@ -561,7 +564,7 @@ func Test_autoSchemaManager_determineType(t *testing.T) {
 			Return(&search.Result{ClassName: "Publication"}, nil).Once()
 		vectorRepo.On("ObjectByID", strfmt.UUID("df48b9f6-ba48-470c-bf6a-57657cb07391"), mock.Anything, mock.Anything, mock.Anything).
 			Return(&search.Result{ClassName: "Article"}, nil).Once()
-		m := &autoSchemaManager{
+		m := &AutoSchemaManager{
 			schemaManager: &fakeSchemaManager{},
 			vectorRepo:    vectorRepo,
 			config:        tt.fields.config,
@@ -590,11 +593,11 @@ func Test_autoSchemaManager_autoSchema_emptyRequest(t *testing.T) {
 		Return(&search.Result{ClassName: "Publication"}, nil).Once()
 	schemaManager := &fakeSchemaManager{}
 	logger, _ := test.NewNullLogger()
-	autoSchemaManager := &autoSchemaManager{
+	autoSchemaManager := &AutoSchemaManager{
 		schemaManager: schemaManager,
 		vectorRepo:    vectorRepo,
 		config: config.AutoSchema{
-			Enabled:       true,
+			Enabled:       runtime.NewDynamicValue(true),
 			DefaultString: schema.DataTypeText.String(),
 			DefaultNumber: "number",
 			DefaultDate:   "date",
@@ -605,7 +608,9 @@ func Test_autoSchemaManager_autoSchema_emptyRequest(t *testing.T) {
 
 	var obj *models.Object
 
-	_, err := autoSchemaManager.autoSchema(context.Background(), &models.Principal{}, true, obj)
+	knownClasses := map[string]versioned.Class{}
+
+	_, err := autoSchemaManager.autoSchema(context.Background(), &models.Principal{}, true, knownClasses, obj)
 	assert.EqualError(t, fmt.Errorf(validation.ErrorMissingObject), err.Error())
 }
 
@@ -616,11 +621,11 @@ func Test_autoSchemaManager_autoSchema_create(t *testing.T) {
 		Return(&search.Result{ClassName: "Publication"}, nil).Once()
 	schemaManager := &fakeSchemaManager{}
 	logger, _ := test.NewNullLogger()
-	autoSchemaManager := &autoSchemaManager{
+	autoSchemaManager := &AutoSchemaManager{
 		schemaManager: schemaManager,
 		vectorRepo:    vectorRepo,
 		config: config.AutoSchema{
-			Enabled:       true,
+			Enabled:       runtime.NewDynamicValue(true),
 			DefaultString: schema.DataTypeText.String(),
 			DefaultNumber: "number",
 			DefaultDate:   "date",
@@ -638,9 +643,11 @@ func Test_autoSchemaManager_autoSchema_create(t *testing.T) {
 			"numberArray":     []interface{}{json.Number("30")},
 		},
 	}
+	knownClasses := map[string]versioned.Class{}
+
 	// when
 	schemaBefore := schemaManager.GetSchemaResponse
-	_, err := autoSchemaManager.autoSchema(context.Background(), &models.Principal{}, true, obj)
+	_, err := autoSchemaManager.autoSchema(context.Background(), &models.Principal{}, true, knownClasses, obj)
 	schemaAfter := schemaManager.GetSchemaResponse
 
 	// then
@@ -648,23 +655,28 @@ func Test_autoSchemaManager_autoSchema_create(t *testing.T) {
 	require.Nil(t, err)
 	require.NotNil(t, schemaAfter.Objects)
 	assert.Equal(t, 1, len(schemaAfter.Objects.Classes))
-	assert.Equal(t, "Publication", (schemaAfter.Objects.Classes)[0].Class)
-	assert.Equal(t, 5, len((schemaAfter.Objects.Classes)[0].Properties))
-	require.NotNil(t, getProperty((schemaAfter.Objects.Classes)[0].Properties, "name"))
-	assert.Equal(t, "name", getProperty((schemaAfter.Objects.Classes)[0].Properties, "name").Name)
-	assert.Equal(t, "text", getProperty((schemaAfter.Objects.Classes)[0].Properties, "name").DataType[0])
-	require.NotNil(t, getProperty((schemaAfter.Objects.Classes)[0].Properties, "age"))
-	assert.Equal(t, "age", getProperty((schemaAfter.Objects.Classes)[0].Properties, "age").Name)
-	assert.Equal(t, "number", getProperty((schemaAfter.Objects.Classes)[0].Properties, "age").DataType[0])
-	require.NotNil(t, getProperty((schemaAfter.Objects.Classes)[0].Properties, "publicationDate"))
-	assert.Equal(t, "publicationDate", getProperty((schemaAfter.Objects.Classes)[0].Properties, "publicationDate").Name)
-	assert.Equal(t, "date", getProperty((schemaAfter.Objects.Classes)[0].Properties, "publicationDate").DataType[0])
-	require.NotNil(t, getProperty((schemaAfter.Objects.Classes)[0].Properties, "textArray"))
-	assert.Equal(t, "textArray", getProperty((schemaAfter.Objects.Classes)[0].Properties, "textArray").Name)
-	assert.Equal(t, "text[]", getProperty((schemaAfter.Objects.Classes)[0].Properties, "textArray").DataType[0])
-	require.NotNil(t, getProperty((schemaAfter.Objects.Classes)[0].Properties, "numberArray"))
-	assert.Equal(t, "numberArray", getProperty((schemaAfter.Objects.Classes)[0].Properties, "numberArray").Name)
-	assert.Equal(t, "number[]", getProperty((schemaAfter.Objects.Classes)[0].Properties, "numberArray").DataType[0])
+
+	class := (schemaAfter.Objects.Classes)[0]
+	assert.Equal(t, "Publication", class.Class)
+	assert.Equal(t, 5, len(class.Properties))
+	require.NotNil(t, getProperty(class.Properties, "name"))
+	assert.Equal(t, "name", getProperty(class.Properties, "name").Name)
+	assert.Equal(t, "text", getProperty(class.Properties, "name").DataType[0])
+	require.NotNil(t, getProperty(class.Properties, "age"))
+	assert.Equal(t, "age", getProperty(class.Properties, "age").Name)
+	assert.Equal(t, "number", getProperty(class.Properties, "age").DataType[0])
+	require.NotNil(t, getProperty(class.Properties, "publicationDate"))
+	assert.Equal(t, "publicationDate", getProperty(class.Properties, "publicationDate").Name)
+	assert.Equal(t, "date", getProperty(class.Properties, "publicationDate").DataType[0])
+	require.NotNil(t, getProperty(class.Properties, "textArray"))
+	assert.Equal(t, "textArray", getProperty(class.Properties, "textArray").Name)
+	assert.Equal(t, "text[]", getProperty(class.Properties, "textArray").DataType[0])
+	require.NotNil(t, getProperty(class.Properties, "numberArray"))
+	assert.Equal(t, "numberArray", getProperty(class.Properties, "numberArray").Name)
+	assert.Equal(t, "number[]", getProperty(class.Properties, "numberArray").DataType[0])
+	assert.Equal(t, "hnsw", class.VectorIndexType)
+	assert.Equal(t, "none", class.Vectorizer)
+	assert.NotNil(t, class.VectorIndexConfig)
 }
 
 func Test_autoSchemaManager_autoSchema_update(t *testing.T) {
@@ -673,28 +685,28 @@ func Test_autoSchemaManager_autoSchema_update(t *testing.T) {
 	vectorRepo.On("ObjectByID", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 		Return(&search.Result{ClassName: "Publication"}, nil).Once()
 	logger, _ := test.NewNullLogger()
-	schemaManager := &fakeSchemaManager{
-		GetSchemaResponse: schema.Schema{
-			Objects: &models.Schema{
-				Classes: []*models.Class{
-					{
-						Class: "Publication",
-						Properties: []*models.Property{
-							{
-								Name:     "age",
-								DataType: []string{"int"},
-							},
-						},
-					},
-				},
+
+	class := &models.Class{
+		Class: "Publication",
+		Properties: []*models.Property{
+			{
+				Name:     "age",
+				DataType: []string{"int"},
 			},
 		},
 	}
-	autoSchemaManager := &autoSchemaManager{
+	schemaManager := &fakeSchemaManager{
+		GetSchemaResponse: schema.Schema{
+			Objects: &models.Schema{
+				Classes: []*models.Class{class},
+			},
+		},
+	}
+	autoSchemaManager := &AutoSchemaManager{
 		schemaManager: schemaManager,
 		vectorRepo:    vectorRepo,
 		config: config.AutoSchema{
-			Enabled:       true,
+			Enabled:       runtime.NewDynamicValue(true),
 			DefaultString: schema.DataTypeText.String(),
 			DefaultNumber: "int",
 			DefaultDate:   "date",
@@ -722,7 +734,11 @@ func Test_autoSchemaManager_autoSchema_update(t *testing.T) {
 	assert.Equal(t, "age", (schemaBefore.Objects.Classes)[0].Properties[0].Name)
 	assert.Equal(t, "int", (schemaBefore.Objects.Classes)[0].Properties[0].DataType[0])
 
-	_, err := autoSchemaManager.autoSchema(context.Background(), &models.Principal{}, true, obj)
+	knownClasses := map[string]versioned.Class{
+		class.Class: {Version: 0, Class: class},
+	}
+
+	_, err := autoSchemaManager.autoSchema(context.Background(), &models.Principal{}, true, knownClasses, obj)
 	require.Nil(t, err)
 
 	schemaAfter := schemaManager.GetSchemaResponse
@@ -1265,11 +1281,11 @@ func Test_autoSchemaManager_getProperties(t *testing.T) {
 		},
 	}
 
-	manager := &autoSchemaManager{
+	manager := &AutoSchemaManager{
 		schemaManager: &fakeSchemaManager{},
 		vectorRepo:    &fakeVectorRepo{},
 		config: config.AutoSchema{
-			Enabled:       true,
+			Enabled:       runtime.NewDynamicValue(true),
 			DefaultNumber: schema.DataTypeNumber.String(),
 			DefaultString: schema.DataTypeText.String(),
 			DefaultDate:   schema.DataTypeDate.String(),
@@ -1627,11 +1643,11 @@ func Test_autoSchemaManager_perform_withNested(t *testing.T) {
 			},
 		},
 	}
-	manager := &autoSchemaManager{
+	manager := &AutoSchemaManager{
 		schemaManager: schemaManager,
 		vectorRepo:    &fakeVectorRepo{},
 		config: config.AutoSchema{
-			Enabled:       true,
+			Enabled:       runtime.NewDynamicValue(true),
 			DefaultNumber: schema.DataTypeNumber.String(),
 			DefaultString: schema.DataTypeText.String(),
 			DefaultDate:   schema.DataTypeDate.String(),
@@ -1640,7 +1656,11 @@ func Test_autoSchemaManager_perform_withNested(t *testing.T) {
 		authorizer: fakeAuthorizer{},
 	}
 
-	_, err := manager.autoSchema(context.Background(), &models.Principal{}, true, object)
+	knownClasses := map[string]versioned.Class{
+		class.Class: {Version: 0, Class: class},
+	}
+
+	_, err := manager.autoSchema(context.Background(), &models.Principal{}, true, knownClasses, object)
 	require.NoError(t, err)
 
 	schemaAfter := schemaManager.GetSchemaResponse
@@ -1679,6 +1699,14 @@ func assertPropsMatch(t *testing.T, propsA, propsB []*models.Property) {
 
 type fakeAuthorizer struct{}
 
-func (f fakeAuthorizer) Authorize(_ *models.Principal, _ string, _ ...string) error {
+func (f fakeAuthorizer) Authorize(ctx context.Context, _ *models.Principal, _ string, _ ...string) error {
 	return nil
+}
+
+func (f fakeAuthorizer) AuthorizeSilent(ctx context.Context, _ *models.Principal, _ string, _ ...string) error {
+	return nil
+}
+
+func (f fakeAuthorizer) FilterAuthorizedResources(ctx context.Context, principal *models.Principal, verb string, resources ...string) ([]string, error) {
+	return resources, nil
 }

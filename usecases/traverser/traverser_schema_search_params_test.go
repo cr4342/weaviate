@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -102,7 +102,11 @@ func (s schemaSearchTests) AssertValidation(t *testing.T) {
 			err := test.searchParams.Validate()
 
 			// assert error
-			assert.Equal(t, test.expectedError, err, "should match the expected error")
+			if test.expectedError != nil {
+				assert.Equal(t, test.expectedError.Error(), err.Error(), "should match the expected error")
+			} else {
+				assert.Equal(t, test.expectedError, err, "should match the expected error")
+			}
 		})
 	}
 }

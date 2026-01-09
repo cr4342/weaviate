@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -16,35 +16,32 @@ import (
 	"errors"
 
 	"github.com/go-openapi/strfmt"
+
 	"github.com/weaviate/weaviate/entities/additional"
 	"github.com/weaviate/weaviate/entities/models"
 	"github.com/weaviate/weaviate/usecases/auth/authorization"
 )
 
 // HeadObject check object's existence in the connected DB
-func (m *Manager) HeadObject(ctx context.Context, principal *models.Principal, class string,
+func (m *Manager) HeadObject(ctx context.Context, principal *models.Principal, className string,
 	id strfmt.UUID, repl *additional.ReplicationProperties, tenant string,
 ) (bool, *Error) {
-	if err := m.authorizer.Authorize(principal, authorization.READ, authorization.Objects(class, tenant, id)); err != nil {
+	className, _ = m.resolveAlias(className)
+	if err := m.authorizer.Authorize(ctx, principal, authorization.READ, authorization.Objects(className, tenant, id)); err != nil {
 		return false, &Error{err.Error(), StatusForbidden, err}
 	}
-	if err := m.authorizer.Authorize(principal, authorization.READ, authorization.ShardsMetadata(class, tenant)...); err != nil {
-		return false, &Error{err.Error(), StatusForbidden, err}
-	}
-
-	unlock, err := m.locks.LockConnector()
-	if err != nil {
-		return false, &Error{"cannot lock", StatusInternalServerError, err}
-	}
-	defer unlock()
 
 	m.metrics.HeadObjectInc()
 	defer m.metrics.HeadObjectDec()
 
-	ok, err := m.vectorRepo.Exists(ctx, class, id, repl, tenant)
+	if cls := m.schemaManager.ResolveAlias(className); cls != "" {
+		className = cls
+	}
+
+	ok, err := m.vectorRepo.Exists(ctx, className, id, repl, tenant)
 	if err != nil {
-		switch err.(type) {
-		case ErrMultiTenancy:
+		switch {
+		case errors.As(err, &ErrMultiTenancy{}):
 			return false, &Error{"repo.exists", StatusUnprocessableEntity, err}
 		default:
 			if (errors.As(err, &ErrDirtyReadOfDeletedObject{})) {

@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -18,7 +18,9 @@ import (
 
 	"github.com/go-openapi/strfmt"
 	"github.com/pkg/errors"
+	"github.com/sirupsen/logrus"
 	"github.com/weaviate/weaviate/entities/additional"
+	"github.com/weaviate/weaviate/entities/dto"
 	"github.com/weaviate/weaviate/entities/schema"
 	"github.com/weaviate/weaviate/entities/storobj"
 	"github.com/weaviate/weaviate/usecases/memwatch"
@@ -36,9 +38,16 @@ func (db *DB) BatchPutObjects(ctx context.Context, objs objects.BatchObjects,
 	objectByClass := make(map[string]batchQueue)
 	indexByClass := make(map[string]*Index)
 
-	if err := db.memMonitor.CheckAlloc(estimateBatchMemory(objs)); err != nil {
-		db.logger.WithError(err).Errorf("memory pressure: cannot process batch")
-		return nil, fmt.Errorf("cannot process batch: %w", err)
+	// Only check memory if async indexing is disabled. If async indexing is
+	// enabled, the allocation (and therefore the decision on whether enough
+	// memory is available) is deferred until the dequeue step. This way, pushing
+	// onto the queue is not blocked, and dequeing does not accidentally run OOM
+	// because enqueuing was too fast.
+	if !db.AsyncIndexingEnabled {
+		if err := db.memMonitor.CheckAlloc(estimateBatchMemory(objs)); err != nil {
+			db.logger.WithError(err).Errorf("memory pressure: cannot process batch")
+			return nil, fmt.Errorf("cannot process batch: %w", err)
+		}
 	}
 
 	for _, item := range objs {
@@ -47,7 +56,11 @@ func (db *DB) BatchPutObjects(ctx context.Context, objs objects.BatchObjects,
 			continue
 		}
 		queue := objectByClass[item.Object.Class]
-		queue.objects = append(queue.objects, storobj.FromObject(item.Object, item.Object.Vector, item.Object.Vectors))
+		vectors, multiVectors, err := dto.GetVectors(item.Object.Vectors)
+		if err != nil {
+			return nil, fmt.Errorf("cannot process batch: cannot get vectors: %w", err)
+		}
+		queue.objects = append(queue.objects, storobj.FromObject(item.Object, item.Object.Vector, vectors, multiVectors))
 		queue.originalIndex = append(queue.originalIndex, item.OriginalIndex)
 		objectByClass[item.Object.Class] = queue
 	}
@@ -166,6 +179,7 @@ func (db *DB) AddBatchReferences(ctx context.Context, references objects.BatchRe
 func (db *DB) BatchDeleteObjects(ctx context.Context, params objects.BatchDeleteParams,
 	deletionTime time.Time, repl *additional.ReplicationProperties, tenant string, schemaVersion uint64,
 ) (objects.BatchDeleteResult, error) {
+	start := time.Now()
 	// get index for a given class
 	className := params.ClassName
 	idx := db.GetIndex(className)
@@ -195,13 +209,22 @@ func (db *DB) BatchDeleteObjects(ctx context.Context, params objects.BatchDelete
 		matches += docIDsLength
 	}
 
+	db.logger.WithFields(logrus.Fields{
+		"action":  "batch_delete_objects_post_find_ids",
+		"params":  params,
+		"tenant":  tenant,
+		"matches": matches,
+		"dry_run": params.DryRun,
+		"took":    time.Since(start),
+	}).Debugf("batch delete: identified %v objects to delete", matches)
+
 	if err := db.memMonitor.CheckAlloc(memwatch.EstimateObjectDeleteMemory() * matches); err != nil {
 		db.logger.WithError(err).Errorf("memory pressure: cannot process batch delete object")
 		return objects.BatchDeleteResult{}, fmt.Errorf("cannot process batch delete object: %w", err)
 	}
 
 	// delete the DocIDs in given shards
-	deletedObjects, err := idx.batchDeleteObjects(ctx, toDelete, deletionTime, params.DryRun, repl, schemaVersion)
+	deletedObjects, err := idx.batchDeleteObjects(ctx, toDelete, deletionTime, params.DryRun, repl, schemaVersion, tenant)
 	if err != nil {
 		return objects.BatchDeleteResult{}, errors.Wrapf(err, "cannot delete objects")
 	}
@@ -213,6 +236,15 @@ func (db *DB) BatchDeleteObjects(ctx context.Context, params objects.BatchDelete
 		DryRun:       params.DryRun,
 		Objects:      deletedObjects,
 	}
+
+	db.logger.WithFields(logrus.Fields{
+		"action":  "batch_delete_objects_completed",
+		"params":  params,
+		"tenant":  tenant,
+		"matches": matches,
+		"took":    time.Since(start),
+		"dry_run": params.DryRun,
+	}).Debugf("batch delete completed in %s", time.Since(start))
 	return result, nil
 }
 

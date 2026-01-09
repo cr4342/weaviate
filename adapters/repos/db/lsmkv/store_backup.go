@@ -4,7 +4,7 @@
 //  \ V  V /  __/ (_| |\ V /| | (_| | ||  __/
 //   \_/\_/ \___|\__,_| \_/ |_|\__,_|\__\___|
 //
-//  Copyright © 2016 - 2024 Weaviate B.V. All rights reserved.
+//  Copyright © 2016 - 2026 Weaviate B.V. All rights reserved.
 //
 //  CONTACT: hello@weaviate.io
 //
@@ -15,8 +15,6 @@ import (
 	"context"
 
 	"github.com/pkg/errors"
-	"github.com/prometheus/client_golang/prometheus"
-	"github.com/weaviate/weaviate/usecases/monitoring"
 )
 
 // PauseCompaction waits for all ongoing compactions to finish,
@@ -36,15 +34,12 @@ func (s *Store) PauseCompaction(ctx context.Context) error {
 		return errors.Wrap(err, "long-running auxiliary compaction in progress")
 	}
 
+	s.bucketAccessLock.RLock()
+	defer s.bucketAccessLock.RUnlock()
+
 	// TODO common_cycle_manager maybe not necessary, or to be replaced with store pause stats
 	for _, b := range s.bucketsByName {
-		label := b.dir
-		if monitoring.GetMetrics().Group {
-			label = "n/a"
-		}
-		if metric, err := monitoring.GetMetrics().BucketPauseDurations.GetMetricWithLabelValues(label); err == nil {
-			b.pauseTimer = prometheus.NewTimer(metric)
-		}
+		b.doStartPauseTimer()
 	}
 
 	return nil
@@ -56,11 +51,12 @@ func (s *Store) ResumeCompaction(ctx context.Context) error {
 	s.cycleCallbacks.compactionAuxCallbacksCtrl.Activate()
 	s.cycleCallbacks.compactionCallbacksCtrl.Activate()
 
+	s.bucketAccessLock.RLock()
+	defer s.bucketAccessLock.RUnlock()
+
 	// TODO common_cycle_manager maybe not necessary, or to be replaced with store pause stats
 	for _, b := range s.bucketsByName {
-		if b.pauseTimer != nil {
-			b.pauseTimer.ObserveDuration()
-		}
+		b.doStopPauseTimer()
 	}
 
 	return nil
